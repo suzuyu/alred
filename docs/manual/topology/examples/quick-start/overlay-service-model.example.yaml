@@ -7,9 +7,9 @@ metadata:
 spec:
   status: insufficient-evidence
   parser_versions:
-    running_config: '1.0'
-    evpn_control_plane: '1.0'
-    operational: '1.22'
+    running_config: '1.1'
+    evpn_control_plane: '1.2'
+    operational: '1.27'
   services: []
   route_leaks: []
   diagnostics: []

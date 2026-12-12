@@ -27,7 +27,7 @@ except ImportError as exc:
     ParsingException = Exception
     NTC_TEMPLATES_IMPORT_ERROR = exc
 
-NXOS_PARSER_VERSION = "1.22"
+NXOS_PARSER_VERSION = "1.27"
 NTC_TEMPLATES_VERSION = (
     importlib_metadata.version("ntc-templates")
     if NTC_TEMPLATES_IMPORT_ERROR is None
@@ -143,6 +143,38 @@ def parser_provenance(
     device_type: str = "nxos",
 ) -> dict[str, Any]:
     """Return deterministic parser provenance for a supported command ID."""
+    if device_type == "eos":
+        from .eos import VERSION
+        return {"parser": f"eos.{identifier}", "parser_version": VERSION}
+    if device_type == "nxos" and identifier == "startup_config":
+        return {"parser": "nxos.startup_config", "parser_version": "1.0"}
+    if device_type == "nxos" and identifier == "bgp_l2vpn_evpn":
+        return {"parser": "nxos.bgp_l2vpn_evpn", "parser_version": "1.28"}
+    if device_type == "nxos" and identifier == "modules":
+        from .route_leak_modules import VERSION
+        return {"parser": "nxos.modules", "parser_version": VERSION}
+    from .forwarding import COMMANDS as FIB_COMMANDS, VERSION as FIB_VERSION
+    from .route_leak_adjacency import COMMANDS as ADJ_COMMANDS, VERSION as ADJ_VERSION
+    if device_type == "nxos" and identifier in ADJ_COMMANDS:
+        return {"parser": f"nxos.{identifier}", "parser_version": ADJ_VERSION}
+    if device_type == "nxos" and identifier in FIB_COMMANDS:
+        return {"parser": f"nxos.{identifier}", "parser_version": FIB_VERSION}
+    if identifier.startswith("ds05a_") and device_type == "nxos":
+        from .lab_source_routes import COMMANDS, VERSION as source_version
+        if identifier in COMMANDS:
+            return {"parser": f"nxos.{identifier}", "parser_version": source_version}
+        from .lab_attached_routes import VRFS, VERSION as attached_version
+        if identifier in VRFS:
+            return {"parser": f"nxos.{identifier}", "parser_version": attached_version}
+        from ..lab_route_rt_evidence import IDS, RULE
+        if identifier in IDS:
+            return {"parser": f"nxos.{identifier}", "parser_version": RULE}
+    from .route_leak_evpn import supported as evpn_supported, VERSION as EVPN_VERSION
+    if device_type == "nxos" and evpn_supported(identifier):
+        return {"parser": f"nxos.{identifier}", "parser_version": EVPN_VERSION}
+    from .route_leak_bgp import supported, VERSION as BGP_VERSION
+    if device_type == "nxos" and supported(identifier):
+        return {"parser": f"nxos.{identifier}", "parser_version": BGP_VERSION}
     if identifier == "license_usage":
         provenance = {
             "parser": "nxos.license_usage",
@@ -390,9 +422,32 @@ def _parse_running_config(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     text = _require_output(output)
     config = parse_overlay_running_config(text)
+    from .ospf_applicability import parse_ospf_config
+    ospf_config = parse_ospf_config(text)
+    from .bgp_applicability import parse_unicast_config
+    unicast_config = parse_unicast_config(text)
+    from .maintenance import sessions
+    endpoints = sessions(text, config["bgp_neighbor_config"]["processes"])
     return {
-        "routing_neighbor_config": config.get("bgp_neighbor_config", {})
+        **({"bgp_session_endpoints": [list(link) for link in sorted(endpoints)]} if endpoints else {}),
+        "routing_neighbor_config": config.get("bgp_neighbor_config", {}),
+        **({"bgp_unicast_config": unicast_config} if unicast_config is not None else {}),
+        **({"ospf_config": ospf_config} if ospf_config is not None else {}),
     }, {"nxos-overlay": {"config": config}}
+
+
+def _parse_startup_config(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    from ..config_body import ConfigBodyError, startup_body
+
+    hosts = re.findall(r"(?m)^hostname (\S+)[ \t]*\r?$", _require_output(output))
+    if len(hosts) != 1:
+        raise ParserError("Startup Config の hostname を一意に特定できません。")
+    try:
+        startup_body(output, hosts[0])
+    except ConfigBodyError as exc:
+        raise ParserError(str(exc)) from exc
+    # Startup is proof for rollback, never a source of live device state.
+    return {}, {}
 
 
 def _parse_show_version(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1130,6 +1185,8 @@ def _parse_route_summary_ipv4(
 def _parse_ospf_neighbors(
     output: str,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
+    if re.search(r"^\s*% Invalid command at ['\"]?\^", output, re.M | re.I):
+        raise ParserError("NX-OS OSPF command is unavailable")
     text = _require_output(output)
     headings = list(
         re.finditer(
@@ -1184,8 +1241,8 @@ def _parse_bgp_table(block: str) -> dict[str, Any]:
     neighbors: dict[str, Any] = {}
     in_table = False
     for line in block.splitlines():
-        if re.match(r"^\s*Neighbor\s+V\s+AS\b", line):
-            in_table = True
+        if re.match(r"^\s*Neighbor\s+", line):
+            in_table = bool(re.match(r"^\s*Neighbor\s+V\s+AS\b", line))
             continue
         if not in_table or not line.strip():
             continue
@@ -1274,6 +1331,44 @@ def _field(text: str, label: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+def _vpc_peer_links(text: str) -> list[dict[str, Any]] | None:
+    from ..lab_ports import vlan_set
+
+    lines = [line.strip() for line in text.splitlines()]
+    headings = [line.casefold() for line in lines]
+    if headings.count("vpc peer-link status") != 1 or headings.count("vpc status") != 1:
+        return None
+    table = lines[headings.index("vpc peer-link status") + 1:headings.index("vpc status")]
+    table = [line for line in table if line and not re.fullmatch(r"[-\s]+", line)]
+    if not table or table[0].lower().split() != ["id", "port", "status", "active", "vlans"]:
+        return None
+    # A complete list of all 4094 individually listed VLANs fits under 24 KiB.
+    if sum(map(len, table)) > 64 * 1024:
+        return None
+    rows = []
+    ids, ports = set(), set()
+    for line in table[1:]:
+        row = re.fullmatch(r"([1-9][0-9]{0,4})\s+Po([1-9][0-9]{0,4})\s+(up|down)\s+([0-9,-]+)", line, re.I)
+        if row:
+            ident, port, status, vlans = row.groups()
+            if ident in ids or port in ports:
+                return None
+            ids.add(ident)
+            ports.add(port)
+            rows.append(dict(id=int(ident), port="port-channel" + port, status=status.lower(), active_vlans=vlans))
+        elif rows and rows[-1]["active_vlans"].endswith(",") and re.fullmatch(r"[0-9,-]+", line):
+            rows[-1]["active_vlans"] += line
+        else:
+            return None
+    for row in rows:
+        try:
+            value = row["active_vlans"]
+            row["active_vlans"] = [] if value == "-" else sorted(vlan_set(value))
+        except ValueError:
+            return None
+    return rows or None
+
+
 def _parse_vpc_brief(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
     text = _require_output(output)
     if "vpc feature is not enabled" in text.lower():
@@ -1291,10 +1386,11 @@ def _parse_vpc_brief(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "peer_status": peer,
             "keepalive_status": keepalive,
             "consistency_status": consistency,
+            "peer_links": _vpc_peer_links(text),
             "healthy": (
-                "formed ok" in peer.lower()
+                peer.lower() == "peer adjacency formed ok"
                 and consistency.lower() == "success"
-                and (keepalive is None or "alive" in keepalive.lower())
+                and (keepalive is None or keepalive.lower() == "peer is alive")
             ),
         }
     }, {}
@@ -1455,6 +1551,8 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
 
     def add_path(entry: dict[str, Any], status: str, next_hop: str) -> None:
         normalized_status = re.sub(r"\s+", "", status).lower()
+        if "x" in normalized_status:
+            raise ParserError("EVPN route marked x-deleted; collect again after convergence")
         path = {
             "next_hop": next_hop,
             "best": ">" in normalized_status,
@@ -1494,7 +1592,12 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
                 elif continued:
                     add_path(pending, continued.group(1), continued.group(2))
             continue
-        if not re.search(r"(?:\*>|\*|>)", line[: match.start()]):
+        status = line[: match.start()]
+        if status.lstrip().startswith("x"):
+            raise ParserError("EVPN route marked x-deleted; collect again after convergence")
+        if not re.search(r"(?:\*>|\*|>)", status):
+            pending = None
+            pending_status = ""
             continue
         route_type = match.group(1)
         normalized = re.sub(r"\s+", " ", match.group(0).strip())
@@ -1502,7 +1605,6 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
         if key not in routes:
             routes.add(key)
             counts[route_type] += 1
-        status = line[: match.start()]
         entry: dict[str, Any] = {
             "route_type": int(route_type),
             "route_key": key,
@@ -1655,6 +1757,7 @@ def _parse_show_logging(
 
 PARSERS = {
     "running_config": _parse_running_config,
+    "startup_config": _parse_startup_config,
     "show_version": _parse_show_version,
     "inventory": _parse_inventory,
     "license_usage": _parse_license_usage,
@@ -1699,6 +1802,77 @@ def parse_nxos_command(
     device_type: str = "nxos",
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Parse one supported NX-OS command into common/profile state."""
+    if device_type == "eos":
+        from .eos import parse
+        return parse(identifier, output)
+    if device_type != "nxos":
+        raise KeyError(identifier)
+    if identifier.startswith("ds05a_"):
+        from .lab_source_routes import COMMANDS, parse as source_paths
+        if identifier in COMMANDS:
+            try:
+                facts = source_paths(identifier, output)
+            except ValueError as exc:
+                raise ParserError(str(exc)) from exc
+            return {}, {"route-leak": {"source_paths": {identifier: facts}}}
+        from .lab_attached_routes import VRFS, parse as attached
+        if identifier in VRFS:
+            try:
+                facts = attached(output, VRFS[identifier])
+            except ValueError as exc:
+                raise ParserError(str(exc)) from exc
+            return {}, {"route-leak": {"attached_paths": {identifier: facts}}}
+        from ..lab_route_rt_evidence import IDS, table_summary
+        if identifier in IDS:
+            try:
+                summary = table_summary(identifier, output)
+            except ValueError as exc:
+                raise ParserError(str(exc)) from exc
+            return {}, {"route-leak": {"rt_filters": {identifier: summary}}}
+    if identifier == "modules":
+        from .route_leak_modules import parse as parse_modules
+        try:
+            return {}, {"route-leak": {"modules": parse_modules(output)}}
+        except ValueError as exc:
+            raise ParserError(str(exc)) from exc
+    from .forwarding import COMMANDS as FIB_COMMANDS, parse as parse_fib, ForwardingParseError
+    from .route_leak_adjacency import COMMANDS as ADJ_COMMANDS, parse as parse_adjacency, AdjacencyParseError
+    if identifier in ADJ_COMMANDS:
+        try:
+            af = "ipv4" if identifier == "arp_all_vrfs" else "ipv6"
+            return {}, {"route-leak": {"adjacency": {identifier: parse_adjacency(output, af)}}}
+        except AdjacencyParseError as exc:
+            raise ParserError(str(exc)) from exc
+    if identifier in FIB_COMMANDS:
+        try:
+            return {}, {"route-leak": {"forwarding": {identifier: parse_fib(output, identifier.split("_")[1])}}}
+        except ForwardingParseError as exc:
+            raise ParserError(str(exc)) from exc
+    from .route_leak_bgp import supported, parse, BgpEvidenceError
+    from .route_leak_evpn import supported as evpn_supported, parse as parse_evpn
+    if evpn_supported(identifier):
+        try:
+            return {}, {"route-leak": {"evpn": {identifier: parse_evpn(output)}}}
+        except BgpEvidenceError as exc:
+            raise ParserError(str(exc)) from exc
+    if supported(identifier):
+        try:
+            evidence = parse(output)
+            from .route_leak_bgp import command_scope
+            if "all_vrfs" in identifier:
+                if any(f"bgp_{s['af']}_all_vrfs" != identifier for s in evidence["scopes"]):
+                    raise BgpEvidenceError("BGP command AF and output disagree")
+            else:
+                for entry in evidence["entries"]:
+                    cmd = f"show bgp vrf {entry['vrf']} {entry['af']} unicast"
+                    if "_detail_" in identifier:
+                        cmd += " " + entry["prefix"]
+                    expected = command_scope(cmd)
+                    if not expected or expected["identifier"] != identifier:
+                        raise BgpEvidenceError("BGP command scope and output disagree")
+            return {}, {"route-leak": {"bgp": {identifier: evidence}}}
+        except BgpEvidenceError as exc:
+            raise ParserError(str(exc)) from exc
     parser = PARSERS.get(identifier)
     if identifier == "show_logging":
         return _parse_show_logging(output, timezone=timezone)

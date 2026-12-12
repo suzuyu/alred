@@ -1,0 +1,5 @@
+leaf01# show ip route vrf all
+IP Route Table for VRF "default"
+198.51.100.0/24, ubest/mbest: 1/0
+    *via 192.0.2.2, Ethernet1/1, [110/20], 00:12:34, ospf-UNDERLAY, intra
+leaf01#

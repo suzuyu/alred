@@ -24,7 +24,7 @@ secret scan を保証しない。移送する場合は承認済み手順で内�
 
 ## 3. Portable Evidence Package 経路
 
-[Portable Evidence Package Design](../../design/common/PORTABLE_EVIDENCE_PACKAGE_DESIGN.md)では、収集 artifact と利用時 policy を
+Portable Evidence Package では、収集した成果物と利用時の方針を
 Manifest と checksum 付き tar へ固定し、Digital Twin と AI で開示 policy を分離する。現行実装は Collection Manifest、resolved
 inventory、成功済み command output、roles、mappings、description rules、sites、confirmed／candidate canonical link を収録する。
 Collection Manifest source の `digital-twin` と `ai-analysis` について、
@@ -46,9 +46,7 @@ Secret Scan field 導入前の package は `secret_scan_declared: false` とし�
 
 現行の Containerlab consumer は、package 作成時の sanitization 済み config をそのまま boot-time startup config とせず、隔離 lab 側の
 `LabTransformParameters` で management subnet、hostname、vPC keepalive、NTP、logging、DNS、AAA、SNMP、lab user を
-明示的に remove／replace する。production credential や接続先へ fallback しない。正式仕様は
-[Containerlab Workflow Design](../../design/containerlab/CONTAINERLAB_WORKFLOW_DESIGN.md#56-evidence-packageからのlab-parameter変換)
-を参照する。このparameter入力は`clab-transform-config --lab-parameters`で利用できる。
+明示的に remove／replace します。本番の認証情報や接続先にはフォールバックしません。[設定の変換](04_CONFIG_TRANSFORMATION.md)に従い、`clab-transform-config --lab-parameters` で入力します。
 
 import は安全な展開だけを行い、link を暗黙に解析しない。import 後の `normalize-links --evidence-package`
 は任意 LLDP、description、固定済み rules から link を再生成し、package 同梱の canonical link と一致した

@@ -89,19 +89,19 @@ def validate_snapshot(document, *, control=None):
     if control.was_validated("RouteSnapshot", content_digest):
         control.checkpoint("validate", len(document["routes"]), len(document["routes"]), unit="routes")
         return
-    if isinstance(document.get('versions'), dict) and any(document['versions'].get(k) != v for k, v in VERSIONS.items()):
+    if isinstance(document.get('versions'), dict) and document['versions'] not in (VERSIONS, dict(VERSIONS, parser="1.2")):
         _error('unsupported parser, adapter or normalizer version; reparse both raw sources')
     validate_document(document, kind="RouteSnapshot")
     if document["snapshot_id"] != snapshot_hash(document):
         _error("snapshot hash mismatch")
-    if any(document["versions"][k] != v for k, v in VERSIONS.items()):
+    if document["versions"] not in (VERSIONS, dict(VERSIONS, parser="1.2")):
         _error("unsupported parser, adapter or normalizer version; reparse the raw source")
     sources = {}
     for source in document["sources"]:
         if source["id"] in sources:
             _error("duplicate source id")
         sources[source["id"]] = source
-        if source["side"] != document["side"] or any(source["versions"][k] != v for k, v in VERSIONS.items()):
+        if source["side"] != document["side"] or any(source["versions"][k] != v for k, v in document["versions"].items()):
             _error("source side or versions disagree with snapshot")
         offset = 0
         for number, row in enumerate(source["mapping"], 1):
@@ -134,7 +134,7 @@ def validate_snapshot(document, *, control=None):
                 _error("body-only source cannot invent a command prompt")
         if source["input_format"] == "alred-collect":
             proof = source.get("collection_provenance", {})
-            if (proof.get("adapter_version") != "1.1" or proof.get("status") != "success"
+            if (proof.get("adapter_version") not in {"1.1", "1.2"} or proof.get("status") != "success"
                     or not proof.get("collected_at") or len(source["commands"]) != 1
                     or resolve_route_command(proof.get("command", "")) != resolve_route_command(source["commands"][0]["command"])
                     or proof.get("start_line") != source["selected_range"]["start_line"]
@@ -182,8 +182,8 @@ def validate_snapshot(document, *, control=None):
                 _evidence(empty['marker'], sources)
             else:
                 proof = scope['command_scope']['acquisition_evidence']
-                if proof['completion_kind'] not in ('next_prompt', 'next_collect_header') or scope['verification'] != 'verified':
-                    _error('closed empty table requires a verified next command or prompt')
+                if proof['completion_kind'] not in ('next_prompt', 'next_collect_header', 'manifest_record') or scope['verification'] != 'verified':
+                    _error('closed empty table requires verified command completion')
                 if empty.get('command_end') != proof['completion_evidence']:
                     _error('empty table command boundary disagrees')
                 _evidence(empty['heading'], sources)
@@ -261,6 +261,8 @@ def build_snapshot(parsed_sources: list[ParsedRouteSource], *, side: str, source
             normalized_sha256=manifest["normalized_sha256"], raw_size=len(parsed.terminal.raw),
             selected_range=source["selected_range"], mapping=manifest["mapping"], commands=source["commands"],
             diagnostics=source["diagnostics"], versions=source["versions"], input_format=source["input_format"])
+        if "transcript_prefix" in manifest:
+            record["transcript_prefix"] = manifest["transcript_prefix"]
         record.update(container_format=source["container_format"], notices=source["notices"])
         result["sources"].append(record)
         if "display_name" in source:

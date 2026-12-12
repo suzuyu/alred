@@ -1,0 +1,175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CollectionExportPlan",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "api_version",
+    "kind",
+    "schema_version",
+    "scope_id",
+    "inventory_revision",
+    "snapshot",
+    "include",
+    "with_device_summary",
+    "on_missing",
+    "excluded",
+    "rows",
+    "summary_rows"
+  ],
+  "properties": {
+    "api_version": {
+      "const": "alred/v1"
+    },
+    "kind": {
+      "const": "CollectionExportPlan"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "scope_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "inventory_revision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "scope_id",
+        "at_or_before",
+        "entries",
+        "id"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "scope_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at_or_before": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "entries": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "device_id",
+              "kind",
+              "record_id",
+              "collected_at"
+            ],
+            "properties": {
+              "device_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "kind": {
+                "enum": [
+                  "config",
+                  "log"
+                ]
+              },
+              "record_id": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "collected_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          }
+        }
+      }
+    },
+    "include": {
+      "enum": [
+        "all",
+        "config",
+        "logs"
+      ]
+    },
+    "with_device_summary": {
+      "type": "boolean"
+    },
+    "on_missing": {
+      "enum": [
+        "error",
+        "skip-host"
+      ]
+    },
+    "excluded": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string"
+      }
+    },
+    "rows": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "summary_rows": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "hostname"
+        ],
+        "properties": {
+          "hostname": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "config_content": {
+      "enum": [
+        "sanitized",
+        "verbatim"
+      ]
+    }
+  }
+}

@@ -1,443 +1,109 @@
-# BUILD.md
+# alred をソースからビルドする
 
-`alred` の配布 binary を作成し、GitHub Releases へ公開するための開発者向けメモです。
+配布バイナリで試す場合は [インストール手順](./README.md#利用を始める)を参照してください。
+このガイドは Linux x86_64 の公開ソースを使い、自分でビルドして検証するためのものです。
+各手順はリポジトリのルートから Bash で実行します。
 
-## 目的
+| 目的 | 手順 | 出力 |
+|---|---|---|
+| 手元の Linux で CLI と WebUI を試す | [ローカルビルド](#ローカルビルド) | `dist/alred` |
+| 配布用と同じ glibc 条件で作る | [隔離ビルド](#隔離ビルド) | バイナリ、SHA-256、CycloneDX SBOM |
+| Python パッケージで動作を確認する | [wheel の検証](#python-wheel-で-cli-と-webui-を検証する) | 一時環境の wheel |
 
-GitHub Releases やエアギャップ環境向け配布用に、PyInstaller で単体実行 binary を生成します。
+Python 3.11、uv、Node.js 22、npm を用意してください。生成済み WebUI はソースに含まれません。
+初回の依存取得にはネットワーク接続が必要です。HTTPS の試験は一時環境のループバックで完結し、機器へ接続しません。
 
-## 前提
+## ローカルビルド
 
-- 開発用マシンで Python 3.11 が利用できること
-- このリポジトリを checkout 済みであること
-- `uv` が利用できること
-
-## セットアップ
-
-通常の開発環境とbinary build用依存を、`uv.lock`から用意します。
-
-```sh
-uv sync --frozen --group dev --group build --python 3.11
-```
-
-PyInstallerは`build` dependency groupで固定する。個別の`uv pip install`は行わない。
-依存を更新した場合は、Docker buildでも使用する固定requirementsを再生成する。
-
-```sh
-uv export \
-  --frozen \
-  --no-default-groups \
-  --group build \
-  --no-emit-project \
-  --no-hashes \
-  --output-file packaging/linux/requirements-build.lock
-```
-
-## build
-
-単体 binary を `dist/` 配下へ出力する例です。
-
-```sh
-uv run --python 3.11 --group build --frozen pyinstaller \
-  --clean \
-  --noconfirm \
-  alred.spec
-```
-
-生成物:
-
-- Linux: `dist/alred`
-- Windows: `dist/alred.exe`
-
-補足:
-
-- PyInstaller の中間生成物として `build/` や `*.spec` も作成されます
-- これらは配布用成果物ではないため、通常は Git 管理しません
-- `dist/` 配下は release asset の作業領域として扱う想定です
-- `sample_configs/` や `j2/` などの package data は `alred.spec` で bundle しています
-- SSH 収集で使う `netmiko` は dynamic import を含むため、`alred.spec` で `collect_submodules("netmiko")` を指定しています
-- 直接コマンドライン引数で build する場合も、少なくとも `--collect-submodules netmiko` が必要です
-- Linux Docker buildは`packaging/linux/requirements-build.lock`を共用し、runtime依存とPyInstallerのversionを`uv.lock`と一致させます
-
-## Route Diff の配布確認
-
-source、install 済み wheel、native binary に同じ合成ログを渡す smoke runner を用意しています。
-Python 3.11 以降の開発環境で、repository root から実行します。
-`--output` には未作成の directory を指定してください。
+新しく取得したソースで実行します。既存の `dist/alred` がある場合は先に別の場所へ保管してください。
+バイナリが要求する glibc はビルド環境に依存します。
 
 ```bash
-python scripts/smoke_route_diff.py --command python alred.py --output /tmp/route-smoke-source
-python scripts/smoke_route_diff.py --command /path/to/installed/alred --output /tmp/route-smoke-wheel
-python scripts/smoke_route_diff.py --command /absolute/path/to/dist/alred --output /tmp/route-smoke-binary
+(
+  set -eu
+  uv sync --frozen --group dev --group build --python 3.11
+  npm ci --prefix frontend --ignore-scripts --no-audit --no-fund
+  npm run check --prefix frontend
+  npm run build --prefix frontend
+  .venv/bin/python -m PyInstaller --clean --noconfirm alred.spec
+  ./dist/alred --version
+  ./dist/alred --help
+  .venv/bin/python scripts/smoke_webui.py --command ./dist/alred
+)
 ```
 
-`--version` / `--help`、5 方式の差分件数、directory 入力、全体収集ログ、Health profile、before / after 比較、
-公開 report の全 file hash を確認し、`calls.json` と `result.json` に記録します。
-GitHub Actions の binary smoke job でもこの runner を実行します。
-機器接続はありません。標準 Linux binary は glibc 2.17 環境内でも同じ runner を実行します。
-この確認だけでは機種別受入や Release 公開は完了しません。
+バージョンとヘルプが表示され、WebUI の画面取得、ログイン、ログアウト、終了の試験が成功することを確認します。
+画面資材を変更した場合は、PyInstaller を実行する前に WebUI を再生成してください。
 
-大規模性能の測定手順と制約は
-[Route Diff 性能記録](docs/implementation/ROUTE_DIFF_PERFORMANCE_REPORT.md)を参照してください。
+## 隔離ビルド
 
-## Docker build for glibc variants
+標準は glibc 2.17 向けです。追加で Docker、GNU readelf、curl、sha256sum が必要です。
+Docker イメージの作成と依存取得、最後の OSV 照合には外部接続が必要です。
+OSV への照合対象は配布物の Python・npm パッケージ名と版です。
 
-Linux binary を配布先の `glibc` に合わせて build したい場合は、対応する container で build します。
-
-標準Releaseでは、互換範囲が最も広いglibc 2.17だけをbuildする。glibc 2.28／2.34の
-Dockerfileとscriptは、配布先を限定したbinaryが必要な場合の明示オプションとして維持する。
-
-このリポジトリでは次の3系統を用意している。
-
-- `packaging/linux/Dockerfile.glibc217`: `quay.io/pypa/manylinux2014_x86_64`
-- `packaging/linux/Dockerfile.glibc228`: `quay.io/pypa/manylinux_2_28_x86_64`
-- `packaging/linux/Dockerfile.glibc234`: `quay.io/pypa/manylinux_2_34_x86_64`
-
-共通 build script は次を実施します。
-
-- 対応する `packaging/linux/Dockerfile.glibcXXX` から build image を作成
-- image build 中に OpenSSL を build
-- image build 中に shared library 付き Python 3.11 を作成
-- container 内で `PyInstaller` により `alred.spec` を build
-- 生成物をホスト側の `dist/` と `build/` に書き戻す
-- 既存の `dist/alred-linux-x86_64-glibc217` など release 用 artifact は削除せず、`dist/alred` だけを更新する
-
-各variantを個別にbuildする例:
-
-```sh
-./scripts/build_binary_glibc217.sh
-./scripts/build_binary_glibc228.sh
-./scripts/build_binary_glibc234.sh
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  echo "取り出し先 $work/source/dist"
+  uv venv --python 3.11 "$work/tools"
+  export PATH="$work/tools/bin:$PATH"
+  uv pip install --python "$work/tools/bin/python" -r packaging/linux/requirements-build.lock 'cyclonedx-python-lib[validation]==9.1.0'
+  bash scripts/install_security_tool.sh osv-scanner "$work/tools/bin"
+  python3 scripts/stage_release.py "$work/source"
+  "$work/source/scripts/build_public_candidate.sh" glibc217
+  cd "$work/source/dist"
+  sha256sum --check alred-linux-x86_64-glibc217.sha256
+)
 ```
 
-共通 script を直接使う例:
+[入力一覧](packaging/public/public-source.txt)のファイルを新しいディレクトリにコピーし、
+ファイルごとの SHA-256 を `source-manifest.json` に記録します。未コミットの変更も読み取ります。
+再試行時は新しい出力先で手順を最初から実行してください。
 
-```sh
-./scripts/build_binary_glibc.sh glibc228
-./scripts/build_binary_glibc.sh glibc234
+| ファイル | 確認内容 |
+|---|---|
+| `alred-linux-x86_64-glibc217` | CPU、要求 glibc、起動、CLI と HTTPS の試験 |
+| `alred-linux-x86_64-glibc217.sha256` | 同じディレクトリで上記の照合を実行 |
+| `alred-linux-x86_64-glibc217.cdx.json` | バイナリのハッシュ、Python と WebUI の収録部品、ライセンス |
+
+スクリプトは SBOM の生成・照合後に実行試験と OSV 照合を行います。ファイルが生成されても、
+終了コードが 0 になるまで成功とは扱いません。照合漏れや通信障害も失敗になります。
+異なる glibc 向けのビルドは、新しい出力先で `glibc217` を `glibc228` または `glibc234` に置き換えます。
+
+## SBOM とライセンス
+
+SBOM では上流が宣言したライセンス、ビルドイメージ内の RPM 所有情報、同梱する CPython と拡張モジュールの対応を区別して記録します。共有ライブラリや wheel に静的リンクされた部品、事前に束ねられた JavaScript の内部依存については上流のライセンス文書・部品情報も確認してください。
+
+標準 glibc 2.17 版では、パッケージ・ランタイム・収録ネイティブファイルの版またはライセンスが欠けると、SBOM 検証は対象の識別子を表示して失敗します。CPython 標準拡張の版は収録元の CPython の版です。`acknowledgement: declared` は上流のライセンス宣言を示します。拡張に含まれる第三者コードの条件は、該当するソースの表示も確認してください。[CPython のライセンスと第三者表示](https://docs.python.org/3.11/license.html)
+
+標準の glibc 2.17 版では、ビルド時に CPython・OpenSSL・Expat のソースを SHA-256 で照合します。SBOM の `libssl.so`・`libcrypto.so` には標準ライブラリが使う OpenSSL の版、`libexpat.so` には XML パーサーが使う Expat の版を記録します。`cryptography` の wheel に同梱される OpenSSL の版は `_rust.abi3.so` の `alred:bundled-openssl-version` で確認できます。これらの共有ライブラリは、配布バイナリ内の実体と SHA-256 が一致することも検証します。
+
+隔離ビルドの最後に、ホストから OSV に配布物の Python・npm パッケージ名と版を照合します。該当情報、通信障害、照合漏れがあればビルド手順は失敗で終了します。修正・再ビルド後に同じ手順を実施してください。既存候補の再診断は `python3 scripts/audit_release.py <配布バイナリ>` で実施できます。CPython、ネイティブライブラリ、事前バンドル済み JavaScript の内部部品は、ビルド証跡と上流の修正情報を別途照合してください。
+
+標準版に同梱する圧縮ライブラリは bzip2 1.0.8 と liblzma 5.8.5 です。GNU Readline は除外します。libgcc と libuuid の対応ソース（CentOS のパッチと spec を含む）、検証用 SHA-256、GPL 本文、GCC の例外条項、libuuid の一部に適用する LGPL 本文、および各ライブラリの表示は[ネイティブライブラリの配布資料](./packaging/linux/NATIVE_LICENSES.txt)に記載しています。配布者は当該 SRPM のコピーを保管し、配布期間中はダウンロード可能な状態を維持してください。
+
+CPython、2 系統の OpenSSL、PyInstaller の bootloader・実行時 hook、および Python 依存の著作権・許諾文は、配布版と同じタグのソースから参照できます。標準バイナリにも同じ資料を収録しています。[ランタイムの配布資料](./packaging/linux/RUNTIME_NOTICES.txt) ／ [第三者ソフトウェアの案内](./THIRD_PARTY_LICENSES.txt)
+
+## Python wheel で CLI と WebUI を検証する
+
+公開ソースには生成済みの WebUI が含まれていません。`uv build --wheel` だけでは画面が入らないため、先に Node.js 22 と npm で画面を生成します。次の手順は Linux 上で Python 3.11 と uv を使い、リポジトリのルートから実行します。検証用の wheel は GitHub Release の配布対象外です。
+
+```bash
+(
+  set -eu
+  work=$(mktemp -d)
+  python3 scripts/stage_release.py "$work/source"
+  cd "$work/source"
+  npm ci --prefix frontend --ignore-scripts --no-audit --no-fund
+  npm run build --prefix frontend
+  uv build --wheel --out-dir "$work/dist"
+  export UV_PROJECT_ENVIRONMENT="$work/venv"
+  uv sync --frozen --no-dev --no-install-project --python 3.11
+  uv pip install --python "$work/venv/bin/python" --no-deps "$work"/dist/*.whl
+  "$work/venv/bin/alred" --version
+  "$work/venv/bin/python" scripts/smoke_webui.py --command "$work/venv/bin/alred"
+)
 ```
 
-script を使わずに直接実行する例:
-
-```sh
-docker build -f packaging/linux/Dockerfile.glibc228 -t alred-build-glibc228 .
-docker run --rm \
-  -v "$PWD:/work" \
-  -w /work \
-  alred-build-glibc228 \
-  /bin/bash -lc '/opt/python-shared/cp311/bin/python3.11 -m PyInstaller --clean --noconfirm alred.spec'
-```
-
-配布前の確認例:
-
-```sh
-./dist/alred --version
-ldd --version
-```
-
-補足:
-
-- Linux binary は build 時の `glibc` 互換に影響されます
-- CentOS / RHEL 8 などへ持ち込む用途では、この Docker build を推奨します
-- さらに古い Linux を対象にする場合は、その対象に合わせて build 基盤を見直してください
-- 初回 build では Python 本体の compile が入るため少し時間がかかります
-
-## 動作確認
-
-最低限、生成した binary が起動することを確認します。
-
-Linux 例:
-
-```sh
-./dist/alred --version
-./dist/alred --help
-```
-
-CI ではこれに加え、sanitized transcript を binary の `health-check snapshot` で解析し、NTC Templates を使う
-inventory と native license parser の両方が `parsed` になることを確認します。これにより template data だけでなく、
-`ntc_templates` と `textfsm` の distribution metadata の同梱漏れも検出します。
-
-必要に応じて、実際の配布先に近い OS / アーキテクチャ上でも動作確認してください。
-
-## release 用ファイル名
-
-GitHub Releases へそのまま載せやすいように、OS / アーキテクチャ入りのファイル名へ整形しておくと運用しやすくなります。
-
-例:
-
-- `alred-linux-x86_64`
-- `alred-linux-x86_64-glibc217`
-- `alred-linux-x86_64-glibc228`
-- `alred-linux-x86_64-glibc234`
-- `alred-linux-aarch64`
-- `alred-windows-x86_64.exe`
-
-Linux x86_64 の例:
-
-```sh
-cp dist/alred dist/alred-linux-x86_64
-```
-
-`glibc 2.17` build を区別したい場合の例:
-
-```sh
-cp dist/alred dist/alred-linux-x86_64-glibc217
-```
-
-`glibc 2.28` / `glibc 2.34` build を区別したい場合の例:
-
-```sh
-cp dist/alred dist/alred-linux-x86_64-glibc228
-cp dist/alred dist/alred-linux-x86_64-glibc234
-```
-
-Linux aarch64 の例:
-
-```sh
-cp dist/alred dist/alred-linux-aarch64
-```
-
-Windows x86_64 の例:
-
-```sh
-cp dist/alred.exe dist/alred-windows-x86_64.exe
-```
-
-## checksum
-
-配布物とあわせて checksum を提示することを推奨します。
-
-release 用ファイル名に合わせた例:
-
-```sh
-(cd dist && sha256sum alred-linux-x86_64 > alred-linux-x86_64.sha256)
-```
-
-```sh
-(cd dist && sha256sum alred-linux-aarch64 > alred-linux-aarch64.sha256)
-```
-
-```sh
-(cd dist && sha256sum alred-windows-x86_64.exe > alred-windows-x86_64.exe.sha256)
-```
-
-生成される checksum ファイル名の例:
-
-- `alred-linux-x86_64.sha256`
-- `alred-linux-x86_64-glibc217.sha256`
-- `alred-linux-x86_64-glibc228.sha256`
-- `alred-linux-x86_64-glibc234.sha256`
-- `alred-linux-aarch64.sha256`
-- `alred-windows-x86_64.exe.sha256`
-
-## release artifact helper
-
-`dist/alred` から release 用ファイル名と checksum をまとめて用意する helper script です。
-
-標準Release用のglibc 2.17 binaryをbuildし、smoke test、release asset、checksumを作成する。
-
-```sh
-./scripts/build_release_artifacts_linux_x86_64.sh
-```
-
-glibc 2.28／2.34または全variantは明示指定する。
-
-```sh
-./scripts/build_release_artifacts_linux_x86_64.sh --variant glibc228
-./scripts/build_release_artifacts_linux_x86_64.sh --variant glibc234
-./scripts/build_release_artifacts_linux_x86_64.sh --all-variants
-```
-
-標準の `glibc 2.17` Linux x86_64 artifact を作る例:
-
-```sh
-./scripts/prepare_release_artifacts.sh
-```
-
-生成物:
-
-- `dist/alred-linux-x86_64-glibc217`
-- `dist/alred-linux-x86_64-glibc217.sha256`
-
-`glibc 2.28` / `glibc 2.34` artifact を作る例:
-
-```sh
-./scripts/prepare_release_artifacts.sh dist/alred alred-linux-x86_64-glibc228
-./scripts/prepare_release_artifacts.sh dist/alred alred-linux-x86_64-glibc234
-```
-
-入力 binary や出力名を明示する例:
-
-```sh
-./scripts/prepare_release_artifacts.sh dist/alred alred-linux-x86_64
-```
-
-## tag 名の付け方
-
-GitHub Releases は Git tag と対応づけて管理する想定です。
-
-例:
-
-- `0.2.0a1`
-- `0.2.0rc1`
-- `0.2.0`
-
-運用ルールの例:
-
-- `pyproject.toml`のPEP 440 versionと完全一致させ、先頭に`v`を付けない
-- alpha、beta、release candidateは`a`、`b`、`rc`で表す
-- binary 配布を伴う公開単位ごとに tag を切る
-- `a`、`b`、`rc`を含むGitHub ReleaseはPre-releaseにする
-
-tag 作成例:
-
-```sh
-git tag <tag>
-git push origin <tag>
-```
-
-注釈付き tag を使う場合:
-
-```sh
-git tag -a <tag> -m "Release <tag>"
-git push origin <tag>
-```
-
-## release note の書き方
-
-release note には、利用者が見て判断しやすい内容を簡潔にまとめるのがおすすめです。
-
-最低限あるとよい項目:
-
-- この release で何ができるようになったか
-- 破壊的変更の有無
-- 配布 binary の対象 OS / アーキテクチャ
-- checksum の有無
-- 既知の制約や注意点
-
-テンプレート例:
-
-```md
-## Summary
-
-- containerlab 用の出力フローを改善
-- `clab-set-cmds` を追加
-- Mermaid underlay 出力を追加
-
-## Artifacts
-
-- `alred-linux-x86_64`
-- `alred-linux-x86_64.sha256`
-- `alred-linux-aarch64`
-- `alred-linux-aarch64.sha256`
-
-## Notes
-
-- Linux binary は build 環境に依存します
-- エアギャップ環境へ持ち込む場合は checksum をあわせて確認してください
-```
-
-短めの例:
-
-```md
-初回 binary 配布版です。
-
-- Linux x86_64 / aarch64 向け binary を追加
-- checksum を同梱
-- `clab-set-cmds` を利用した基本フローを README に反映
-```
-
-## release 作業の流れ
-
-GitHub Releases へ公開するまでの最小手順は次の通りです。
-
-1. 標準のglibc 2.17 binaryをbuildする。追加variantは必要な場合だけ明示指定する
-2. 生成した binary の動作を確認する
-3. release 用のファイル名へ整形する
-4. checksum を生成する
-5. tag を作成して push する
-6. GitHub Releases の新規 release を作成する
-7. release note を記入する
-8. binary と checksum を asset として添付する
-9. 公開後にダウンロードと checksum 検証を確認する
-
-Linux x86_64向けの標準Release例:
-
-```sh
-./scripts/build_release_artifacts_linux_x86_64.sh
-./dist/alred --version
-./dist/alred --help
-(cd dist && sha256sum --check alred-linux-x86_64-glibc217.sha256)
-git tag -a <tag> -m "Release <tag>"
-git push origin <tag>
-```
-
-Releasesに添付する標準構成:
-
-- `dist/alred-linux-x86_64-glibc217`
-- `dist/alred-linux-x86_64-glibc217.sha256`
-
-glibc 2.28／2.34は`--variant`または`--all-variants`を指定したReleaseだけに添付する。
-
-## GitHub Releases 作成例
-
-AgentまたはCLIで作成する場合は、tag push後にDraft Releaseを作成し、binaryとchecksumを
-同時にアップロードする。`<version>`は`pyproject.toml`と一致させる。
-
-```sh
-gh release create <version> \
-  --verify-tag \
-  --draft \
-  --title "<version>" \
-  --notes-file <release-notes.md> \
-  dist/alred-linux-x86_64-glibc217 \
-  dist/alred-linux-x86_64-glibc217.sha256
-```
-
-alpha、beta、release candidateでは`--prerelease`も指定する。Draftの内容、asset、checksumを
-確認し、人が明示的に承認した後だけ公開する。
-
-```sh
-gh release edit <version> --draft=false
-```
-
-既存Draftへassetを追加する場合は、既存asset名を確認してから`gh release upload`を使用する。
-
-```sh
-gh release view <version> --json assets,isDraft
-gh release upload <version> \
-  dist/alred-linux-x86_64-glibc217 \
-  dist/alred-linux-x86_64-glibc217.sha256
-```
-
-### Web UIを使用する場合
-
-GitHub Web UI を使う場合の流れです。
-
-1. GitHub の対象リポジトリを開く
-2. `Releases` を開く
-3. `Draft a new release` を選択する
-4. 公開対象の tag を選ぶ、または新規 tag を作成する
-5. Release title に `<tag>` のような名前を入力する
-6. 本文に release note を記入する
-7. `Attach binaries by dropping them here or selecting them` から asset を追加する
-8. `Publish release` を実行する
-
-入力イメージ:
-
-```text
-Tag: <tag>
-Title: <tag>
-Assets:
-  - dist/alred-linux-x86_64-glibc217
-  - dist/alred-linux-x86_64-glibc217.sha256
-```
-
-複数 OS / アーキテクチャ向けに build している場合は、それぞれの binary と checksum も同様に添付します。
-
-## 補足
-
-- PyInstaller binary は build した OS / アーキテクチャに依存します
-- 配布対象ごとに適切な環境で build してください
-- Linux では `glibc` 差異の影響を受ける場合があります
-- より古い環境まで含めて広く配布したい場合は `packaging/linux/Dockerfile.glibc217` を優先し、対象を限定して最適化したい場合は `glibc228` / `glibc234` を使い分けてください
+一時 Project で画面の読み込み、HTTPS ログイン、ログアウト、正常終了を確認します。試験用のサーバーはループバックで起動し、機器には接続しません。

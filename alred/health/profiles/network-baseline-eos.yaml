@@ -1,0 +1,108 @@
+api_version: alred/v1
+kind: HealthCheckProfile
+metadata:
+  name: network-baseline-eos
+  version: '1.0'
+  description: 'EOS baseline: system, CPU, memory, interfaces, LLDP, OSPF, BGP, MLAG,
+    NTP and temperature'
+spec:
+  platforms:
+  - eos
+  collectors:
+    eos:
+      commands:
+      - id: running_config
+        command: show running-config
+        required: false
+      - id: lldp_neighbors_detail
+        command: show lldp neighbors detail
+        required: true
+      - id: show_version
+        command: show version | json
+        required: true
+      - id: hostname
+        command: show hostname | json
+        required: true
+      - id: processes_cpu
+        command: show processes top once | json
+        required: true
+      - id: interface_status
+        command: show interfaces status | json
+        required: true
+      - id: ospf_neighbors
+        command: show ip ospf neighbor vrf all | json
+        required: false
+      - id: bgp_ipv4_summary
+        command: show ip bgp summary vrf all | json
+        required: false
+      - id: mlag
+        command: show mlag | json
+        required: false
+      - id: ntp_status
+        command: show ntp status
+        required: false
+      - id: environment
+        command: show system environment temperature | json
+        required: false
+      - id: running_config_diff
+        command: show running-config diffs
+        required: false
+  checks:
+  - id: eos_collection_complete
+    evaluator: collection_complete
+    severity: fail
+  - id: eos_system_identity
+    evaluator: system_identity
+    severity: fail
+  - id: eos_hostname_identity
+    evaluator: hostname_identity
+    severity: fail
+  - id: eos_cpu_utilization
+    evaluator: cpu_utilization
+    severity: fail
+  - id: eos_memory_utilization
+    evaluator: memory_utilization
+    severity: fail
+  - id: eos_interface_health
+    evaluator: interface_health
+    severity: fail
+  - id: eos_lldp_evidence_completeness
+    evaluator: lldp_evidence_completeness
+    severity: fail
+  - id: eos_lldp_description_consistency
+    evaluator: lldp_description_consistency
+    severity: fail
+  - id: eos_ospf_neighbors
+    evaluator: eos_observation
+    severity: fail
+  - id: eos_bgp_ipv4_summary
+    evaluator: eos_observation
+    severity: fail
+  - id: eos_mlag
+    evaluator: eos_observation
+    severity: fail
+  - id: eos_ntp_status
+    evaluator: eos_observation
+    severity: fail
+  - id: eos_environment
+    evaluator: eos_observation
+    severity: fail
+  - id: eos_running_config_diff
+    evaluator: running_config_diff
+    severity: warn
+  thresholds:
+    cpu:
+      metric: one_minute_percent
+      warn_percent: 80
+      required_consecutive_samples: 3
+      sample_interval_seconds: 15
+    memory:
+      warn_percent: 85
+      fail_percent: 95
+  operation_gate:
+    interactive_action: confirm
+    non_interactive_action: abort
+  convergence:
+    interval_seconds: 15
+    timeout_seconds: 300
+    consecutive_passes: 2

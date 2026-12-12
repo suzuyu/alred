@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator, FormatChecker, ValidationError, validators
 
 from .resources import get_resource_dir
 
@@ -18,7 +18,48 @@ from .resources import get_resource_dir
 SCHEMA_VERSION = 1
 API_VERSION = "alred/v1"
 
+
+def _json_value_key(value):
+    """JSON equality without quadratic pairwise comparison of resource objects."""
+    if isinstance(value, dict):
+        return ("object", tuple(sorted((k, _json_value_key(v)) for k, v in value.items())))
+    if isinstance(value, list):
+        return ("array", tuple(_json_value_key(v) for v in value))
+    if isinstance(value, bool):
+        return ("boolean", value)
+    if isinstance(value, (int, float)):
+        return ("number", value)
+    return (type(value).__name__, value)
+
+
+def _linear_unique(validator, enabled, instance, schema):
+    if enabled and isinstance(instance, list):
+        seen = set()
+        for value in instance:
+            key = _json_value_key(value)
+            if key in seen:
+                yield ValidationError("array contains duplicate items")
+                return
+            seen.add(key)
+
+
+_DesiredValidator = validators.extend(Draft202012Validator, {"uniqueItems": _linear_unique})
+
 SCHEMA_FILES = {
+    "RouteModuleEvidence": "route-module-evidence.schema.json",
+    "RouteForwardingEvidence": "route-forwarding-evidence.schema.json",
+    "RouteLeakForwardingRequest": "route-leak-forwarding-request.schema.json",
+    "RouteLeakForwardingTarget": "route-leak-forwarding-target.schema.json",
+    "RouteAdjacencyEvidence": "route-adjacency-evidence.schema.json",
+    "RouteLeakConfigContract": "route-leak-config-contract.schema.json",
+    "RouteLeakBgpEvidence": "route-leak-bgp-evidence.schema.json",
+    "VlanAllocationPolicy": "vlan-allocation-policy.schema.json",
+    "VlanAllocationRequest": "vlan-allocation-request.schema.json",
+    "OverlayDesiredState": "overlay-desired-state.schema.json",
+    "OverlayDesiredStatePatch": "overlay-desired-state-patch.schema.json",
+    "OverlayDesiredStateExport": "overlay-desired-state-export.schema.json",
+    "OverlayRouteLeakDefaults": "overlay-route-leak-defaults.schema.json",
+    "DciBoundaryReferences": "dci-boundary-references.schema.json",
     "RouteDiffPolicy": "route-diff-policy.schema.json",
     "RouteDiffSourceMap": "route-diff-source-map.schema.json",
     "RouteSnapshot": "route-snapshot.schema.json",
@@ -27,6 +68,8 @@ SCHEMA_FILES = {
     "ActiveHealthCheckChange": "active-health-check-change.schema.json",
     "ApprovalRecord": "approval-record.schema.json",
     "CollectionManifest": "collection-manifest.schema.json",
+    "CollectionExportPlan": "collection-export-plan.schema.json",
+    "CollectionExportManifest": "collection-export-manifest.schema.json",
     "ExecutionPlan": "execution-plan.schema.json",
     "EvidencePackageManifest": "evidence-package-manifest.schema.json",
     "EVPNControlPlaneModel": "evpn-control-plane-model.schema.json",
@@ -58,6 +101,7 @@ SCHEMA_FILES = {
     "OverlayConvergenceResult": "overlay-convergence-result.schema.json",
     "OverlayHealthResult": "overlay-health-result.schema.json",
     "OverlayRenderManifest": "overlay-render-manifest.schema.json",
+    "OverlayPreparationInput": "overlay-preparation-input.schema.json",
     "OverlayReferenceState": "overlay-reference-state.schema.json",
     "OverlayPreparationAttempt": "overlay-preparation-attempt.schema.json",
     "OverlayPreparationCurrent": "overlay-preparation-current.schema.json",
@@ -67,6 +111,8 @@ SCHEMA_FILES = {
     "QualificationRecord": "qualification-record.schema.json",
     "QualificationRollbackVerification": "qualification-rollback-verification.schema.json",
     "RollbackVerificationCurrent": "rollback-verification-current.schema.json",
+    "RollbackClosure": "rollback-closure.schema.json",
+    "RollbackRouteObservationAcceptance": "rollback-route-observation-acceptance.schema.json",
     "RollbackStateWarnAcceptance": "rollback-state-warn-acceptance.schema.json",
     "QualificationSaveExecution": "qualification-save-execution.schema.json",
     "RollbackPlan": "rollback-plan.schema.json",
@@ -156,7 +202,7 @@ def infer_document_kind(document: Mapping[str, Any]) -> str:
         return kind
 
     schema_version = document.get("schema_version")
-    if schema_version != SCHEMA_VERSION:
+    if schema_version != SCHEMA_VERSION and not (schema_version == 2 and "approval_id" in document):
         raise UnsupportedSchemaError(
             f"unsupported schema_version: {schema_version!r}"
         )
@@ -181,7 +227,7 @@ def validate_document(
     """Validate a document and raise stable, sorted validation issues."""
     resolved_kind = kind or infer_document_kind(document)
     schema = load_schema(resolved_kind)
-    validator = Draft202012Validator(
+    validator = (_DesiredValidator if resolved_kind.startswith("OverlayDesiredState") else Draft202012Validator)(
         schema,
         format_checker=FormatChecker(),
     )

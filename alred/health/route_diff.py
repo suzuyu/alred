@@ -15,7 +15,7 @@ from ..route_diff.snapshot import build_snapshot, snapshot_hash, validate_snapsh
 from ..route_diff.terminal import normalize_terminal, sha256
 from ..route_diff.sections import prepare_sections
 
-ADAPTER_VERSION = "1.1"
+ADAPTER_VERSION = "1.2"
 
 
 class HealthRouteReportError(ValueError):
@@ -91,7 +91,12 @@ def _parse_record(raw, record, *, source_id, device, command, prepared=None):
             or resolve_route_command(section.command) != command or section.host != device):
         return _unknown(parse_route_source(raw, input_format='nxos-route-text', start_line=body_start, end_line=body_end, **kwargs),
                         'collector interval or command boundary disagrees with manifest')
-    parsed = parse_route_source(raw, start_line=start, end_line=end, prepared=prepared, **kwargs)
+    completion = (canonical_sha256(record) if section.metadata.get('STATUS') == 'OK'
+                  and not section.metadata.get('ERROR')
+                  and sha256(raw).removeprefix('sha256:') == record.get('sha256', '').removeprefix('sha256:')
+                  and section.metadata.get('OUTPUT_FORMAT', 'text') == 'text' else None)
+    parsed = parse_route_source(raw, start_line=start, end_line=end, prepared=prepared,
+                                collector_manifest_sha256=completion, **kwargs)
     if len(parsed.document['commands']) != 1:
         return _unknown(parsed, 'collector must resolve exactly one route command')
     acquisition = parsed.document['commands'][0]
@@ -104,7 +109,7 @@ def _parse_record(raw, record, *, source_id, device, command, prepared=None):
         proof.update(completion_kind='manifest_record', manifest_record_sha256=canonical_sha256(record))
         for scope in parsed.document['scopes']:
             # Existing explicit-empty and nonempty Health evidence can use a verified manifest.
-            # Markerless empty tables still require a real next block/prompt.
+            # Markerless empty tables need the hash-verified proof supplied before parsing.
             if scope['parse_status'] == 'COMPLETE' and (scope['routes'] or scope['explicit_empty']):
                 scope.update(verification='verified', verification_reason=None, coverage='COMPLETE', health_eligible=True)
     return parsed
@@ -195,7 +200,7 @@ def load_health_routes(health, health_path):
     snapshot = json.loads(raw)
     validate_snapshot(snapshot)
     if (snapshot["snapshot_id"] != reference["snapshot_id"] or snapshot["versions"] != reference["versions"]
-            or reference["adapter_version"] != ADAPTER_VERSION):
+            or reference["adapter_version"] not in {"1.1", ADAPTER_VERSION}):
         raise RouteInputError("/route_diff", "RouteSnapshot reference or adapter version mismatch")
     sources = {}
     for source in snapshot["sources"]:
@@ -227,7 +232,7 @@ def assess_routes(before, after, effective, bundles, *, single=False):
         route = bundle["snapshot"]
         validate_snapshot(route)
         if (reference["config_sha256"] != canonical_sha256(config) or reference["snapshot_id"] != route["snapshot_id"]
-                or reference["versions"] != route["versions"] or reference["adapter_version"] != ADAPTER_VERSION
+                or reference["versions"] != route["versions"] or reference["adapter_version"] not in {"1.1", ADAPTER_VERSION}
                 or route["side"] != ("before" if health["phase"] == "before" else "after")):
             raise RouteInputError("/route_diff", "detailed snapshot does not match frozen Health context")
     left, right = (_side(b["snapshot"], side) for b, side in zip(bundles, ("before", "after")))

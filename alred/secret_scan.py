@@ -31,12 +31,8 @@ _RULE_DEFINITIONS: tuple[dict[str, str], ...] = (
     {"id": "NXOS_BANNER_SECRET_CANDIDATE", "confidence": "low", "scope": "nxos"},
 )
 
-_PRIVATE_KEY_BEGIN_RE = re.compile(
-    r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY-----"
-)
-_PRIVATE_KEY_END_RE = re.compile(
-    r"-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----"
-)
+_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN (?:[A-Z0-9-]+ )*PRIVATE KEY-----")
+_PRIVATE_KEY_END_RE = re.compile(r"-----END (?:[A-Z0-9-]+ )*PRIVATE KEY-----")
 _GENERIC_ASSIGNMENT_RE = re.compile(
     r"(?i)(?:^|[\s,{])[\"']?"
     r"(?:password|secret|token|api[-_]?key|client[-_]?secret|community)"
@@ -217,13 +213,38 @@ def scan_text(
     content_type: str = "text",
 ) -> list[SecretFinding]:
     """Scan text and return value-free findings in stable source order."""
+    return scan_lines(
+        content.splitlines(),
+        artifact_id=artifact_id,
+        path=path,
+        platform=platform,
+        content_type=content_type,
+    )
+
+
+class SecretScanLimitError(ValueError):
+    pass
+
+
+def scan_lines(
+    lines: Iterable[str],
+    *,
+    artifact_id: str,
+    path: str,
+    platform: str | None = None,
+    content_type: str = "text",
+    max_findings: int | None = None,
+) -> list[SecretFinding]:
+    """Scan text and return value-free findings in stable source order."""
     findings: list[SecretFinding] = []
-    lines = content.splitlines()
+    line_number = 0
     parents: list[tuple[int, str]] = []
     banner: str | None = None
     private_start: int | None = None
 
     for line_number, line in enumerate(lines, start=1):
+        if max_findings is not None and len(findings) > max_findings:
+            raise SecretScanLimitError("secret scan finding limit exceeded")
         if private_start is not None:
             if _PRIVATE_KEY_END_RE.search(line):
                 findings.append(
@@ -322,9 +343,11 @@ def scan_text(
                 artifact_id,
                 path,
                 private_start,
-                len(lines) or private_start,
+                line_number or private_start,
             )
         )
+    if max_findings is not None and len(findings) > max_findings:
+        raise SecretScanLimitError("secret scan finding limit exceeded")
     return findings
 
 
@@ -345,9 +368,7 @@ def sanitize_text(
         content_type=content_type,
     )
     high_by_start = {
-        finding.line: finding
-        for finding in findings
-        if finding.confidence == "high"
+        finding.line: finding for finding in findings if finding.confidence == "high"
     }
     output: list[str] = []
     line_number = 1

@@ -18,7 +18,7 @@
           "additionalProperties": false,
           "required": ["type", "value"],
           "properties": {
-            "type": {"enum": ["evidence-package", "running-config-import", "latest-operation", "operation", "file"]},
+            "type": {"enum": ["evidence-package", "running-config-import", "latest-operation", "operation", "file", "catalog-snapshot"]},
             "value": {"type": "string", "minLength": 1}
           }
         },

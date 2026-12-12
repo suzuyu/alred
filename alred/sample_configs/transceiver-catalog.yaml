@@ -1,0 +1,161 @@
+apiVersion: alred/v1
+kind: TransceiverCatalog
+spec:
+  revision: 2
+  target_models:
+  - N9K-C9336C-FX2
+  - N9K-C93180YC-FX3
+  compatibility_matrix: https://tmgmatrix.cisco.com/
+  entries:
+  - PID: SFP-10G-SR
+    Connector: LC-duplex
+    Media: MMF
+    Specification: OM3|OM4
+    MaxGbps: '10'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-455693.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-10G-LR
+    Connector: LC-duplex
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '10'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-455693.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-25G-SR-S
+    Connector: LC-duplex
+    Media: MMF
+    Specification: OM3|OM4|OM5
+    MaxGbps: '25'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736950.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-10/25G-CSR-S
+    Connector: LC-duplex
+    Media: MMF
+    Specification: OM3|OM4|OM5
+    MaxGbps: '25'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736950.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-10/25G-LR-S
+    Connector: LC-duplex
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '25'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736950.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-40G-SR4
+    Connector: MPO-12
+    Media: MMF
+    Specification: OM3|OM4
+    MaxGbps: '40'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-660083.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-40G-LR4
+    Connector: LC-duplex
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '40'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-660083.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-40G-SR-BD
+    Connector: LC-duplex
+    Media: MMF
+    Specification: OM3|OM4
+    MaxGbps: '40'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-660083.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-SR4-S
+    Connector: MPO-12
+    Media: MMF
+    Specification: OM3|OM4|OM5
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-LR4-S
+    Connector: LC-duplex
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-CWDM4-S
+    Connector: LC-duplex
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-PSM4-S
+    Connector: MPO-12-APC
+    Media: SMF
+    Specification: G.652
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-40/100-SRBD
+    Connector: LC-duplex
+    Media: MMF
+    Specification: OM3|OM4|OM5
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-H25G-CU3M
+    Connector: SFP28-integrated
+    Media: DAC
+    Specification: assembly
+    MaxGbps: '25'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736950.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-CU3M
+    Connector: QSFP28-integrated
+    Media: DAC
+    Specification: assembly
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: QSFP-100G-AOC3M
+    Connector: QSFP28-integrated
+    Media: AOC
+    Specification: assembly
+    MaxGbps: '100'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/datasheet-c78-736282.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: GLC-T
+    Connector: RJ45
+    Media: UTP
+    Specification: Cat5|Cat5e|Cat6|Cat6A
+    MaxGbps: '1'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/eos-eol-notice-c51-737325.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: GLC-TE
+    Connector: RJ45
+    Media: UTP
+    Specification: Cat5|Cat5e|Cat6|Cat6A
+    MaxGbps: '1'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/gigabit-ethernet-gbic-sfp-modules/datasheet-c78-366584.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED
+  - PID: SFP-10G-T-X
+    Connector: RJ45
+    Media: UTP
+    Specification: Cat6A|Cat7
+    MaxGbps: '10'
+    SourceURL: https://www.cisco.com/c/en/us/products/collateral/interfaces-modules/transceiver-modules/data_sheet_c78-455693.html
+    CheckedOn: '2026-09-23'
+    Compatibility: UNVERIFIED

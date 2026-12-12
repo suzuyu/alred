@@ -6,16 +6,15 @@ alred の通常利用、Python package、開発環境、エアギャップ環境
 ## 1. 推奨: GitHub Release binary
 
 Linux x86_64 では、互換範囲の広い `glibc 2.17` binary を標準 artifact とします。通常は Python の
-追加セットアップを必要としません。
+追加セットアップを必要としません。空の作業ディレクトリで次を実行します。SHA-256 が一致した場合にインストールします。
 
 ```bash
-curl -fL -O \
-  https://github.com/suzuyu/alred/releases/latest/download/alred-linux-x86_64-glibc217
-curl -fL -O \
-  https://github.com/suzuyu/alred/releases/latest/download/alred-linux-x86_64-glibc217.sha256
-sha256sum -c alred-linux-x86_64-glibc217.sha256
-mkdir -p "$HOME/.local/bin"
-install -m 0755 alred-linux-x86_64-glibc217 "$HOME/.local/bin/alred"
+base=https://github.com/suzuyu/alred/releases/latest/download
+asset=alred-linux-x86_64-glibc217
+curl -fLO "$base/$asset" &&
+  curl -fLO "$base/$asset.sha256" &&
+  sha256sum -c "$asset.sha256" &&
+  install -Dm755 "$asset" "$HOME/.local/bin/alred"
 ```
 
 `$HOME/.local/bin` が `PATH` にない場合は shell の設定へ追加します。
@@ -58,6 +57,8 @@ alred が生成する Evidence Package は別のデータ artifact です。実�
 
 ## 3. Python package として導入
 
+Git からの直接インストールで使えるのは CLI です。WebUI の画面は配布バイナリに含まれます。ソースから使う場合は次節の手順で準備してください。
+
 Python 3.11 以上が必要です。GitHub から直接導入する例:
 
 ```bash
@@ -84,8 +85,7 @@ uv run --frozen python alred.py --version
 uv run --frozen python alred.py --help
 ```
 
-開発規則と test は [CONTRIBUTING.md](../../CONTRIBUTING.md)、配布 binary の作成は
-[BUILD.md](../../BUILD.md)を参照してください。
+WebUI を使う場合は、続けて [画面のビルドと起動](common/WEBUI_STARTUP.md#起動)を行います。配布バイナリの作成は [ビルド手順](../../BUILD.md)を参照してください。
 
 ## 5. Shell completion
 

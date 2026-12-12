@@ -5,6 +5,7 @@
 !
 configure terminal
 !
+{% if l3vnis %}
 router bgp {{ local_as }}
 {% for l3 in l3vnis %}
 {% if l3._ownership.bgp_vrf_new %}
@@ -22,6 +23,7 @@ router bgp {{ local_as }}
 {% endif %}
 {% endfor %}
 !
+{% endif %}
 interface {{ nve_interface }}
 {% for l2 in l2vnis %}
 {% if l2._ownership.nve_new %}

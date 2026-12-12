@@ -200,6 +200,46 @@ def execute_config_session(
     raise_transport_errors: bool = False,
     cli_error_allowlist: Sequence[Mapping[str, Any]] = (),
     ignore_all_cli_errors: bool = False,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Reuse the executor with optional durable notifications and cancellation checks."""
+    completed = False
+    try:
+        result = _execute_config_commands(
+            connection,
+            commands,
+            now=now,
+            detect_cli_errors=detect_cli_errors,
+            raise_transport_errors=raise_transport_errors,
+            cli_error_allowlist=cli_error_allowlist,
+            ignore_all_cli_errors=ignore_all_cli_errors,
+            checkpoint=checkpoint,
+            on_event=on_event,
+        )
+        completed = True
+        return result
+    finally:
+        if completed or checkpoint is not None or on_event is not None:
+            try:
+                connection.exit_config_mode()
+            except Exception:
+                # Preserve the legacy raising-transport path when hooks are absent.
+                # Hook interruptions still leave mode cleanup to this wrapper.
+                pass
+
+
+def _execute_config_commands(
+    connection: Any,
+    commands: Iterable[str],
+    *,
+    now: Callable[[], datetime],
+    detect_cli_errors: bool = True,
+    raise_transport_errors: bool = False,
+    cli_error_allowlist: Sequence[Mapping[str, Any]] = (),
+    ignore_all_cli_errors: bool = False,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Send one command at a time and preserve response/unknown state."""
     command_list = list(commands)
@@ -207,7 +247,21 @@ def execute_config_session(
     state = "SUCCESS"
     first_failure: dict[str, Any] | None = None
     for index, command in enumerate(command_list, start=1):
+        if checkpoint is not None:
+            checkpoint()
         started_at = now()
+        from .runtime_dispatch import mutation
+        mutation()
+        if on_event is not None:
+            on_event(
+                "command_started",
+                {
+                    "index": index,
+                    "total": len(command_list),
+                    "command": command,
+                    "started_at": started_at.isoformat(timespec="seconds"),
+                },
+            )
         response = ""
         error = None
         status = "SUCCESS"
@@ -259,6 +313,8 @@ def execute_config_session(
         if allow_rule_id is not None:
             record["allow_rule_id"] = allow_rule_id
         results.append(record)
+        if on_event is not None:
+            on_event("command_completed", deepcopy(record))
         if status in {"FAILED", "UNKNOWN"}:
             first_failure = {
                 "command_index": index,
@@ -278,12 +334,6 @@ def execute_config_session(
                 "error": "stopped after previous command failure",
             }
         )
-    try:
-        connection.exit_config_mode()
-    except Exception:
-        # A failed exit does not change a known command result. The caller
-        # disconnects and performs post-collection before any retry.
-        pass
     return {
         "status": state,
         "commands": results,
@@ -297,9 +347,23 @@ def execute_save_session(
     command: str,
     success_marker: str | None,
     now: Callable[[], datetime],
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute a save command and return full evidence without retry."""
+    if checkpoint is not None:
+        checkpoint()
     started_at = now()
+    from .runtime_dispatch import mutation
+    mutation()
+    if on_event is not None:
+        on_event(
+            "save_started",
+            {
+                "command": command,
+                "started_at": started_at.isoformat(timespec="seconds"),
+            },
+        )
     response = ""
     error = None
     status = "SUCCESS"
@@ -318,15 +382,12 @@ def execute_save_session(
         ).rstrip()
         if success_marker and success_marker not in response:
             status = "FAILED"
-            error = (
-                f"save response does not contain success marker "
-                f"{success_marker!r}"
-            )
+            error = f"save response does not contain success marker {success_marker!r}"
     except Exception as exc:
         status = "UNKNOWN"
         error = f"{type(exc).__name__}: {exc}"
     completed_at = now()
-    return {
+    result = {
         "command": command,
         "started_at": started_at.isoformat(timespec="seconds"),
         "completed_at": completed_at.isoformat(timespec="seconds"),
@@ -334,6 +395,10 @@ def execute_save_session(
         "response": response,
         "error": error,
     }
+
+    if on_event is not None:
+        on_event("save_completed", deepcopy(result))
+    return result
 
 
 def execute_serial_devices(
@@ -351,6 +416,8 @@ def execute_serial_devices(
         | None
     ) = None,
     before_commands: Callable[[str], None] | None = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute serial:1 and stop the current/remaining devices on failure."""
     devices: dict[str, Any] = {
@@ -367,6 +434,8 @@ def execute_serial_devices(
         if not device_commands:
             devices[hostname]["status"] = "NO_CHANGE"
             continue
+        if checkpoint is not None:
+            checkpoint()
         connection = None
         try:
             connection = connect(hostname)
@@ -404,12 +473,17 @@ def execute_serial_devices(
                         "message": f"precheck failed: {message}",
                     }
                     break
+            if precheck is not None and precheck_status == "NO_CHANGE":
+                devices[hostname]["status"] = "NO_CHANGE"
+                continue
             if before_commands is not None:
                 before_commands(hostname)
             result = execute_config_session(
                 connection,
                 device_commands,
                 now=now,
+                checkpoint=checkpoint,
+                on_event=(lambda kind, record: on_event(hostname, kind, record)) if on_event is not None else None,
             )
             devices[hostname]["status"] = result["status"]
             devices[hostname]["commands"] = result["commands"]

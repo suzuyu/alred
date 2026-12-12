@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from datetime import datetime, timedelta
+from functools import wraps
 import getpass
 import json
 from pathlib import Path
@@ -32,6 +34,7 @@ from .managed_config import (
     execute_serial_devices,
     load_managed_config_commands,
 )
+from .health.execution_context import CONTEXT_RELATIVE_PATH, load_health_execution_context
 from .health.evaluator import compare_snapshots
 from .health.profile import load_resolved_profiles
 from .health.report import render_health_summary
@@ -249,6 +252,11 @@ def build_qualification_summary(
         validate_document(document, kind=artifact_kinds[name])
         artifacts[name] = artifact
 
+    context = load_health_execution_context(workspace.operation_root)
+    if ((context or {}).get("spec", {}).get("collection") or {}).get("ssh_bastion"):
+        path = _below_operation(workspace, workspace.operation_root / CONTEXT_RELATIVE_PATH)
+        artifacts["ssh_bastion_context"], _ = _document_artifact(path)
+
     target_release: str | None = None
     for host in devices:
         host_snapshot = snapshot.get("hosts", {}).get(host)
@@ -463,6 +471,51 @@ def validate_qualification_record(
             )
 
 
+def _qualification_connections(workspace, record, inventory, connect, disconnect, *,
+                               lock, route_connection, checkpoint, on_event):
+    """Use the existing channel adapter with the qualification approval pin."""
+    from .managed_route import connections
+    from .ssh_bastion import require_direct_operation_context
+
+    def checked():
+        lock.assert_held()
+        if checkpoint is not None:
+            checkpoint()
+        pinned = record["artifacts"].get("ssh_bastion_context")
+        context = load_health_execution_context(workspace.operation_root)
+        fixed = ((context or {}).get("spec", {}).get("collection") or {}).get("ssh_bastion")
+        if route_connection is not None or fixed or pinned:
+            if not pinned:
+                raise QualificationError("SSH 踏み台 context を含む qualification の再承認が必要です。")
+            path = _below_operation(workspace, workspace.operation_root / CONTEXT_RELATIVE_PATH)
+            if (pinned["path"] != str(path) or pinned["hash_mode"] != "canonical_json"
+                    or canonical_sha256(context) != pinned["sha256"] or not fixed):
+                raise QualificationError("qualification の固定 SSH 踏み台 context が変更されています。")
+            if route_connection is None:
+                require_direct_operation_context(workspace)
+            else:
+                # Validate the adapter type and target set before invoking it.
+                from .managed_route import RouteConnections
+                from .ssh_bastion import fail
+                if not isinstance(route_connection, RouteConnections) or route_connection.hosts != inventory:
+                    fail("qualification の踏み台対象が固定台帳と一致しません。", "SSH_ROUTE_CHANGED")
+                route_connection.verify(workspace)
+
+    checked()
+    connect, disconnect = connections(workspace, route_connection, inventory, connect, disconnect,
+        checkpoint=checked, on_event=on_event)
+    if route_connection is None:
+        from .managed_route import CheckedConnection
+        direct_connect, direct_disconnect = connect, disconnect
+        def checked_connect(host):
+            checked()
+            return CheckedConnection(direct_connect(host), host, checked, on_event or (lambda *args: None))
+        def checked_disconnect(connection):
+            direct_disconnect(connection.connection)
+        connect, disconnect = checked_connect, checked_disconnect
+    return connect, disconnect, checked
+
+
 def _normalized_running_config(text: str) -> list[str]:
     lines = [
         line.rstrip()
@@ -477,23 +530,55 @@ def _normalized_running_config(text: str) -> list[str]:
 def _expected_running_configs(
     snapshot: Mapping[str, Any],
     devices: list[str],
+    *, snapshot_path: str | Path | None = None,
 ) -> dict[str, list[str]]:
-    expected: dict[str, list[str]] = {}
+    return {
+        host: _normalized_running_config(body)
+        for host, body in pinned_running_config_bodies(
+            snapshot, devices, snapshot_path=snapshot_path
+        ).items()
+    }
+
+
+def pinned_running_config_bodies(
+    snapshot: Mapping[str, Any],
+    devices: list[str],
+    *,
+    snapshot_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Read fixed Config evidence with the same checks used immediately before apply."""
+    expected: dict[str, str] = {}
     for host in devices:
         source = snapshot["hosts"][host]["sources"].get("running_config")
         if not source or source.get("parse_status") != "parsed":
             raise QualificationError(
                 f"{host}: parsed before running-config evidence is required"
             )
-        path = _regular_file(source["file"])
+        candidate = Path(source["file"])
+        if not candidate.is_absolute():
+            if snapshot_path is None or ".." in candidate.parts:
+                raise QualificationError(f"{host}: relative running-config requires a pinned Snapshot path")
+            candidate = Path(snapshot_path).parent / candidate
+        if any(p.is_symlink() for p in [candidate, *candidate.parents]):
+            raise QualificationError(f"{host}: running-config source must not contain a symlink")
+        path = _regular_file(candidate)
         digest = source_sha256(path).removeprefix("sha256:")
-        if digest != source["sha256"]:
+        if digest != source["sha256"].removeprefix("sha256:"):
             raise QualificationError(
                 f"{host}: before running-config source hash mismatch"
             )
-        expected[host] = _normalized_running_config(
-            path.read_text(encoding="utf-8", errors="replace")
-        )
+        if "output_start_line" in source:
+            # A command transcript is not a Config body. Verify its exact
+            # collector envelope and canonical Config before selecting lines.
+            from .health.route_leak_sources import load_config
+            from .health.snapshot import SnapshotBuildError
+            from .config_body import ConfigBodyError
+            try:
+                expected[host], _ = load_config(snapshot, snapshot_path, host)
+            except (SnapshotBuildError, ConfigBodyError, OSError, ValueError, KeyError) as exc:
+                raise QualificationError(f"{host}: bounded running-config evidence is invalid") from exc
+        else:
+            expected[host] = path.read_text(encoding="utf-8", errors="replace")
     return expected
 
 
@@ -525,9 +610,15 @@ def _rollback_residual_references(
         )
     }
     findings: list[str] = []
+    deleted_svis = {cmd[3:].lower() for cmd in rollback_commands
+                    if re.fullmatch(r"no interface Vlan\d+", cmd, re.IGNORECASE)}
+    deleted_vlan_blocks = {f"vlan {vlan}" for vlan in deleted_vlans}
+    block = ""
     for line in current_lines:
         command = line.strip()
         lowered = command.lower()
+        if line == line.lstrip():
+            block = lowered
         for vrf in deleted_vrfs:
             if not re.search(
                 rf"(?<![\w.-]){re.escape(vrf)}(?![\w.-])",
@@ -540,6 +631,11 @@ def _rollback_residual_references(
                 f"vrf {vrf}".lower(),
                 f"vrf member {vrf}".lower(),
             }
+            # The label disappears with its approved VLAN/SVI block. Commands
+            # elsewhere containing the same VRF name still require review.
+            if ((block in deleted_vlan_blocks and lowered == f"name {vrf}".lower()) or
+                    (block in deleted_svis and lowered == f"description {vrf}".lower())):
+                continue
             if lowered not in allowed:
                 findings.append(f"VRF {vrf}: {command}")
         for vlan in deleted_vlans:
@@ -618,6 +714,61 @@ def _write_device_evidence(
         )
 
 
+def _qualification_dispatch(mode):
+    """Persist notifications around the existing executor, including exceptions."""
+    def decorate(executor):
+        @wraps(executor)
+        def execute(workspace, record, **kwargs):
+            lock, now = kwargs["lock"], kwargs["now"]
+            lock.assert_held()
+            observer = kwargs.get("on_event")
+            dispatched = False
+            evidence = {"schema_version": 1, "change_id": workspace.change_id,
+                        "mode": mode, "status": "NOT_STARTED", "events": []}
+            path = (workspace.operation_root / "qualification" / mode / "attempts"
+                    / secrets.token_hex(16) / "events.json")
+
+            def persist():
+                atomic_write_bytes(workspace.operation_root, path,
+                    (json.dumps(evidence, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+
+            def event(host, kind, item):
+                nonlocal dispatched
+                if kind in {"command_started", "save_started"} and not str(item.get("command", "")).lstrip().lower().startswith("show "):
+                    dispatched = True
+                    evidence["status"] = "UNKNOWN"
+                evidence["events"].append({"host": host, "kind": kind, "record": deepcopy(item)})
+                persist()  # Durable intent precedes observer and transport.
+                if observer is not None:
+                    observer(host, kind, deepcopy(item))
+
+            kwargs["on_event"] = event
+            try:
+                result = executor(workspace, record, **kwargs)
+            except BaseException:
+                evidence["status"] = "UNKNOWN" if dispatched else "NOT_STARTED"
+                if evidence["events"]:
+                    persist()
+                state = load_operation_metadata(workspace.operation_root)["spec"]["workflow_state"]
+                target = {"apply_running": "device_state_unknown" if dispatched else "apply_failed",
+                          "rollback_running": "rollback_required",
+                          "qualification_save_running": "qualification_save_failed"}.get(state)
+                if target:
+                    transition_workflow(workspace, target, lock=lock,
+                        reason="qualification_boundary_interrupted", now=now())
+                    if mode == "apply":
+                        transition_workflow(workspace, "rollback_required", lock=lock,
+                            reason="qualification_boundary_manual_recovery_required", now=now())
+                raise
+            evidence["status"] = result["status"]["result"]
+            if evidence["events"]:
+                persist()
+            return result
+        return execute
+    return decorate
+
+
+@_qualification_dispatch("apply")
 def execute_qualification_apply(
     workspace: OperationWorkspace,
     record: Mapping[str, Any],
@@ -628,6 +779,9 @@ def execute_qualification_apply(
     lock: OperationLock,
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
+    route_connection: Any = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Execute an approved 9000v candidate without save or automatic retry."""
     lock.assert_held()
@@ -636,6 +790,12 @@ def execute_qualification_apply(
         record,
         expected_change_id=workspace.change_id,
         now=started_at,
+    )
+    from .allocation_overlay import ApplyGuard, reject_qualification
+    reject_qualification(workspace, record)
+    connect, disconnect, checked = _qualification_connections(
+        workspace, record, inventory_hosts, connect, disconnect,
+        lock=lock, route_connection=route_connection, checkpoint=checkpoint, on_event=on_event,
     )
     metadata = load_operation_metadata(workspace.operation_root)
     if metadata["spec"]["workflow_state"] != "approved":
@@ -656,7 +816,7 @@ def execute_qualification_apply(
     snapshot_artifact = record["artifacts"]["before_snapshot"]
     plan = _load_document(_regular_file(plan_artifact["path"]))
     snapshot = _load_document(_regular_file(snapshot_artifact["path"]))
-    expected_configs = _expected_running_configs(snapshot, devices)
+    expected_configs = _expected_running_configs(snapshot, devices, snapshot_path=snapshot_artifact["path"])
     commands: dict[str, list[str]] = {}
     config_artifacts: dict[str, dict[str, str]] = {}
     for host in devices:
@@ -690,6 +850,7 @@ def execute_qualification_apply(
     def before_commands(_host: str) -> None:
         nonlocal commands_started
         if not commands_started:
+            allocation_guard.start()
             transition_workflow(
                 workspace,
                 "apply_running",
@@ -701,15 +862,18 @@ def execute_qualification_apply(
         if interrupt_guard is not None:
             interrupt_guard.mark_device_commands_started()
 
-    serial_result = execute_serial_devices(
-        devices,
-        commands,
-        connect=connect,
-        disconnect=disconnect,
-        precheck=precheck,
-        before_commands=before_commands,
-        now=now,
-    )
+    with ApplyGuard(workspace, plan, lock) as allocation_guard:
+        serial_result = execute_serial_devices(
+            devices,
+            commands,
+            connect=connect,
+            disconnect=disconnect,
+            precheck=precheck,
+            before_commands=before_commands,
+            checkpoint=checked,
+            on_event=on_event,
+            now=now,
+        )
     completed_at = now()
     if not commands_started:
         transition_workflow(
@@ -772,6 +936,7 @@ def execute_qualification_apply(
     return execution
 
 
+@_qualification_dispatch("rollback")
 def execute_qualification_rollback(
     workspace: OperationWorkspace,
     record: Mapping[str, Any],
@@ -783,6 +948,9 @@ def execute_qualification_rollback(
     lock: OperationLock,
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
+    route_connection: Any = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Run the pinned qualification rollback without saving.
 
@@ -798,6 +966,10 @@ def execute_qualification_rollback(
         expected_change_id=workspace.change_id,
         now=started_at,
         allow_expired=True,
+    )
+    connect, disconnect, checked = _qualification_connections(
+        workspace, record, inventory_hosts, connect, disconnect,
+        lock=lock, route_connection=route_connection, checkpoint=checkpoint, on_event=on_event,
     )
     metadata = load_operation_metadata(workspace.operation_root)
     workflow_state = metadata["spec"]["workflow_state"]
@@ -848,7 +1020,7 @@ def execute_qualification_rollback(
         raise QualificationError(
             "current rollback snapshot predates qualification apply"
         )
-    expected_configs = _expected_running_configs(snapshot, devices)
+    expected_configs = _expected_running_configs(snapshot, devices, snapshot_path=snapshot_path)
 
     plan_artifact = record["artifacts"]["execution_plan"]
     rollback_artifact = record["artifacts"]["rollback_plan"]
@@ -928,6 +1100,8 @@ def execute_qualification_rollback(
         disconnect=disconnect,
         precheck=precheck,
         before_commands=before_commands,
+        checkpoint=checked,
+        on_event=on_event,
         now=now,
     )
     completed_at = now()
@@ -972,6 +1146,7 @@ def execute_qualification_rollback(
     return execution
 
 
+@_qualification_dispatch("save")
 def execute_qualification_baseline_save(
     workspace: OperationWorkspace,
     record: Mapping[str, Any],
@@ -984,6 +1159,9 @@ def execute_qualification_baseline_save(
     lock: OperationLock,
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
+    route_connection: Any = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Verify the restored baseline and qualify NX-OS config save."""
     lock.assert_held()
@@ -992,6 +1170,10 @@ def execute_qualification_baseline_save(
         record,
         expected_change_id=workspace.change_id,
         now=started_at,
+    )
+    connect, disconnect, checked = _qualification_connections(
+        workspace, record, inventory_hosts, connect, disconnect,
+        lock=lock, route_connection=route_connection, checkpoint=checkpoint, on_event=on_event,
     )
     metadata = load_operation_metadata(workspace.operation_root)
     if metadata["spec"]["workflow_state"] != "rolled_back_and_verified":
@@ -1035,7 +1217,7 @@ def execute_qualification_baseline_save(
             record["artifacts"]["before_snapshot"]["path"],
         )
     )
-    expected_configs = _expected_running_configs(before, devices)
+    expected_configs = _expected_running_configs(before, devices, snapshot_path=record["artifacts"]["before_snapshot"]["path"])
     device_results: dict[str, dict[str, Any]] = {
         host: {
             "status": "NOT_STARTED",
@@ -1083,6 +1265,7 @@ def execute_qualification_baseline_save(
     for host in devices:
         connection = None
         try:
+            checked()
             connection = connect(host)
             _running, diff = inspect_baseline(host, connection)
             device_results[host]["running_config_equal"] = True
@@ -1116,6 +1299,7 @@ def execute_qualification_baseline_save(
         for host in devices:
             connection = None
             try:
+                checked()
                 connection = connect(host)
                 _running, diff = inspect_baseline(host, connection)
                 device_results[host]["running_config_equal"] = True
@@ -1135,6 +1319,8 @@ def execute_qualification_baseline_save(
                     connection,
                     command=save_command,
                     success_marker=success_marker,
+                    checkpoint=checked,
+                    on_event=(lambda kind, item: on_event(host, kind, item)) if on_event is not None else None,
                     now=now,
                 )
                 device_results[host]["save"] = save
@@ -1383,10 +1569,12 @@ def verify_qualification_rollback(
     before_configs = _expected_running_configs(
         before,
         list(record["target"]["devices"]),
+        snapshot_path=before_path,
     )
     rollback_configs = _expected_running_configs(
         rollback,
         list(record["target"]["devices"]),
+        snapshot_path=rollback_path,
     )
     for host in record["target"]["devices"]:
         before_semantic = (

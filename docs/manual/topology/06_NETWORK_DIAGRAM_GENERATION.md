@@ -76,6 +76,7 @@ Overlay Service の route 到達性は、対応する Type-5 と destination VRF
 | `--link-diagnostics <file>` | 直接 CSV／Containerlab 入力で既存の `link-diagnostics.yaml` を使用する |
 | `--no-overlay-service` | Overlay Service を除外した 8 page を生成する |
 | `--no-group-by-role`／`--no-group-by-site` | role grouping または自動 site grouping を無効化する |
+| `--include-dci-boundaries` | Project の保存済みカタログ、または境界情報を含む検証済み Evidence Package から、登録済みの管理外 PE・閉域参照を物理構成図へ追加する |
 
 `--all-overlay-details --overlay-detail-format markdown,drawio` は全 VRF の両形式を生成する。大規模環境で review 対象が限定される場合は、
 `--service <site>/<vrf>` または他の selector と別の `--output-dir` を使用する。
@@ -104,28 +105,28 @@ hub 左列／spoke 右列へ配置する。逆方向 route leak は 2 lane に�
 
 `generate-network-diagram` が生成する成果物は次のとおりである。Evidence Package 使用時の再生成検証用 file も含む。
 
-| 生成物 | 生成条件 | 内容 | Example |
-|---|---|---|---|
-| `links_confirmed.csv` | 常時 | 複数 evidence で確認できた canonical link | [confirmed link](examples/quick-start/links_confirmed.example.csv) |
-| `links_candidates.csv` | 常時 | 片方向または未確定の review 対象 link | [candidate link](examples/quick-start/links_candidates.example.csv) |
-| `link-diagnostics.yaml` | 常時 | coverage、不整合、警告、未評価 claim、影響 device、未解決 peer reference、非相互 description の逆方向比較 evidence を含む schema 付き結果 | [Link Normalization](02_LINK_NORMALIZATION.md) |
-| `mismatch-links.md` | 常時 | Summary、Affected Devices、mismatch、warning、unknown、未解決 peer reference、および診断ごとの期待値／実測値／差分理由。未評価 claim は Summary の件数だけを表示 | [Link Normalization](02_LINK_NORMALIZATION.md) |
-| `normalized-links.regenerated.csv` | Evidence Package 使用時 | Package の固定 source から再生成した confirmed link | [Link Normalization](02_LINK_NORMALIZATION.md) |
-| `link-verification.json` | Evidence Package 使用時 | Package 同梱 link と再生成 link の semantic hash 検証結果 | [Link Normalization](02_LINK_NORMALIZATION.md) |
-| `normalization-manifest.yaml` | Evidence Package 使用時 | normalizer version と検証済み semantic hash | [Link Normalization](02_LINK_NORMALIZATION.md) |
-| `topology-graph.md` | 常時 | Physical topology の Mermaid | [Physical sample](examples/single-site-fabric/topology-graph.md) |
-| `topology_underlay.md` | 常時 | Underlay address／session の Mermaid | [Underlay sample](examples/single-site-fabric/topology_underlay.md) |
-| `topology_evpn.md` | 常時 | EVPN RR／VTEP／session の Mermaid | [EVPN sample](examples/single-site-fabric/topology_evpn.md) |
-| `evpn-control-plane-model.yaml` | 常時 | EVPN node、session、diagnostic の canonical model | [EVPN model sample](examples/single-site-fabric/evpn-control-plane-model.yaml) |
-| `evpn-session-links.csv` | 常時 | EVPN session の review 用一覧 | [EVPN CSV sample](examples/single-site-fabric/evpn-session-links.csv) |
-| `topology_overlay_service.md` | Overlay Service 有効時 | VRF／VNI／route leak の Mermaid Summary | [Overlay Summary sample](examples/single-site-fabric/topology_overlay_service.md) |
-| `overlay-service-model.yaml` | Overlay Service 有効時 | service、placement、route leak の canonical model | [Overlay model sample](examples/single-site-fabric/overlay-service-model.yaml) |
-| `overlay-service-links.csv` | Overlay Service 有効時 | 有向 route leak の review 用一覧 | [Overlay CSV sample](examples/single-site-fabric/overlay-service-links.csv) |
-| `overlay-services/*.md` | Overlay Service Detail で `markdown` を選択時 | VRF 単位の設定・RT・placement Detail | [tenant1 Markdown sample](examples/single-site-fabric/overlay-services/adc_tenant1-vpc1-faa720c4.md) |
-| `overlay-services/*.drawio` | Overlay Service Detail で `drawio` を選択時 | VRF 単位の編集可能な Detail | [tenant1 draw.io sample](examples/single-site-fabric/overlay-services/adc_tenant1-vpc1-faa720c4.drawio) |
-| `topology-graph.drawio` | `--all-graph` 未指定時 | `--direction` で選択した単一 view の draw.io | [Diagram Rendering](03_DIAGRAM_RENDERING.md) |
-| `topology-graph-all.drawio` | `--all-graph` 指定時 | 4 view × TD／LR、Topology Confirmed Links、role 定義済み node だけの Topology Defined Roles を収容する 10 page draw.io。confirmed-only page は非表示診断がある場合に分類別件数と `mismatch-links.md` への参照を警告表示 | [10-page draw.io sample](examples/single-site-fabric/topology-graph-all.drawio) |
-| `network-diagram-manifest.yaml` | 常時 | source、実効 option、入力・成果物 hash、Detail 選択結果 | [Manifest sample](examples/single-site-fabric/network-diagram-manifest.yaml) |
+| 生成物 | 生成条件 | 内容 |
+|---|---|---|
+| `links_confirmed.csv` | 常時 | 複数 evidence で確認できた canonical link |
+| `links_candidates.csv` | 常時 | 片方向または未確定の review 対象 link |
+| `link-diagnostics.yaml` | 常時 | coverage、不整合、警告、未評価 claim、影響 device、未解決 peer reference、非相互 description の逆方向比較 evidence を含む schema 付き結果 |
+| `mismatch-links.md` | 常時 | Summary、Affected Devices、mismatch、warning、unknown、未解決 peer reference、および診断ごとの期待値／実測値／差分理由。未評価 claim は Summary の件数だけを表示 |
+| `normalized-links.regenerated.csv` | Evidence Package 使用時 | Package の固定 source から再生成した confirmed link |
+| `link-verification.json` | Evidence Package 使用時 | Package 同梱 link と再生成 link の semantic hash 検証結果 |
+| `normalization-manifest.yaml` | Evidence Package 使用時 | normalizer version と検証済み semantic hash |
+| `topology-graph.md` | 常時 | Physical topology の Mermaid |
+| `topology_underlay.md` | 常時 | Underlay address／session の Mermaid |
+| `topology_evpn.md` | 常時 | EVPN RR／VTEP／session の Mermaid |
+| `evpn-control-plane-model.yaml` | 常時 | EVPN node、session、diagnostic の canonical model |
+| `evpn-session-links.csv` | 常時 | EVPN session の review 用一覧 |
+| `topology_overlay_service.md` | Overlay Service 有効時 | VRF／VNI／route leak の Mermaid Summary |
+| `overlay-service-model.yaml` | Overlay Service 有効時 | service、placement、route leak の canonical model |
+| `overlay-service-links.csv` | Overlay Service 有効時 | 有向 route leak の review 用一覧 |
+| `overlay-services/*.md` | Overlay Service Detail で `markdown` を選択時 | VRF 単位の設定・RT・placement Detail |
+| `overlay-services/*.drawio` | Overlay Service Detail で `drawio` を選択時 | VRF 単位の編集可能な Detail |
+| `topology-graph.drawio` | `--all-graph` 未指定時 | `--direction` で選択した単一 view の draw.io |
+| `topology-graph-all.drawio` | `--all-graph` 指定時 | 4 view × TD／LR、Topology Confirmed Links、role 定義済み node だけの Topology Defined Roles を収容する 10 page draw.io。confirmed-only page は非表示診断がある場合に分類別件数と `mismatch-links.md` への参照を警告表示 |
+| `network-diagram-manifest.yaml` | 常時 | source、実効 option、入力・成果物 hash、Detail 選択結果 |
 
 `--no-overlay-service` 指定時は Overlay Service Summary、model、CSV、Detail を生成しない。Detail の生成件数と形式は
 selector、`--overlay-detail-limit`、`--all-overlay-details`、`--overlay-detail-format` によって変わる。
@@ -167,3 +168,158 @@ alred generate-graphviz \
   --roles imported-evidence/<package-id>/policy/roles.resolved.yaml \
   --sites imported-evidence/<package-id>/policy/sites.resolved.yaml
 ```
+
+
+### 物理構成図のみの生成
+
+`--physical-only` を指定すると物理 Mermaid／draw.io と接続診断だけを生成し、
+Underlay／EVPN／Overlay の解析は行いません。Web の「接続情報・構成図」も、論理図を選択しない既定の生成ではこの指定を使います。
+BGP／EVPN コマンドが未対応の機器を含んでいても、そのログの解析失敗で物理図生成を止めません。
+不整合な物理接続は従来どおり診断・赤線表示の対象です。
+
+```bash
+alred generate-network-diagram --latest-per-device --project-dir . --physical-only --output-dir output/physical
+```
+
+`--all-graph` や Overlay の選択・詳細指定とは併用できません。
+生成対象は `network-diagram-manifest.yaml` の views／artifacts で確認してください。
+既存出力先の今回対象外の file は削除しません。新しい出力ディレクトリの使用を推奨します。
+指定しない CLI の一括生成は従来どおり論理図も含み、EVPN 解析失敗を成功として扱いません。
+
+### 受領済み Package から設置・ケーブル帳票も作成する
+
+```bash
+alred generate-network-diagram --evidence-package imported-evidence/EXAMPLE-PACKAGE --include-cables --physical-only --output-dir output/package-physical
+```
+
+`EXAMPLE-PACKAGE` を実際の受領済み Package ID に置き換えてください。Project 登録は不要です。
+物理図だけでよい場合は上記の `--physical-only` を指定します。従来の全 view 生成も可能です。
+Package 内の inventory・Config・Collection Manifest を使い、未収集情報は UNKNOWN とします。
+管理外対向はホスト名・ポート名以外を推測しません。台帳内だけなら `--physical-inventory-only` を追加します。
+原文 Config を含む Package は `--acknowledge-sensitive-config` が必要です。
+DeviceID の `package:` 接頭辞は Package 内の識別子であり、Project の機器 ID とは異なります。
+
+接続一覧とケーブル帳票の実速度は保存済み `show interface status` の connected ポートに限ります。
+SFP 公称上限とは別の値です。停止・未収集・未知形式・重複ポートは未取得とします。
+新しい補足情報を見るには構成図を明示更新してください。古い生成結果は変更しません。
+
+### Web の結線を確認する
+
+構成図の結線をクリックすると、図の下に両端のホスト・ポート・SFP・速度と診断理由を表示します。
+CONFLICT の場合は code・観測した対向・description の対向・推奨確認を確認してください。
+既存の保存済み世代に対応する診断があれば再生成は不要です。理由が未保存の場合や
+参照権限の範囲で非公開の場合は、その旨を表示します。線色だけから原因を補いません。
+表示は保存済み世代の情報であり、現在のリンク稼働状態を照会する操作ではありません。
+
+### ケーブル工事計画の追加
+
+`--include-cables --cable-plan cable-plan.csv` で観測値を残したまま計画列を追加できます。
+CSV の列順は次のとおりです。CableID と両端の DeviceID・Port は同じ生成元の帳票から転記してください。
+
+```csv
+CableID,FromDeviceID,FromPort,ToDeviceID,ToPort,PlannedFromSFP,PlannedToSFP,PlannedSpecification,PlannedCategory,PlannedPatch,PlannedLengthM
+```
+
+SFP の計画が空欄なら観測した SFP を計画の評価に使用します。規格が未指定なら互換性は UNKNOWN です。
+計画の接続先が現在の帳票と異なる場合は生成を中止します。UNVERIFIED は工事可能の保証ではありません。
+Web は一括更新の「ケーブル工事計画 CSV」から入力し、同じ画面の帳票とダウンロードで確認できます。
+
+### 設置 Config の生成元を直接投入へ渡す
+
+Web は単一 Fabric を選び、設置計画の生成結果から「生成元を引き継いで直接 Config 投入へ」を押します。
+遷移だけでは投入しません。機器アクセスの変更許可・予約・接続認証・投入確認を行ってください。
+計画時と投入直前の location が違うと停止します。入力方式を変更すると生成元の引継ぎは解除されます。
+
+CLI の場合は生成ディレクトリ内の `config/` と `location-plan.json` を一組で指定します。
+
+```bash
+alred push-config-dir --hosts hosts.yaml --input-dir ./location-plan/config --file-suffix .cfg --location-plan ./location-plan/location-plan.json --username DEVICE_USER --ask-pass --workers 1 --fail-fast
+```
+
+生成先が世代管理される場合は `current.json` が指す generation 内の両パスを指定してください。
+設定保存は必要なときだけ `--write-memory` を追加します。逆変更案は自動では投入しません。
+
+### Web の Underlay／EVPN と工事計画の編集
+
+「一括更新」で Underlay／EVPN の追加生成を選ぶと、同じ保存済み入力を使用して生成します。
+結果の「表示ビュー」で Physical／Underlay／EVPN を切り替えます。保存済みの旧世代に
+論理 view がない場合は追加生成が必要です。EVPN の線は物理ケーブルではありません。
+表示範囲はヘッダーの機器範囲と閲覧権限に従います。追加生成した世代のダウンロードタブで
+`topology_underlay.md`／`topology_evpn.md` と対応する `.drawio` を取得できます。
+世代全体の取得権限が必要です。部分範囲の閲覧だけでは元の全体ファイルを取得できません。
+
+ケーブルタブでは接続行を選び、計画 SFP・規格・用途・パッチ・長さを編集できます。
+一括更新へ反映した後、入力確認・実行を行ってください。変更だけでは再生成されません。
+下書きは同画面内のタブ・分類・ページ切替で維持し、選択した行だけを引き継ぎます。
+再読込、Project・機器範囲・生成世代の変更で下書きは破棄されます。
+
+### Project の DCI 管理外 PE・閉域参照
+
+公開する `dci.yaml` の domain に次の例を参考にして
+`transport` を追加します。例の YAML は既存 domain に追加する fragment です。
+参加 Fabric・BGW・共有 RS を既存の group と endpoint 定義で指定し、plan／publish 後に生成します。
+PE の管理 IP・認証情報は登録しません。PE は description／LLDP の対向名を照合する管理外参照です。
+
+公開済み Project のルートで、各機器の最新保存済みデータから生成する例です。
+
+```bash
+alred generate-network-diagram \
+  --project-dir . \
+  --latest-per-device \
+  --include-dci-boundaries \
+  --output-dir output/topology-dci
+```
+
+Web の「接続情報・構成図 → 一括更新」では、同じ catalog 入力から境界を追加します。
+ヘッダーで DCI を選択する場合は、参加 Fabric と共有 RS の全所有範囲の参照権限が必要です。
+図内で参加 Fabric を除外すると、その domain の PE・閉域も非表示になります。
+Fabric 未所属の共有 RS はヘッダーの機器範囲に従って表示されます。
+
+PE・閉域のクリックは管理外参照の詳細を開きます。結線のクリックで登録値・観測との不一致理由を確認できます。
+一致した片方向観測も接続確定ではありません。未観測は UNKNOWN、不一致は赤線の CONFLICT として表示します。
+PE→閉域は所属の参照で、物理ケーブルや内部の P router を表しません。
+この登録参照は接続一覧・工事ケーブル CSV・機器操作の対象に追加しません。
+通常の LinkDiagnostics は収集データの接続診断であり、登録回線との比較理由は境界の線の詳細で確認します。
+元の Project を参照できない環境では、[DCI の PE・閉域参照を持ち出す](#dci-の-pe閉域参照を持ち出す)の手順で境界を含めてください。
+
+
+### DCI の PE・閉域参照を持ち出す
+
+Project の公開台帳に登録済みの境界は、Package 作成時に明示して含めます。
+CLI 単独で実施でき、Web login は必要ありません。
+
+```bash
+alred evidence-package create --project-dir ./projects/lab-a --latest-saved --profile digital-twin --include-dci-boundaries --output-dir ./evidence-packages
+alred evidence-package import --bundle ./evidence-packages/<package-id>.tar.gz --output-dir ./imported-evidence
+alred generate-network-diagram --evidence-package ./imported-evidence/<package-id> --include-dci-boundaries --physical-only --output-dir ./network-diagram
+```
+
+`<package-id>` は作成結果の ID に置き換えます。元の全 BGW・RS を含む domain だけが収録されます。
+登録済みの境界と収集日時は別の情報で、所属参照は物理接続の証明ではありません。
+元 Project がなくても描画できます。resource がない旧 Package では描画の option を外してください。
+Web の「データ管理 → ダウンロード → Evidence Package」では「DCI の PE・閉域参照を含める」を選びます。
+確認時点の登録版を固定し、構成図の生成も同じ Package と共通 renderer を使用します。
+
+### Web の Overlay Service 概要を確認する
+
+「接続情報・構成図 → 一括更新」で「Overlay Service 概要も生成する」を選び、入力・対象を確認して生成します。
+生成後、同じ画面の「構成図 → 表示ビュー」で「Overlay Service（サービス概要）」を選べます。
+Underlay／EVPN の追加生成は別のチェックで選択できます。いずれも既定は OFF です。
+
+概要のサービスは機器ではなく、RT／AF に基づく論理関係です。Config の設定と現在の通信到達性は区別します。
+サービスをクリックするか「サービス詳細」から選択すると、同じタブで VRF／VNI／Gateway／配置を確認できます。機器への収集・設定操作を開始することはありません。線を選ぶと論理関係のラベルを確認できます。
+生成対象の全機器を含む閲覧範囲・図の Fabric フィルターの場合に表示し、部分権限ではサービス名や隠れた機器名を返しません。
+表示されない場合は閲覧可能な範囲で明示的に再生成してください。既存の物理図は範囲別に閲覧できます。
+
+「ダウンロード」から `topology_overlay_service.drawio`／`.md` と、CLI と同じ
+`topology-graph-all.drawio` を取得できます。同等 CLI は `--all-graph --directions` と
+`--overlay-detail-limit 20 --overlay-detail-format markdown,drawio` を明示し、既存の固定入力を再利用します。個別サービスの `.md`／`.drawio` は `overlay-services/` 配下から取得できます。詳細は最大 20 件で、省略があれば案内を確認して対象を絞るか CLI の詳細生成を使用してください。
+
+### 生成物のサンプル
+
+- [確定した結線 4 本](examples/quick-start/links_confirmed.example.csv)
+- [未確定の候補](examples/quick-start/links_candidates.example.csv)。この例では 0 件のため、ヘッダーだけが出力されます。
+- [物理・Underlay・EVPN・Overlay の各図と draw.io](examples/single-site-fabric/README.md)
+- [VRF ごとの詳細で VLAN と Gateway を確認する例](examples/single-site-fabric/offline/tenant-blue.md)
+
+<!-- end-public-manual -->

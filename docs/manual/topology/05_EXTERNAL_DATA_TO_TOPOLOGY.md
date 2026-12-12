@@ -79,6 +79,4 @@ alred generate-drawio \
 - LLDP と description が不一致の場合は一方を消さず warning と candidate を確認する。
 - raw config、hostname、管理 address を外部共有または commit する前に情報開示範囲を確認する。
 
-入力仕様の正本は
-[External Running Config Import Design](../../design/common/EXTERNAL_RUNNING_CONFIG_IMPORT_DESIGN.md)、link 判定は
-[Link Discovery and Normalization Design](../../design/topology/LINK_DISCOVERY_AND_NORMALIZATION_DESIGN.md) を参照する。
+リンクの判定方法は [結線情報の正規化](02_LINK_NORMALIZATION.md) を参照してください。

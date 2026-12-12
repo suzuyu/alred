@@ -36,14 +36,18 @@ class TerminalText:
     lines: tuple[SourceLine, ...]
     operations: tuple[dict, ...]
     diagnostics: tuple[dict, ...]
+    transcript_prefix: dict | None = None
 
     def manifest(self) -> dict:
-        return dict(version=TERMINAL_ADAPTER_VERSION, raw_sha256=sha256(self.raw),
+        result = dict(version=TERMINAL_ADAPTER_VERSION, raw_sha256=sha256(self.raw),
                     normalized_sha256=sha256(self.text.encode("utf-8")),
                     mapping=[dict(normalized_line=line.number, raw_start_line=line.number,
                                   raw_end_line=line.number, raw_start_byte=line.start_byte,
                                   raw_end_byte=line.end_byte) for line in self.lines],
                     operations=list(self.operations), diagnostics=list(self.diagnostics))
+        if self.transcript_prefix is not None:
+            result["transcript_prefix"] = self.transcript_prefix
+        return result
 
 
 def normalize_terminal(raw: bytes, *, control: ProcessingControl | None = None) -> TerminalText:
@@ -97,3 +101,43 @@ def normalize_terminal(raw: bytes, *, control: ProcessingControl | None = None) 
         offset += len(physical_line)
     control.checkpoint("normalize", len(physical), len(physical))
     return TerminalText(raw, normalized.decode("utf-8"), tuple(lines), tuple(operations), tuple(diagnostics))
+
+
+def normalize_prefixed_terminal(raw, mode, *, control=None, input_id="input"):
+    """Normalize a preprocessed view while all evidence still addresses the original."""
+    from ..transcript_prefix import transform
+    result = transform(raw, mode, input_id=input_id)
+    terminal = normalize_terminal(result.data, control=control)
+    if mode == "none":
+        return terminal
+    from bisect import bisect_left, bisect_right
+    mapping = result.manifest["mapping"]
+    starts = [r["preprocessed_start_byte"] for r in mapping]
+    removals = {r["line"]: r for r in result.manifest["removed"]}
+
+    def offset(value, *, end=False):
+        index = (bisect_left(starts, value) if end else bisect_right(starts, value)) - 1
+        if index < 0:
+            return value
+        row = mapping[index]
+        relative = value - row["preprocessed_start_byte"]
+        removal = removals.get(row["line"])
+        delta = 0
+        if removal:
+            boundary = removal["raw_start_byte"] - row["raw_start_byte"]
+            if relative > boundary or relative == boundary and not end:
+                delta = removal["raw_end_byte"] - removal["raw_start_byte"]
+        return row["raw_start_byte"] + relative + delta
+
+    def remap(item):
+        item = dict(item)
+        for name in ("raw_start_byte", "raw_end_byte"):
+            if name in item:
+                item[name] = offset(item[name], end=name.endswith("end_byte"))
+        return item
+
+    lines = tuple(SourceLine(index + 1, row["raw_start_byte"], row["raw_end_byte"],
+                             terminal.lines[index].text if index < len(terminal.lines) else "")
+                  for index, row in enumerate(mapping))
+    return TerminalText(raw, terminal.text, lines, tuple(remap(o) for o in terminal.operations),
+                        tuple(remap(d) for d in terminal.diagnostics), result.manifest)

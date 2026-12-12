@@ -1,0 +1,18 @@
+api_version: alred/v1
+kind: OverlayDeviceGroups
+metadata:
+  name: site1-single-site-fabric
+spec:
+  device_groups:
+    site1-vpc-pair-01:
+      devices:
+      - site1-leaf01
+      - site1-leaf02
+    site1-vpc-pair-02:
+      devices:
+      - site1-leaf03
+      - site1-leaf04
+    site1-all-vtep-leafs:
+      groups:
+      - site1-vpc-pair-01
+      - site1-vpc-pair-02

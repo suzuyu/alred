@@ -1,53 +1,18 @@
-## 概要
-
-## 変更領域
-
-- [ ] Common
-- [ ] Device access and collection
-- [ ] Network Operations
-- [ ] Containerlab
-- [ ] Topology
-- [ ] Documentation
-
-## 変更内容
-
-## 設計への影響
-
-- [ ] 設計変更なし
-- [ ] 設計書更新済み
-- [ ] ADR追加済み
-- [ ] `IMPLEMENTATION_STATUS.md`更新済み
+## 変更の目的と利用者への影響
 
 ## 確認結果
 
-- [ ] `pytest -m "not device"`
-- [ ] Ruff
-- [ ] CLI help／smoke test
-- [ ] schema／fixture／golden test
+- [ ] 公開ソースでの自動テスト、Ruff、CLI の起動
+- [ ] WebUI の型検査とビルド
+- [ ] 対象に応じたバイナリの起動、サンプル生成、HTTPS ログイン
 
-## Binary build
+未確認の項目と理由、機器での確認範囲を記載してください。
 
-- [ ] 対象外（文書・Agent指示のみ）
-- [ ] PyInstaller native build成功
-- [ ] binaryの`--version`／`--help`成功
-- [ ] bundled sample生成成功
-- [ ] glibc 2.17 build成功（packaging／release）
+## 互換性と切り戻し
 
-## 実機・lab検証
+設定・保存データへの影響と、更新前に必要な準備を記載してください。
 
-- [ ] 不要
-- [ ] 未実施（理由を記載）
-- [ ] Nexus 9000vで実施
-- [ ] 対象hardwareで実施
+## 公開範囲
 
-対象、read-only／mutation、結果、未確認範囲:
-
-## 互換性・rollback
-
-## セキュリティ確認
-
-- [ ] secret、認証情報を含まない
-- [ ] `operations/`、未加工raw log、support bundleを含まない
-- [ ] 生成binary、`build/`、`dist/`を含まない
-
-## 残課題
+- [ ] 認証情報、機器の原本、操作履歴、生成バイナリを含まない
+- [ ] 利用ガイド、配布ファイル一覧、第三者ライセンスへの影響を確認した

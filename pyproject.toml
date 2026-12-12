@@ -1,33 +1,44 @@
 [project]
 name = "alred"
-version = "0.2.0a13"
-description = "Collect LLDP and running-config, normalize links, generate containerlab, Mermaid, Terraform, and VNI outputs, and push config to devices"
+version = "0.3.0a1"
+description = "Collect device configurations and operational data, check network health, compare routes, visualize topology, and manage Cisco NX-OS overlay changes via CLI or web UI."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-keywords = ["network", "lldp", "containerlab", "mermaid", "terraform", "cli"]
+keywords = [
+  "network-automation", "network-topology", "health-check", "route-diff",
+  "nx-os", "evpn", "vxlan", "lldp", "containerlab", "cli", "webui",
+]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "License :: OSI Approved :: Apache Software License",
   "Environment :: Console",
+  "Environment :: Web Environment",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Topic :: System :: Networking",
 ]
 dependencies = [
+  "ijson==3.4.0",
+  "fastapi==0.141.1",
+  "uvicorn==0.53.0",
+  "argon2-cffi==25.1.0",
+  "cryptography==51.0.1",
+  "pyzipper==0.4.0",
   "Jinja2>=3.1.4",
   "jsonschema>=4.23.0",
-  "netmiko>=4.4.0",
+  "netmiko>=4.8.0,<5",
   "ntc-templates>=9.0,<10",
   "PyYAML>=6.0.2",
+  "ruamel.yaml==0.19.1",
   "python-dotenv>=1.0.1",
 ]
 
 [project.urls]
 Homepage = "https://github.com/suzuyu/alred"
 Repository = "https://github.com/suzuyu/alred"
-Issues = "https://github.com/suzuyu/alred/issues"
+Documentation = "https://github.com/suzuyu/alred/blob/main/docs/manual/README.md"
 
 [project.scripts]
 alred = "alred.cli:main"
@@ -43,6 +54,8 @@ packages = ["alred"]
 ignore-vcs = true
 include = [
   "/alred/**/*.py",
+  "/alred/webui/static/**",
+  "/alred/webui/data/*",
   "/alred/health/profiles/*.yaml",
   "/alred/capabilities/*.yaml",
   "/alred/schemas/**/*.json",
@@ -54,7 +67,12 @@ include = [
 ]
 
 [dependency-groups]
+webui-test = [
+  "playwright==1.62.0",
+  "pytest-timeout==2.4.0",
+]
 dev = [
+  "httpx==0.28.1",
   "pytest>=8.3,<10",
   "ruff>=0.12,<1",
 ]
@@ -69,6 +87,10 @@ addopts = [
   "--strict-markers",
 ]
 markers = [
+  "e2e: multi-stage workflows using synthetic data",
+  "browser: opt-in UI tests requiring a browser",
+  "performance: resource consumption and large-scale tests",
+  "webui_mock: offline static WebUI mock browser scenarios",
   "unit: external accessを伴わない単体テスト",
   "integration: 複数componentまたはCLIの統合テスト",
   "device: labまたは実機への接続が必要なテスト",

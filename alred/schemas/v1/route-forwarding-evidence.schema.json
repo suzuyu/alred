@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RouteForwardingEvidence",
+  "type": "object", "additionalProperties": false,
+  "required": ["schema_version", "parser_version", "scopes", "entries"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "parser_version": {"const": "1.0"},
+    "scopes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/scope"}},
+    "entries": {"type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["module", "vrf", "af", "table", "prefix", "marked", "partial_install", "paths", "line_start", "line_end"],
+      "properties": {
+        "module": {"type": "integer", "minimum": 1},
+        "vrf": {"type": "string", "minLength": 1},
+        "af": {"enum": ["ipv4", "ipv6"]}, "table": {"const": "base"},
+        "prefix": {"type": "string", "minLength": 3},
+        "marked": {"type": "boolean"}, "partial_install": {"type": ["boolean", "null"]},
+        "line_start": {"type": "integer", "minimum": 1}, "line_end": {"type": "integer", "minimum": 1},
+        "paths": {"type": "array", "minItems": 1, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["action", "next_hop", "interface", "vni", "line"],
+          "properties": {
+            "action": {"enum": ["receive", "attached", "drop", "next_hop"]},
+            "next_hop": {"type": ["string", "null"]},
+            "interface": {"type": "string", "minLength": 1},
+            "vni": {"type": ["integer", "null"], "minimum": 1, "maximum": 16777215},
+            "line": {"type": "integer", "minimum": 1}
+          }
+        }}
+      }
+    }}
+  },
+  "$defs": {"scope": {
+    "type": "object", "additionalProperties": false,
+    "required": ["module", "vrf", "af", "table"],
+    "properties": {
+      "module": {"type": "integer", "minimum": 1},
+      "vrf": {"type": "string", "minLength": 1},
+      "af": {"enum": ["ipv4", "ipv6"]}, "table": {"const": "base"}
+    }
+  }}
+}

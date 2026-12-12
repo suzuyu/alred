@@ -1,0 +1,287 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "api_version": {
+      "const": "alred/v1"
+    },
+    "kind": {
+      "const": "VlanAllocationRequest"
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "fabric": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "policy_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "allocation_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        }
+      },
+      "required": [
+        "project",
+        "fabric",
+        "policy_revision",
+        "allocation_revision"
+      ]
+    },
+    "spec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "reserve",
+            "extend"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "l2vni"
+            },
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            }
+          },
+          "required": [
+            "kind",
+            "vni"
+          ]
+        },
+        "desired_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "candidate_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "candidate_hash": {
+          "type": "string",
+          "pattern": "^(sha256:)?[a-f0-9]{64}$"
+        },
+        "mode": {
+          "enum": [
+            "vpc_pair",
+            "device_group",
+            "shared_groups",
+            "fabric"
+          ]
+        },
+        "group_policies": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1000,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+            "maxLength": 128
+          }
+        },
+        "shared_rule": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "pool": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "requested_vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "targets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "devices": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 1000,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                "maxLength": 128
+              }
+            }
+          },
+          "required": [
+            "devices"
+          ]
+        },
+        "allocation_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "allocation_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9223372036854775807
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1000
+        }
+      },
+      "required": [
+        "action",
+        "request_id",
+        "resource",
+        "targets",
+        "reason"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "desired_revision"
+          ],
+          "not": {
+            "anyOf": [
+              {
+                "required": [
+                  "candidate_id"
+                ]
+              },
+              {
+                "required": [
+                  "candidate_hash"
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "required": [
+            "candidate_id",
+            "candidate_hash"
+          ],
+          "not": {
+            "required": [
+              "desired_revision"
+            ]
+          }
+        }
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "action": {
+                "const": "extend"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "allocation_id",
+              "allocation_revision"
+            ]
+          },
+          "else": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "allocation_id"
+                  ]
+                },
+                {
+                  "required": [
+                    "allocation_revision"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "mode": {
+                "const": "shared_groups"
+              }
+            },
+            "required": [
+              "mode"
+            ]
+          },
+          "then": {
+            "required": [
+              "shared_rule"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "shared_rule"
+            ]
+          },
+          "then": {
+            "properties": {
+              "mode": {
+                "const": "shared_groups"
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "group_policies"
+                  ]
+                },
+                {
+                  "required": [
+                    "pool"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  },
+  "required": [
+    "api_version",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alred.local/schemas/v1/vlan-allocation-request.schema.json"
+}

@@ -1,0 +1,7 @@
+.gitattributes
+.github/check_security.py
+.github/pull_request_template.md
+.github/workflows/quality.yml
+.github/workflows/security.yml
+.gitignore
+.gitleaksignore

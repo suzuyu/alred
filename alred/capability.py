@@ -106,7 +106,7 @@ def evaluate_capability(
             "model": model,
             "release": release,
             "role": role,
-            "level": "APPLY_VERIFIED" if verified else "PLAN_ONLY",
+            "level": "APPLY_VERIFIED" if verified else "OBSERVE_ONLY" if match and match.get("level") == "OBSERVE_ONLY" else "PLAN_ONLY",
             "required_capabilities": sorted(required),
             "missing_capabilities": missing,
             "evidence": match.get("evidence") if match else None,
@@ -115,7 +115,7 @@ def evaluate_capability(
         item["level"] == "APPLY_VERIFIED" for item in results.values()
     )
     return {
-        "level": "APPLY_VERIFIED" if verified_all else "PLAN_ONLY",
+        "level": "APPLY_VERIFIED" if verified_all else "OBSERVE_ONLY" if any(d["level"] == "OBSERVE_ONLY" for d in results.values()) else "PLAN_ONLY",
         "registry_path": registry["_path"],
         "registry_sha256": registry["_sha256"],
         "devices": results,

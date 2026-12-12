@@ -12,7 +12,7 @@ import yaml
 from ..schema import API_VERSION, canonical_sha256, source_sha256, validate_document
 
 
-ROLE_RESOLVER_VERSION = "1.0"
+ROLE_RESOLVER_VERSION = "1.1"
 SUPPORTED_ROLE_SCHEMA_VERSIONS = {1, 2}
 OVERLAY_TOPOLOGY_ROLES = {
     "leaf",
@@ -125,7 +125,7 @@ def _validate_v2(document: Mapping[str, Any]) -> dict[str, Any]:
     for raw_name, raw_rule in raw_roles.items():
         name = _validate_name(raw_name, "topology role")
         rule = _mapping(raw_rule, f"role_detection.{name}")
-        unknown = set(rule) - (_MATCHER_KEYS | {"priority", "functions"})
+        unknown = set(rule) - (_MATCHER_KEYS | {"priority", "functions", "collect_overlay_commands"})
         if unknown:
             raise RoleResolutionError(
                 f"role_detection.{name} has unsupported fields: "
@@ -157,6 +157,16 @@ def _validate_v2(document: Mapping[str, Any]) -> dict[str, Any]:
             },
             "functions": functions,
         }
+
+        if "collect_overlay_commands" in rule:
+            from .commands import OVERLAY_COMMAND_IDS
+
+            commands = rule["collect_overlay_commands"]
+            if not isinstance(commands, list) or any(
+                not isinstance(item, str) or item not in OVERLAY_COMMAND_IDS for item in commands
+            ):
+                raise RoleResolutionError(f"role_detection.{name}.collect_overlay_commands requires known Overlay command IDs")
+            roles[name]["collect_overlay_commands"] = sorted(set(commands))
 
     rules: dict[str, Any] = {}
     for function_name, raw_rule in _mapping(
@@ -358,6 +368,8 @@ def overlay_profile_scope(
     role = device["topology_role"]
     if role == "other":
         return False, "UNKNOWN", "TOPOLOGY_ROLE_UNRESOLVED"
-    if role not in OVERLAY_TOPOLOGY_ROLES:
+    if role not in OVERLAY_TOPOLOGY_ROLES and not (
+        role != "server" and {"vtep", "evpn-route-reflector"}.intersection(device["functions"])
+    ):
         return False, "NOT_APPLICABLE", "PROFILE_ROLE_EXCLUDED"
     return True, "NOT_APPLICABLE", "IN_SCOPE"

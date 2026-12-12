@@ -3,8 +3,6 @@
 EVPN/VXLAN の正常性を確認する profile です。以下は組み込み
 [nxos-overlay.yaml](../../../../alred/health/profiles/nxos-overlay.yaml) version `1.0` と
 [evaluator](../../../../alred/health/evaluator.py) を照合した現行動作の要約です。
-詳細仕様と設計済み・未実装の区別は
-[Overlay Role Health Check Catalog](../../../design/network-ops/NXOS_OVERLAY_ROLE_HEALTH_CHECK_CATALOG.md)を参照してください。
 
 ## 1. 出力項目・目的・判定内容
 
@@ -48,7 +46,6 @@ function の設定判定は、`required` なら存在で `PASS`・未設定で `
 `FAIL`・未設定で `PASS`、`optional` なら存在で `PASS`・未設定で `NOT_APPLICABLE` です。
 設定が解釈不能なら `UNKNOWN` とします。前後比較で設定済み function が消失した場合は `FAIL` です。
 role 対象外 host は check の `NOT_APPLICABLE` 件数へ混在させず、未実行ホストとして表示します。
-詳細は [適用範囲と function expectation](../../../design/network-ops/NXOS_OVERLAY_ROLE_HEALTH_CHECK_CATALOG.md#2-適用範囲)を参照してください。
 
 ## 3. 閾値・制約と詳細設計
 
@@ -67,8 +64,6 @@ role 対象外 host は check の `NOT_APPLICABLE` 件数へ混在させず、�
 
 | 詳細を確認する対象 | 設計書・手順 |
 |---|---|
-| NVE、VNI、VLAN、VRF、SVI | [Leaf / VTEP check catalog](../../../design/network-ops/NXOS_OVERLAY_ROLE_HEALTH_CHECK_CATALOG.md#6-leaf--vtep) |
-| Type-5 の期待 prefix と伝搬確認 | [Type-5 期待値の自動導出](../../../design/network-ops/NXOS_OVERLAY_ROLE_HEALTH_CHECK_CATALOG.md#63-type-5-期待値の自動導出) |
-| 設計済みと実装済みの境界 | [Implementation Status](../../../implementation/IMPLEMENTATION_STATUS.md) |
+| VNI と VLAN の配置 | [VNI Map Guide](../09_VNI_MAP_GUIDE.md) |
 | profile の指定・合成 | [共通 Profile Guide](../03_PROFILE_GUIDE.md) |
 | before / after の実行手順と show command 一覧 | [NX-OS Overlay Health Check](../06_NXOS_OVERLAY_HEALTH_CHECK.md) |

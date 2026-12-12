@@ -37,7 +37,16 @@
         "approval_id": {"type": "string", "minLength": 1},
         "serial": {"const": 1},
         "stop_on_first_error": {"const": true},
-        "automatic_retry": {"const": false}
+        "automatic_retry": {"const": false},
+        "dependency_precheck": {
+          "type": "object", "additionalProperties": false,
+          "required": ["path", "sha256", "review_sha256"],
+          "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+            "review_sha256": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+          }
+        }
       }
     },
     "status": {

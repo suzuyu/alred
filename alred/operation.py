@@ -103,13 +103,13 @@ WORKFLOW_TRANSITIONS = {
     },
     "apply_completed": {"after_running"},
     "after_running": {"health_failed", "after_completed"},
-    "after_completed": {"save_running", "completed", "rollback_required"},
+    "after_completed": {"after_running", "save_running", "completed", "rollback_required"},
     "save_running": {"save_failed", "completed"},
     "apply_failed": {"rollback_required"},
     "device_state_unknown": {"rollback_required"},
     "health_failed": {"rollback_required"},
     "save_failed": {"rollback_required"},
-    "rollback_required": {"after_running", "rollback_running"},
+    "rollback_required": {"after_running", "rollback_running", "save_running", "completed"},
     "rollback_running": {
         "rollback_failed",
         "rollback_required",
@@ -121,10 +121,12 @@ WORKFLOW_TRANSITIONS = {
         "rolled_back_and_verified",
     },
     "rollback_health_failed": {
+        "rollback_closed",
         "rollback_health_failed",
         "rolled_back_and_verified",
     },
     "rolled_back_and_verified": {
+        "rollback_closed",
         "save_running",
         "qualification_save_running",
     },
@@ -134,7 +136,8 @@ WORKFLOW_TRANSITIONS = {
     },
     "qualification_save_failed": set(),
     "qualification_completed": set(),
-    "completed": {"rollback_required"},
+    "completed": {"rollback_required", "rollback_closed"},
+    "rollback_closed": set(),
 }
 
 
@@ -1028,6 +1031,18 @@ def _operation_archive_age_reference(
     return closed_at, "terminal_transition"
 
 
+def _content_guard(function):
+    from functools import wraps
+
+    @wraps(function)
+    def guarded(operations_root, *args, **kwargs):
+        from .operation_content import guard
+        with guard(operations_root):
+            return function(operations_root, *args, **kwargs)
+    return guarded
+
+
+@_content_guard
 def archive_operation_workspace(
     operations_root: str | Path,
     change_id: str,
@@ -1201,7 +1216,10 @@ def close_operation_workspace(
         raise OperationStateError(
             f"operation lifecycle cannot be closed: {lifecycle}"
         )
-    if workflow_state not in PRE_APPLY_CLOSABLE_WORKFLOW_STATES:
+    from .pre_apply_failure import never_sent
+    if workflow_state not in PRE_APPLY_CLOSABLE_WORKFLOW_STATES and not (
+        workflow_state in {"apply_failed", "rollback_required"} and never_sent(workspace)
+    ):
         raise OperationStateError(
             "operation cannot be closed after device mutation may have started: "
             f"workflow_state={workflow_state}"
@@ -1220,6 +1238,11 @@ def close_operation_workspace(
             "closed_at": closed_at.isoformat(timespec="seconds"),
         }
     with OperationLock(workspace, "operation-close", now=closed_at) as lock:
+        current = load_operation_metadata(workspace.operation_root)["spec"]
+        if current["lifecycle"] != lifecycle or current["workflow_state"] != workflow_state:
+            raise OperationStateError("operation changed during close; confirm again")
+        if workflow_state not in PRE_APPLY_CLOSABLE_WORKFLOW_STATES and not never_sent(workspace):
+            raise OperationStateError("operation close requires complete proof that no command was sent")
         transition_operation(
             workspace,
             "cancelled",
@@ -1236,6 +1259,7 @@ def close_operation_workspace(
     }
 
 
+@_content_guard
 def restore_operation_archive(
     operations_root: str | Path,
     change_id: str,
@@ -1448,6 +1472,7 @@ def archived_operation_retention_candidates(
     )
 
 
+@_content_guard
 def delete_archived_operation(
     operations_root: str | Path,
     change_id: str,
@@ -1455,6 +1480,9 @@ def delete_archived_operation(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Verify and delete one archived operation and its lookup index."""
+    from .operation_content import protected
+    if protected(operations_root, change_id):
+        raise OperationStateError("Operation is retained by a published result reference")
     root = Path(operations_root)
     location = load_operation_location(root, change_id)
     if location is None or location["spec"]["state"] != "archived":

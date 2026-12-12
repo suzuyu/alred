@@ -47,7 +47,7 @@ def directory_mapping(args, capture, prepare, control):
                     raise RouteInputError('/input', f'log input must be a regular file: {path}')
                 else:
                     raw = capture(path)
-                    prepared = prepare(path)
+                    prepared = prepare(path, side)
                     identities = discovered_hosts(prepared)
                     if not raw or len(identities) != 1:
                         raise RouteInputError('/host', f'cannot resolve exactly one host in {path}; use a Source Map')
@@ -56,7 +56,7 @@ def directory_mapping(args, capture, prepare, control):
                     record = hosts.setdefault(host, dict(host=host, before=[], after=[]))
                     record[side].append(dict(path=str(path.resolve()), input_format='nxos-transcript'))
     if not any(resolve_route_command(s.command) for host in hosts.values() for side in ('before', 'after')
-               for source in host[side] for s in prepare(source['path']).sections):
+               for source in host[side] for s in prepare(source['path'], side).sections):
         raise RouteInputError('/input', 'directories contain no supported route commands')
     for host in hosts.values():
         for side in ('before', 'after'):

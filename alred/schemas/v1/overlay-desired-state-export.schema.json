@@ -1,0 +1,1867 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:alred:schema:v1:overlay-desired-state-export",
+  "title": "OverlayDesiredStateExport",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "api_version": {
+          "const": "alred/v1"
+        },
+        "kind": {
+          "const": "OverlayDesiredState"
+        },
+        "metadata": {
+          "$ref": "#/$defs/metadata_full"
+        },
+        "spec": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "l2vnis": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/l2_full"
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            },
+            "l3vnis": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/l3_full"
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            },
+            "route_leaks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/leak_full"
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "l2vnis",
+            "l3vnis",
+            "route_leaks"
+          ],
+          "not": {
+            "required": [
+              "device_groups",
+              "device_groups_ref"
+            ]
+          }
+        }
+      },
+      "required": [
+        "api_version",
+        "kind",
+        "metadata",
+        "spec"
+      ]
+    }
+  ],
+  "$defs": {
+    "device_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "devices"
+          ]
+        },
+        {
+          "required": [
+            "groups"
+          ]
+        }
+      ],
+      "properties": {
+        "devices": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "groups": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "svi": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mtu": {
+          "type": "integer",
+          "minimum": 576,
+          "maximum": 9216
+        },
+        "ipv4_addresses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ipv6_addresses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ipv6_link_local": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6_nd_suppress_ra": {
+          "type": "boolean"
+        },
+        "gateway_mode": {
+          "enum": [
+            "anycast"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        }
+      },
+      "anyOf": [
+        {
+          "required": [
+            "ipv4_addresses"
+          ]
+        },
+        {
+          "required": [
+            "ipv6_addresses"
+          ]
+        }
+      ]
+    },
+    "redistribute": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "route_map": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "address_family": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "advertise_l2vpn_evpn": {
+          "type": "boolean"
+        },
+        "redistribute_direct": {
+          "$ref": "#/$defs/redistribute"
+        },
+        "redistribute_static": {
+          "$ref": "#/$defs/redistribute"
+        },
+        "maximum_paths_ibgp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64
+        },
+        "route_targets": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "import": {
+              "$ref": "#/$defs/rt"
+            },
+            "export": {
+              "$ref": "#/$defs/rt"
+            },
+            "import_evpn": {
+              "$ref": "#/$defs/rt"
+            },
+            "export_evpn": {
+              "$ref": "#/$defs/rt"
+            }
+          },
+          "required": []
+        }
+      }
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+      "description": "Stable resource UUID v7. Generated once; preserved on update and restore."
+    },
+    "svi_fields": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "mtu": {
+          "type": "integer",
+          "minimum": 576,
+          "maximum": 9216
+        },
+        "ipv4_addresses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ipv6_addresses": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "ipv6_link_local": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ipv6_nd_suppress_ra": {
+          "type": "boolean"
+        },
+        "gateway_mode": {
+          "enum": [
+            "anycast"
+          ]
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        }
+      }
+    },
+    "rt": {
+      "oneOf": [
+        {
+          "const": "auto"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        }
+      ]
+    },
+    "rd": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "clear_l2": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "vlan_name",
+          "svi.description",
+          "svi.mtu",
+          "svi.ipv6_link_local",
+          "svi.ipv6_nd_suppress_ra",
+          "svi"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "clear_l3": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "rd",
+          "svi.mtu"
+        ]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "target_l2": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "l3vni": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777215
+        },
+        "device_id": {
+          "$ref": "#/$defs/legacy_identifier"
+        },
+        "vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "vlan_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "vrf": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "svi": {
+          "oneOf": [
+            {
+              "const": false
+            },
+            {
+              "$ref": "#/$defs/svi_fields"
+            }
+          ]
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l2"
+        },
+        "inherit_exclusions": {
+          "$ref": "#/$defs/inherit_exclusions_l2"
+        }
+      },
+      "required": []
+    },
+    "target_l3": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/legacy_identifier"
+        },
+        "vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "rd": {
+          "$ref": "#/$defs/rd"
+        },
+        "svi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mtu": {
+              "type": "integer",
+              "minimum": 576,
+              "maximum": 9216
+            }
+          },
+          "required": []
+        },
+        "address_families": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ipv4": {
+              "$ref": "#/$defs/address_family"
+            },
+            "ipv6": {
+              "$ref": "#/$defs/address_family"
+            }
+          },
+          "required": []
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l3"
+        }
+      },
+      "required": []
+    },
+    "group_target_l2": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "vlan_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "vrf": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "svi": {
+          "oneOf": [
+            {
+              "const": false
+            },
+            {
+              "$ref": "#/$defs/svi_fields"
+            }
+          ]
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l2"
+        },
+        "inherit_exclusions": {
+          "$ref": "#/$defs/inherit_exclusions_l2"
+        }
+      },
+      "required": []
+    },
+    "targets_l2": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "devices": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/target_l2"
+          },
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "devices"
+      ],
+      "minProperties": 1
+    },
+    "group_target_l3": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "rd": {
+          "$ref": "#/$defs/rd"
+        },
+        "svi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mtu": {
+              "type": "integer",
+              "minimum": 576,
+              "maximum": 9216
+            }
+          },
+          "required": []
+        },
+        "address_families": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "ipv4": {
+              "$ref": "#/$defs/address_family"
+            },
+            "ipv6": {
+              "$ref": "#/$defs/address_family"
+            }
+          },
+          "required": []
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l3"
+        }
+      },
+      "required": []
+    },
+    "targets_l3": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "devices": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254,
+            "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/target_l3"
+          },
+          "minProperties": 1
+        }
+      },
+      "required": [
+        "devices"
+      ],
+      "minProperties": 1
+    },
+    "l2_full": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vni": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777215
+        },
+        "default_vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "vlan_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "vrf": {
+          "type": "string",
+          "minLength": 1
+        },
+        "l3vni": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777215
+        },
+        "svi": {
+          "$ref": "#/$defs/svi_fields"
+        },
+        "targets": {
+          "$ref": "#/$defs/targets_l2"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l2"
+        }
+      },
+      "required": [
+        "vni",
+        "targets",
+        "id"
+      ]
+    },
+    "l2_patch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "vlan_name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "l3vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "svi": {
+              "$ref": "#/$defs/svi_fields"
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l2"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l2"
+            },
+            "action": {
+              "const": "add"
+            }
+          },
+          "required": [
+            "action",
+            "vni",
+            "targets"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "vlan_name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "l3vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "svi": {
+              "$ref": "#/$defs/svi_fields"
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l2"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l2"
+            },
+            "action": {
+              "const": "adopt"
+            },
+            "evidence_ref": {
+              "$ref": "#/$defs/legacy_identifier"
+            }
+          },
+          "required": [
+            "action",
+            "vni",
+            "targets",
+            "evidence_ref"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "vlan_name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "l3vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "svi": {
+              "$ref": "#/$defs/svi_fields"
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l2"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l2"
+            },
+            "action": {
+              "const": "update"
+            },
+            "add_targets": {
+              "$ref": "#/$defs/targets_l2"
+            },
+            "remove_targets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "targets"
+              ]
+            },
+            {
+              "required": [
+                "add_targets"
+              ]
+            },
+            {
+              "required": [
+                "remove_targets"
+              ]
+            }
+          ],
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "required": [
+                    "vni"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "remove"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "required": [
+                    "vni"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "l3_full": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vni": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777215
+        },
+        "vrf": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "enum": [
+            "new_l3vni",
+            "traditional_vlan_svi"
+          ]
+        },
+        "default_vlan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4094
+        },
+        "svi": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "mtu": {
+              "type": "integer",
+              "minimum": 576,
+              "maximum": 9216
+            }
+          }
+        },
+        "address_families": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "ipv4": {
+              "$ref": "#/$defs/address_family"
+            },
+            "ipv6": {
+              "$ref": "#/$defs/address_family"
+            }
+          }
+        },
+        "targets": {
+          "$ref": "#/$defs/targets_l3"
+        },
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "clear": {
+          "$ref": "#/$defs/clear_l3"
+        },
+        "rd": {
+          "$ref": "#/$defs/rd"
+        }
+      },
+      "required": [
+        "vni",
+        "targets",
+        "vrf",
+        "id"
+      ]
+    },
+    "l3_patch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mode": {
+              "enum": [
+                "new_l3vni",
+                "traditional_vlan_svi"
+              ]
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "svi": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mtu": {
+                  "type": "integer",
+                  "minimum": 576,
+                  "maximum": 9216
+                }
+              }
+            },
+            "address_families": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "ipv4": {
+                  "$ref": "#/$defs/address_family"
+                },
+                "ipv6": {
+                  "$ref": "#/$defs/address_family"
+                }
+              }
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l3"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l3"
+            },
+            "rd": {
+              "$ref": "#/$defs/rd"
+            },
+            "action": {
+              "const": "add"
+            }
+          },
+          "required": [
+            "action",
+            "vni",
+            "targets",
+            "vrf"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mode": {
+              "enum": [
+                "new_l3vni",
+                "traditional_vlan_svi"
+              ]
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "svi": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mtu": {
+                  "type": "integer",
+                  "minimum": 576,
+                  "maximum": 9216
+                }
+              }
+            },
+            "address_families": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "ipv4": {
+                  "$ref": "#/$defs/address_family"
+                },
+                "ipv6": {
+                  "$ref": "#/$defs/address_family"
+                }
+              }
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l3"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l3"
+            },
+            "rd": {
+              "$ref": "#/$defs/rd"
+            },
+            "action": {
+              "const": "adopt"
+            },
+            "evidence_ref": {
+              "$ref": "#/$defs/legacy_identifier"
+            }
+          },
+          "required": [
+            "action",
+            "vni",
+            "targets",
+            "vrf",
+            "evidence_ref"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "vni": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16777215
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mode": {
+              "enum": [
+                "new_l3vni",
+                "traditional_vlan_svi"
+              ]
+            },
+            "default_vlan": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4094
+            },
+            "svi": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mtu": {
+                  "type": "integer",
+                  "minimum": 576,
+                  "maximum": 9216
+                }
+              }
+            },
+            "address_families": {
+              "type": "object",
+              "additionalProperties": false,
+              "minProperties": 1,
+              "properties": {
+                "ipv4": {
+                  "$ref": "#/$defs/address_family"
+                },
+                "ipv6": {
+                  "$ref": "#/$defs/address_family"
+                }
+              }
+            },
+            "targets": {
+              "$ref": "#/$defs/targets_l3"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "clear": {
+              "$ref": "#/$defs/clear_l3"
+            },
+            "rd": {
+              "$ref": "#/$defs/rd"
+            },
+            "action": {
+              "const": "update"
+            },
+            "add_targets": {
+              "$ref": "#/$defs/targets_l3"
+            },
+            "remove_targets": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 254,
+                "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "anyOf": [
+            {
+              "required": [
+                "targets"
+              ]
+            },
+            {
+              "required": [
+                "add_targets"
+              ]
+            },
+            {
+              "required": [
+                "remove_targets"
+              ]
+            }
+          ],
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "required": [
+                    "vrf"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "remove"
+            },
+            "id": {
+              "$ref": "#/$defs/id"
+            },
+            "vrf": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "allOf": [
+            {
+              "anyOf": [
+                {
+                  "required": [
+                    "id"
+                  ]
+                },
+                {
+                  "required": [
+                    "vrf"
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "legacy_identifier": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$"
+    },
+    "metadata_full": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "fabric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_bindings": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/legacy_identifier"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/legacy_identifier"
+          }
+        }
+      },
+      "required": [
+        "project",
+        "fabric",
+        "revision"
+      ]
+    },
+    "metadata_patch": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "fabric": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+        },
+        "base_revision": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "device_bindings": {
+          "type": "object",
+          "propertyNames": {
+            "$ref": "#/$defs/legacy_identifier"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/legacy_identifier"
+          }
+        }
+      },
+      "required": [
+        "project",
+        "fabric",
+        "base_revision"
+      ]
+    },
+    "leak_vrf": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "auxiliary_routes": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "prefix_key": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$(?![\\s\\S])"
+        },
+        "ge": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "le": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        }
+      },
+      "required": [
+        "prefix"
+      ]
+    },
+    "prefix_rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prefix": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "pattern": "^[0-9a-fA-F:.]+/[0-9]{1,3}$(?![\\s\\S])"
+        },
+        "ge": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "le": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        },
+        "expectation": {
+          "enum": [
+            "allowed",
+            "required"
+          ]
+        }
+      },
+      "required": [
+        "prefix",
+        "expectation"
+      ]
+    },
+    "leak_policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "import",
+            "export"
+          ]
+        },
+        "import_route_map": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "own_rt_list": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "source_rt_list": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "import_prefix_list": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "export_route_map": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "export_prefix_list": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "rt_list_type": {
+          "enum": [
+            "standard",
+            "expanded"
+          ]
+        },
+        "preserve_self": {
+          "type": "boolean"
+        },
+        "match_mode": {
+          "enum": [
+            "rt_and_prefix",
+            "prefix"
+          ]
+        },
+        "export_rts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 32,
+            "pattern": "^(?:[0-9]+|(?:[0-9]{1,3}\\.){3}[0-9]{1,3}):[0-9]+$(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "expanded_rt_pattern_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\"\\x00-\\x1f\\x7f;]+$(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "import"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "export_route_map"
+                  ]
+                },
+                {
+                  "required": [
+                    "export_prefix_list"
+                  ]
+                },
+                {
+                  "required": [
+                    "export_rts"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "export"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "import_route_map"
+                  ]
+                },
+                {
+                  "required": [
+                    "own_rt_list"
+                  ]
+                },
+                {
+                  "required": [
+                    "source_rt_list"
+                  ]
+                },
+                {
+                  "required": [
+                    "import_prefix_list"
+                  ]
+                },
+                {
+                  "required": [
+                    "rt_list_type"
+                  ]
+                },
+                {
+                  "required": [
+                    "preserve_self"
+                  ]
+                },
+                {
+                  "required": [
+                    "match_mode"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "leak_targets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "devices": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 254,
+            "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+          },
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "device_id": {
+                "$ref": "#/$defs/legacy_identifier"
+              }
+            },
+            "required": []
+          }
+        }
+      },
+      "required": [],
+      "minProperties": 1
+    },
+    "leak_full": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "vrf": {
+          "$ref": "#/$defs/leak_vrf"
+        },
+        "peer_vrf": {
+          "$ref": "#/$defs/leak_vrf"
+        },
+        "address_family": {
+          "enum": [
+            "ipv4",
+            "ipv6"
+          ]
+        },
+        "source_rts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 32,
+            "pattern": "^(?:[0-9]+|(?:[0-9]{1,3}\\.){3}[0-9]{1,3}):[0-9]+$(?![\\s\\S])"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "prefixes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/prefix_rule"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "targets": {
+          "$ref": "#/$defs/leak_targets"
+        },
+        "policy": {
+          "$ref": "#/$defs/leak_policy"
+        },
+        "intent_prefixes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/prefix_rule"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "vrf",
+        "peer_vrf",
+        "address_family",
+        "prefixes",
+        "targets",
+        "id",
+        "policy"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "policy"
+            ],
+            "properties": {
+              "policy": {
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "import"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "vrf": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "auxiliary_routes"
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "policy"
+            ],
+            "properties": {
+              "policy": {
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "export"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "peer_vrf": {
+                "not": {
+                  "anyOf": [
+                    {
+                      "required": [
+                        "auxiliary_routes"
+                      ]
+                    }
+                  ]
+                }
+              }
+            },
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "source_rts"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "policy": {
+                "properties": {
+                  "type": {
+                    "const": "import"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "peer_vrf": {
+                "required": [
+                  "auxiliary_routes"
+                ]
+              },
+              "policy": {
+                "required": [
+                  "import_route_map",
+                  "own_rt_list",
+                  "import_prefix_list",
+                  "rt_list_type",
+                  "preserve_self",
+                  "match_mode"
+                ]
+              }
+            },
+            "required": [
+              "source_rts"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "policy": {
+                "properties": {
+                  "type": {
+                    "const": "export"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "vrf": {
+                "required": [
+                  "auxiliary_routes"
+                ]
+              },
+              "policy": {
+                "required": [
+                  "export_route_map",
+                  "export_prefix_list",
+                  "export_rts"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "policy": {
+                "required": [
+                  "type",
+                  "match_mode"
+                ],
+                "properties": {
+                  "type": {
+                    "const": "import"
+                  },
+                  "match_mode": {
+                    "const": "rt_and_prefix"
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "policy": {
+                "required": [
+                  "source_rt_list"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "inherit_exclusions_l2": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "vrf",
+          "l3vni",
+          "svi",
+          "svi.mtu",
+          "svi.ipv4_addresses",
+          "svi.ipv6_addresses",
+          "svi.ipv6_link_local",
+          "svi.ipv6_nd_suppress_ra",
+          "svi.gateway_mode",
+          "svi.description"
+        ]
+      }
+    }
+  },
+  "allOf": [
+    {
+      "anyOf": [
+        {
+          "properties": {
+            "metadata": {
+              "required": [
+                "device_bindings"
+              ]
+            }
+          }
+        },
+        {
+          "properties": {
+            "spec": {
+              "properties": {
+                "l2vnis": {
+                  "items": {
+                    "properties": {
+                      "targets": {
+                        "properties": {
+                          "devices": {
+                            "additionalProperties": {
+                              "required": [
+                                "device_id"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "l3vnis": {
+                  "items": {
+                    "properties": {
+                      "targets": {
+                        "properties": {
+                          "devices": {
+                            "additionalProperties": {
+                              "required": [
+                                "device_id"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "route_leaks": {
+                  "items": {
+                    "properties": {
+                      "targets": {
+                        "properties": {
+                          "devices": {
+                            "additionalProperties": {
+                              "required": [
+                                "device_id"
+                              ]
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

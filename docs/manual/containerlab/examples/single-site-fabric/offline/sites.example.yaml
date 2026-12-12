@@ -1,0 +1,4 @@
+site_detection:
+  site-1:
+    priority: 100
+    startswith: [site1-]

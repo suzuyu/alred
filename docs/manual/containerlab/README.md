@@ -1,14 +1,15 @@
 # Containerlab Manual
 
-商用ネットワークの収集結果から検証用 lab を生成する運用者と、結線表から新規 lab を作成する利用者向けの
-manual である。仕様の正本は [Containerlab Workflow Design](../../design/containerlab/CONTAINERLAB_WORKFLOW_DESIGN.md)、
-実装状況は[Implementation Status](../../implementation/IMPLEMENTATION_STATUS.md)を参照する。
+既存ネットワークの収集結果から検証環境を再現する場合と、機器台帳・結線表から新しい環境を作る場合の手順を説明します。
+
+[最小構成の 4 台](examples/quick-start/README.md)と [Overlay を含む 6 台](examples/single-site-fabric/README.md)の例を参照できます。
 
 ## 読む順序
 
 | 文書 | 対象 |
 |---|---|
 | [Preparation](00_PREPARATION.md) | 共通前提、入力、credential、安全確認 |
+| [WebUI と CLI で Lab を作る](10_WEBUI_AND_CLI_WORKFLOW.md) | Package の取込、Project の台帳公開、実行サーバーへの転送、手動起動、稼働先の照合と公開 |
 | [Evidence Package Quick Start](01_QUICK_START.md) | Evidence Package の準備、再現用 lab 生成、起動、config 投入の最短 workflow |
 | [Existing Network to Lab](02_EXISTING_NETWORK_TO_LAB.md) | 商用環境の Operation から Evidence Package を作成する詳細手順 |
 | [External Config to Lab](02_EXTERNAL_CONFIG_TO_LAB.md) | alred 非依存の show run／config folder から生成 |
@@ -21,6 +22,8 @@ manual である。仕様の正本は [Containerlab Workflow Design](../../desig
 | [Output Guide](07_OUTPUT_GUIDE.md) | 入出力と成果物 |
 | [Security and Data Transfer](08_SECURITY_AND_DATA_TRANSFER.md) | 商用raw、credential、隔離環境への移送 |
 | [Troubleshooting](09_TROUBLESHOOTING.md) | 不足file、候補link、既知制約 |
+
+WebUI を初めて使う場合は、[ログインと Project の準備](../common/WEBUI_GUIDE.md)を確認してから、[WebUI の操作手順](10_WEBUI_AND_CLI_WORKFLOW.md#webui-の操作手順)に進んでください。
 
 ## 入力経路の選択
 

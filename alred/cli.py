@@ -8,7 +8,7 @@ import argparse
 import csv
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import difflib
 from getpass import getpass
 import hashlib
@@ -37,6 +37,9 @@ try:
 except ImportError as exc:
     ConnectHandler = None
     NETMIKO_IMPORT_ERROR = exc
+
+from .runtime_config import device_guard, load_runtime_config
+from .runtime_locks import LockError
 
 from .constants import (
     ADDITIONAL_RUNNING_CONFIG_COMMANDS_MAP,
@@ -265,6 +268,7 @@ from .link_diagnostics import (
 from .resources import (
     get_resource_dir,
 )
+from .transcript_prefix import TranscriptPrefixError
 from .schema import (
     API_VERSION,
     canonical_sha256,
@@ -303,6 +307,8 @@ from .health.roles import (
 )
 from .health.role_commands import (
     build_role_command_groups,
+    add_extra_commands,
+    extra_show_commands,
     render_role_command_groups,
 )
 from .health.execution_context import (
@@ -311,6 +317,7 @@ from .health.execution_context import (
     build_health_execution_context,
     load_health_execution_context,
     verify_source_file,
+    source_file_reference,
 )
 from .health.report import (
     render_health_checklist,
@@ -596,7 +603,7 @@ def connect_to_host(
         "host": ip,
         "username": username,
         "password": password,
-        **get_ssh_options(),
+        **(host.get("_ssh_options") or get_ssh_options()),
     }
     if enable_secret:
         conn_params["secret"] = enable_secret
@@ -633,12 +640,22 @@ def connect_to_host(
                 "Use --enable-secret, -K/--ask-become-pass, or define ALRED_ENABLE_SECRET if this device requires one."
             ) from exc
 
-    prompt = str(conn.find_prompt())
-    identity_status, reported_hostname, identity_message = evaluate_prompt_hostname(
-        str(hostname),
-        prompt,
-        str(device_type),
-    )
+    # Session preparation can leave a partial echo in a slow virtual switch's
+    # channel. Re-read only an unparseable prompt; never retry a hostname mismatch
+    # or send configuration while the device identity is unresolved.
+    try:
+        for prompt_attempt in range(3):
+            prompt = str(conn.find_prompt())
+            identity_status, reported_hostname, identity_message = evaluate_prompt_hostname(
+                str(hostname), prompt, str(device_type)
+            )
+            if identity_status != "unresolved" or prompt_attempt == 2:
+                break
+            logger.warning("PROMPT RESYNC %s: attempt %s", hostname, prompt_attempt + 1)
+            conn.clear_buffer()
+    except Exception:
+        conn.disconnect()
+        raise
     mismatch_allowed = bool(host.get("_allow_hostname_mismatch", False))
     default_confirmed = bool(host.get("_default_hostname_confirmed", False))
     if identity_status == "mismatch" and not mismatch_allowed:
@@ -686,6 +703,10 @@ def collect_from_host(
     show_run_diff: bool = False,
     show_run_diff_comands: bool = False,
     old_generation_id: str = "",
+    checkpoint=None,
+    ssh_route=None,
+    route_leak_details=False,
+    lab_rt_collection=None,
 ) -> Dict[str, Any]:
     """
     Collect LLDP and optional running-config from one host.
@@ -710,6 +731,10 @@ def collect_from_host(
         old_generation_id: Shared generation id (YYYYMMDDHHMMSS) used for rotating timestamped outputs.
 
     """
+    if ssh_route is not None:
+        if transport not in {"auto", "ssh"}:
+            raise ValueError("SSH bastion routes support SSH transport only")
+        transport = "ssh"
     hostname = host["hostname"]
     device_type = host["device_type"]
 
@@ -719,12 +744,23 @@ def collect_from_host(
     lldp_outdir.mkdir(parents=True, exist_ok=True)
     run_outdir.mkdir(parents=True, exist_ok=True)
     show_outdir.mkdir(parents=True, exist_ok=True)
-    collector = build_collector(host, username, password, enable_secret, logger, transport)
+    if checkpoint:
+        checkpoint()
+    from .collection_control import emit
+    emit(checkpoint, host=hostname, state="collecting", phase="collecting")
+    collector = build_collector(host, username, password, enable_secret, logger, transport,
+                                **({"ssh_route": ssh_route} if ssh_route is not None else {}))
+    if checkpoint:
+        from .collection_control import ControlledCollector
+        collector = ControlledCollector(collector, checkpoint, (password, enable_secret), host=hostname)
     result: Dict[str, Any] = {}
     base_command_failures: list[Any] = []
     lldp_artifact_result: Any | None = None
     lldp_artifact_collected_at: str | None = None
     lldp_artifact_written = False
+    run_artifact_result = None
+    run_artifact_collected_at = None
+    run_artifact_written = False
     command_failure_count = 0
     rotation_limit = get_log_rotation_limit()
     rotated_output_keys: set[tuple[str, str]] = set()
@@ -874,7 +910,11 @@ def collect_from_host(
             if should_collect_running_config(device_type, policy):
                 reset_collect_output_variants_once(run_outdir, "run")
                 run_results = collect_base_command_both(run_cmd, read_timeout=300)
+                run_artifact_collected_at = datetime.now().astimezone().isoformat(timespec="seconds")
                 run_successes = [item for item in run_results if item.ok]
+                run_artifact_result = next(
+                    (item for item in run_successes if item.output_format != "json"), None
+                ) if device_type in {"nxos", "cisco_nxos", "eos", "arista_eos"} else None
                 if run_successes:
                     for item in run_successes:
                         save_command_result(run_outdir, "run", item)
@@ -1010,6 +1050,13 @@ def collect_from_host(
                     logger.info("RUN DIFF COMMAND NO CHANGE %s", hostname)
 
         if show_commands:
+            # Copy before appending: callers and other hosts share profile lists.
+            show_commands = list(show_commands)
+            base_command_count = len(show_commands)
+            bgp_base_results = []
+            lab_families = set()
+            lab_commands = {}
+            detail_end = 0
             host_json_outdir = show_outdir / hostname
             host_show_outdir = show_outdir / hostname
             host_command_outdir = host_show_outdir / "commands"
@@ -1024,13 +1071,19 @@ def collect_from_host(
             ]
 
             for command_index, cmd in enumerate(show_commands, start=1):
+                if checkpoint:
+                    checkpoint()
                 reused_base_lldp = bool(
                     lldp_artifact_result is not None
                     and command_id(cmd) == "lldp_neighbors_detail"
                     and command_id(lldp_artifact_result.command)
                     == "lldp_neighbors_detail"
                 )
-                if reused_base_lldp:
+                reused_base_run = bool(run_artifact_result is not None and command_id(cmd) == "running_config")
+                if reused_base_run:
+                    json_sidecar_result = None
+                    show_result = run_artifact_result
+                elif reused_base_lldp:
                     json_sidecar_result = None
                     show_result = lldp_artifact_result
                 elif transport == "auto" and is_nxos_host(host):
@@ -1063,6 +1116,7 @@ def collect_from_host(
                 if not show_result.ok and not reused_base_lldp:
                     command_failure_count += 1
                 collected_at = (
+                    run_artifact_collected_at if reused_base_run else
                     lldp_artifact_collected_at
                     if reused_base_lldp and lldp_artifact_collected_at is not None
                     else datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1091,6 +1145,7 @@ def collect_from_host(
 
                 section = [
                     f"### COMMAND: {cmd}",
+                    *([f"### COLLECTION_ID: {lab_rt_collection}"] if lab_rt_collection else []),
                     f"### COLLECTED_AT: {collected_at}",
                     f"### STATUS: {status}",
                     f"### TRANSPORT: {show_result.transport}",
@@ -1116,10 +1171,8 @@ def collect_from_host(
                 sections.append(section_text)
                 save_current_and_old_snapshot(
                     output_dir=host_command_outdir,
-                    filename=build_command_artifact_filename(
-                        command_index,
-                        cmd,
-                    ),
+                    filename=(f"{command_index:03d}_{lab_commands[command_index]}.txt"
+                              if command_index in lab_commands else build_command_artifact_filename(command_index, cmd)),
                     content=section_text + "\n",
                     generation=(
                         old_generation_id
@@ -1129,8 +1182,52 @@ def collect_from_host(
                     logger=logger,
                     log_label=f"SHOW COMMAND {hostname} command={cmd}",
                 )
+                if reused_base_run:
+                    run_artifact_written = True
                 if reused_base_lldp:
                     lldp_artifact_written = True
+
+                if route_leak_details and is_nxos_host(host):
+                    from .health.route_leak_collection import BASE_IDS, detail_plan
+
+                    if command_index <= base_command_count and command_id(cmd) in BASE_IDS:
+                        bgp_base_results.append(show_result)
+                    if command_index == base_command_count:
+                        detail = detail_plan(bgp_base_results)
+                        existing_ids = {command_id(c) for c in show_commands}
+                        additional = [c for c in detail["commands"] if command_id(c) not in existing_ids]
+                        detail["additional_commands"] = additional
+                        save_current_and_old_snapshot(
+                            output_dir=host_show_outdir,
+                            filename="route-leak-detail-plan.json",
+                            content=json.dumps(detail, ensure_ascii=False, indent=2) + "\n",
+                            generation=old_generation_id or datetime.now().astimezone().strftime("%Y%m%d%H%M%S"),
+                            keep_generations=rotation_limit,
+                            logger=logger,
+                            log_label=f"BGP DETAIL PLAN {hostname}",
+                        )
+                        show_commands.extend(additional)
+                        detail_end = len(show_commands)
+                        command_list_header.extend(additional)
+                        if checkpoint and additional:
+                            from .collection_control import emit
+
+                            emit(checkpoint, host=hostname, commands_total_delta=len(additional))
+
+                    if lab_rt_collection and command_index <= detail_end:
+                        from .lab_route_rt_evidence import missing_family, commands as rt_commands
+                        af = missing_family(cmd, show_result)
+                        if af:
+                            lab_families.add(af)
+                        if command_index == detail_end:
+                            for family in sorted(lab_families):
+                                for identifier, query in rt_commands(family).items():
+                                    show_commands.append(query)
+                                    command_list_header.append(query)
+                                    lab_commands[len(show_commands)] = identifier
+                            if checkpoint and lab_commands:
+                                from .collection_control import emit
+                                emit(checkpoint, host=hostname, commands_total_delta=len(lab_commands))
 
             body = "\n\n".join(sections).strip()
             save_current_and_old_snapshot(
@@ -1143,33 +1240,38 @@ def collect_from_host(
                 log_label=f"SHOW LIST {hostname}",
             )
 
-        if lldp_artifact_result is not None and not lldp_artifact_written:
-            collected_at = lldp_artifact_collected_at or (
+        for base_result, base_collected_at, already_written in (
+            (lldp_artifact_result, lldp_artifact_collected_at, lldp_artifact_written),
+            (run_artifact_result, run_artifact_collected_at, run_artifact_written),
+        ):
+            if base_result is None or already_written:
+                continue
+            collected_at = base_collected_at or (
                 datetime.now().astimezone().isoformat(timespec="seconds")
             )
-            status = "OK" if lldp_artifact_result.ok else "ERROR"
+            status = "OK" if base_result.ok else "ERROR"
             section = [
-                f"### COMMAND: {lldp_artifact_result.command}",
+                f"### COMMAND: {base_result.command}",
                 f"### COLLECTED_AT: {collected_at}",
                 f"### STATUS: {status}",
-                f"### TRANSPORT: {lldp_artifact_result.transport}",
+                f"### TRANSPORT: {base_result.transport}",
                 *(
-                    [f"### OUTPUT_FORMAT: {lldp_artifact_result.output_format}"]
-                    if lldp_artifact_result.output_format
+                    [f"### OUTPUT_FORMAT: {base_result.output_format}"]
+                    if base_result.output_format
                     else []
                 ),
                 *(
-                    [f"### FALLBACK_FROM: {lldp_artifact_result.fallback_from}"]
-                    if lldp_artifact_result.fallback_from
+                    [f"### FALLBACK_FROM: {base_result.fallback_from}"]
+                    if base_result.fallback_from
                     else []
                 ),
                 *(
-                    [f"### ERROR: {lldp_artifact_result.error}"]
-                    if lldp_artifact_result.error and not lldp_artifact_result.ok
+                    [f"### ERROR: {base_result.error}"]
+                    if base_result.error and not base_result.ok
                     else []
                 ),
-                f"{hostname}# {lldp_artifact_result.command}",
-                str(lldp_artifact_result.output).rstrip(),
+                f"{hostname}# {base_result.command}",
+                str(base_result.output).rstrip(),
             ]
             host_command_outdir = show_outdir / hostname / "commands"
             host_command_outdir.mkdir(parents=True, exist_ok=True)
@@ -1177,7 +1279,7 @@ def collect_from_host(
                 output_dir=host_command_outdir,
                 filename=(
                     "000_"
-                    f"{sanitize_command_for_filename(lldp_artifact_result.command)}.txt"
+                    f"{sanitize_command_for_filename(base_result.command)}.txt"
                 ),
                 content="\n".join(section).rstrip() + "\n",
                 generation=(
@@ -1187,11 +1289,12 @@ def collect_from_host(
                 keep_generations=rotation_limit,
                 logger=logger,
                 log_label=(
-                    f"BASE LLDP COMMAND {hostname} "
-                    f"command={lldp_artifact_result.command}"
+                    f"BASE COMMAND {hostname} "
+                    f"command={base_result.command}"
                 ),
             )
-            lldp_artifact_written = True
+            if command_id(base_result.command) == "lldp_neighbors_detail":
+                lldp_artifact_written = True
 
         if base_command_failures:
             host_command_outdir = show_outdir / hostname / "commands"
@@ -1466,6 +1569,10 @@ class ConfigPushCliError(RuntimeError):
     """Expected strict CLI error raised after command evidence is captured."""
 
 
+class ConfigSaveError(RuntimeError):
+    """Save failed or was unconfirmed after durable response evidence."""
+
+
 PUSH_CLI_ERROR_CONTEXT_COMMANDS = 5
 
 
@@ -1557,14 +1664,21 @@ def push_config_to_host(
     cli_error_allowlist: List[Dict[str, Any]] | None = None,
     ignore_all_cli_errors: bool = False,
     result_callback: Callable[[str, Dict[str, Any]], None] | None = None,
+    *,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, Dict[str, Any]], None] | None = None,
+    location_change: Dict[str, Any] | None = None,
+    ssh_route=None,
 ) -> str:
     """
     Push config lines to a host.
     """
     hostname = host["hostname"]
     device_type = host["device_type"]
-    conn = connect_to_host(host, username, password, enable_secret, logger)
-    try:
+    if checkpoint is not None:
+        checkpoint()
+    from .ssh_bastion import device_connection
+    with device_connection(host, ssh_route, lambda selected: connect_to_host(selected, username, password, enable_secret, logger), get_ssh_options, logger) as conn:
         prefixes = PUSH_CONFIG_EXCLUDE_LINE_PREFIXES_MAP.get(device_type, [])
         filtered_lines = [
             line for line in config_lines
@@ -1583,6 +1697,13 @@ def push_config_to_host(
             logger.info("SKIP PUSH %s: no config lines after exclusion filter", hostname)
             return
 
+        location_checks = {}
+        if location_change is not None:
+            from .location_guard import check_connection
+            location_checks["before"] = check_connection(conn, hostname, location_change["before"])
+            logger.info("LOCATION BEFORE MATCH host=%s config_sha256=%s", hostname, location_checks["before"]["config_sha256"])
+            if checkpoint is not None:
+                checkpoint()
         logger.info("PUSH CONFIG %s: lines=%d", hostname, len(filtered_lines))
         try:
             result = execute_config_session(
@@ -1593,6 +1714,8 @@ def push_config_to_host(
                 raise_transport_errors=True,
                 cli_error_allowlist=cli_error_allowlist or (),
                 ignore_all_cli_errors=ignore_all_cli_errors,
+                checkpoint=checkpoint,
+                on_event=on_event,
             )
         except Exception as exc:
             if result_callback is not None:
@@ -1605,6 +1728,18 @@ def push_config_to_host(
                     },
                 })
             raise
+        if location_change is not None and result["status"] in {"SUCCESS", "WARN"}:
+            if checkpoint is not None:
+                checkpoint()
+            try:
+                location_checks["after"] = check_connection(conn, hostname, location_change["after"])
+            except Exception:
+                if result_callback is not None:
+                    result_callback(hostname, dict(redact_config_execution_result(result), status="UNKNOWN", location_verification=dict(location_checks, after={"status": "UNVERIFIED"})))
+                raise
+            logger.info("LOCATION AFTER MATCH host=%s config_sha256=%s", hostname, location_checks["after"]["config_sha256"])
+        if location_change is not None:
+            result["location_verification"] = location_checks
         safe_result = redact_config_execution_result(result)
         if result_callback is not None:
             result_callback(hostname, safe_result)
@@ -1682,9 +1817,6 @@ def push_config_to_host(
             ).rstrip(),
         )
         return str(result["status"])
-    finally:
-        conn.disconnect()
-        logger.info("DISCONNECT %s", hostname)
 
 
 def save_config_on_host(
@@ -1694,6 +1826,10 @@ def save_config_on_host(
     enable_secret: str,
     logger: Logger,
     result_callback: Callable[[str, Dict[str, Any]], None] | None = None,
+    *,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, Dict[str, Any]], None] | None = None,
+    ssh_route=None,
 ) -> None:
     """
     Save running-config on host after push phase.
@@ -1702,14 +1838,18 @@ def save_config_on_host(
     device_type = host["device_type"]
     save_cmd = get_save_config_command(device_type)
     success_marker = get_save_config_success_marker(device_type)
-    conn = connect_to_host(host, username, password, enable_secret, logger)
-    try:
+    if checkpoint is not None:
+        checkpoint()
+    from .ssh_bastion import device_connection
+    with device_connection(host, ssh_route, lambda selected: connect_to_host(selected, username, password, enable_secret, logger), get_ssh_options, logger) as conn:
         logger.info("SAVE CONFIG %s: %s", hostname, save_cmd)
         result = execute_save_session(
             conn,
             command=save_cmd,
             success_marker=success_marker,
             now=lambda: datetime.now().astimezone(),
+            checkpoint=checkpoint,
+            on_event=on_event,
         )
         if result_callback is not None:
             result_callback(hostname, dict(result))
@@ -1728,12 +1868,9 @@ def save_config_on_host(
         )
         logger.debug("SAVE RESULT %s:\n%s", hostname, result["response"])
         if result["status"] != "SUCCESS":
-            raise RuntimeError(
+            raise ConfigSaveError(
                 result["error"] or "save command failed"
             )
-    finally:
-        conn.disconnect()
-        logger.info("DISCONNECT %s", hostname)
 
 
 def print_operation_result_summary(
@@ -1810,17 +1947,32 @@ def filter_hosts_by_connect_check(
     future_to_host: Dict[Any, Dict[str, Any]] = {}
     cached_results: Dict[str, ConnectCheckResult] = {}
 
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    def probe(*values):
+        if checkpoint:
+            checkpoint()
+        from .collection_control import emit
+        emit(checkpoint, host=values[0]["hostname"], state="connecting")
+        route = getattr(args, "_ssh_bastion_session", None)
+        result = probe_transport_connectivity(*values, **({"ssh_route": route} if route is not None else {}))
+        emit(checkpoint, host=values[0]["hostname"], state="ready" if result.ok else "failed")
+        if checkpoint:
+            from .collection_control import redact_failure
+            result = redact_failure(result, values[2:4])
+            checkpoint()
+        return result
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
         for host in hosts:
             username, password, enable_secret = get_credentials_for_device(args, str(host.get("device_type", "")), host)
             transport = getattr(args, "transport", "ssh")
-            cache_key = _build_connect_check_cache_key(host, transport, username)
+            cache_key = _build_connect_check_cache_key(host, transport, username) + (id(getattr(args, "_ssh_bastion_session", None)),)
             cached = cache.get(cache_key)
             if cached is not None:
                 cached_results[str(host.get("hostname", ""))] = cached
                 continue
             future = executor.submit(
-                probe_transport_connectivity,
+                probe,
                 host,
                 username,
                 password,
@@ -1836,7 +1988,7 @@ def filter_hosts_by_connect_check(
             result = future.result()
             username, _password, _enable_secret = get_credentials_for_device(args, str(host.get("device_type", "")), host)
             transport = getattr(args, "transport", "ssh")
-            cache[_build_connect_check_cache_key(host, transport, username)] = result
+            cache[_build_connect_check_cache_key(host, transport, username) + (id(getattr(args, "_ssh_bastion_session", None)),)] = result
             cached_results[str(host.get("hostname", ""))] = result
 
     for host in hosts:
@@ -1851,6 +2003,11 @@ def filter_hosts_by_connect_check(
             )
             result.error = None
             host["_allow_hostname_mismatch"] = True
+        # Optional structured notification: never forward raw authentication
+        # errors or credentials to a Web status consumer.
+        connection_result = getattr(getattr(args, "_collection_checkpoint", None), "connection_result", None)
+        if connection_result:
+            connection_result(host=result.hostname, ok=result.ok, stage=result.stage)
         if result.ok:
             reachable_hosts.append(host)
             fallback = f" fallback_from={result.fallback_from}" if result.fallback_from else ""
@@ -4173,9 +4330,11 @@ def load_underlay_render_config(path: str | None) -> Dict[str, Any]:
         return defaults
     loaded = load_yaml(path)
     out = defaults.copy()
-    for key in ("target_roles", "vrf", "interface", "label", "interfaces"):
+    for key in ("target_roles", "vrf", "interface", "label", "interfaces", "logical_default_vrf"):
         if key in loaded and loaded.get(key) is not None:
             out[key] = loaded.get(key)
+    if "logical_default_vrf" in out and type(out["logical_default_vrf"]) is not bool:
+        raise ValueError("logical_default_vrf must be a boolean")
     # Backward compatibility: if interfaces not explicitly provided, synthesize from interface/label/vrf.
     if "interfaces" not in loaded:
         out["interfaces"] = [
@@ -4470,6 +4629,10 @@ def resolve_diagram_view(args: argparse.Namespace) -> str:
     raw_requested = getattr(args, "view", None)
     requested = str(raw_requested or "physical")
     legacy_underlay = bool(getattr(args, "underlay", False))
+    if getattr(args, "logical_vrf", None) is not None and requested != "logical-l3":
+        raise TopologyDiagramError("--logical-vrf requires --view logical-l3")
+    if getattr(args, "logical_vlan", None) is not None and requested != "logical-l2":
+        raise TopologyDiagramError("--logical-vlan requires --view logical-l2")
     if legacy_underlay and raw_requested not in {None, "underlay"}:
         raise TopologyDiagramError(
             "--underlay cannot be combined with --view physical, evpn, or overlay-service"
@@ -5052,6 +5215,15 @@ def prepare_topology_diagram_context(args: argparse.Namespace, logger: Logger) -
             context["title"] = f"{args.title} (OVERLAY SERVICE)"
             return context
         return prepare_overlay_service_diagram_context(args, logger)
+    if view in {"logical-l3", "logical-l2"}:
+        from .logical_topology import catalog, render_context
+        physical_args = deepcopy(args)
+        physical_args.view, physical_args.underlay = "physical", False
+        physical_args.logical_vrf = physical_args.logical_vlan = None
+        context = prepare_topology_diagram_context(physical_args, logger)
+        data = catalog(_effective_run_texts(args), load_effective_mappings(args))
+        return render_context(context, data, layer=view[-2:],
+                              vrf=getattr(args, "logical_vrf", None), vlan=getattr(args, "logical_vlan", None))
     args.underlay = view == "underlay"
     input_format = infer_generate_mermaid_input_format(args.input, getattr(args, "input_format", "csv"))
     mappings = load_effective_mappings(args)
@@ -5070,6 +5242,11 @@ def prepare_topology_diagram_context(args: argparse.Namespace, logger: Logger) -
     if hosts_path:
         inventory_data = load_yaml(hosts_path)
         inventory_map.update(load_inventory_map_from_list(load_inventory_data(inventory_data)))
+
+    if getattr(args, "_catalog_source", None) and hosts_path:
+        for name, attrs in inventory_data.get("all", {}).get("hosts", {}).items():
+            if name in inventory_map:
+                inventory_map[name]["group"] = attrs.get("group", "")
 
     candidate_records: List[Dict[str, str]] = []
     if getattr(args, "input_candidates", None):
@@ -5132,6 +5309,9 @@ def prepare_topology_diagram_context(args: argparse.Namespace, logger: Logger) -
         for node, attrs in normalized_inventory_map.items()
         if isinstance(attrs, dict) and str(attrs.get("site") or "").strip()
     }
+    if getattr(args, "_catalog_source", None) or (getattr(args, "physical_inventory_only", False) and getattr(args, "evidence_package", None)):
+        extra_node_names = sorted(normalized_inventory_map)
+
     diagram_node_names = set(extra_node_names)
     for link in rendered_links + rendered_candidate_links:
         for endpoint in link.get("endpoints", []):
@@ -5238,7 +5418,7 @@ def prepare_topology_diagram_context(args: argparse.Namespace, logger: Logger) -
             args.underlay_raw,
         )
 
-    return {
+    context = {
         "roles": roles,
         "sites": sites,
         "normalized_inventory_map": normalized_inventory_map,
@@ -5260,6 +5440,14 @@ def prepare_topology_diagram_context(args: argparse.Namespace, logger: Logger) -
         "title": title,
         "skipped_by_confidence": skipped_by_confidence,
     }
+    if view == "underlay" and underlay_cfg.get("logical_default_vrf", False):
+        from .topology_details import device_details, default_underlay
+        context = default_underlay(context, device_details(effective_run_texts, mappings), mappings)
+    if view=='physical' and getattr(args,'include_dci_boundaries',False):
+        from .dci_boundaries import augment
+        context=augment(context,getattr(args,'_dci_boundary_domains',[]),getattr(args,'_dci_observations',[]),mappings,
+                        selected_hosts=getattr(args,'_dci_boundary_selected_hosts',None))
+    return context
 
 
 def build_drawio_page_diagram(
@@ -5284,7 +5472,16 @@ def build_drawio_page_diagram(
     candidate_links = (
         [] if view == "confirmed" else context["rendered_candidate_links"]
     )
-    extra_node_names: List[str] | None = None
+    # Preserve linked-node-only physical pages for legacy CSV/clab input.
+    # Catalog/package inventory pages and logical views must retain their
+    # explicit isolated nodes (including unavailable-evidence notices).
+    keep_isolated = (
+        view in {"underlay", "evpn", "overlay-service", "logical-l3", "logical-l2"}
+        or getattr(page_args, "_catalog_source", None)
+        or (getattr(page_args, "physical_inventory_only", False)
+            and getattr(page_args, "evidence_package", None))
+    )
+    extra_node_names: List[str] | None = context["extra_node_names"] if keep_isolated else None
     title = context["title"]
     if view == "defined-roles":
         physical_node_names = set(context["extra_node_names"])
@@ -5762,10 +5959,12 @@ def cmd_transform_config(args: argparse.Namespace) -> None:
             device_spec.setdefault("access_control", {})[
                 "management_access_class"
             ] = {"action": "remove"}
+        resolver = getattr(args, "_lab_credential_resolver", None)
         adapter_result = transform_lab_config(
             transformed_text,
             device_spec,
             platform=device_type,
+            **({"credential_resolver": resolver} if resolver is not None else {}),
         )
         transformed_text = adapter_result.text
         for warning in adapter_result.warnings:
@@ -5898,22 +6097,47 @@ def cmd_evidence_package_create(args: argparse.Namespace) -> None:
         raise EvidencePackageError(
             "EVIDENCE_INVALID_SOURCE: --keep-latest-packages must be zero or greater"
         )
-    source = resolve_evidence_collection_source(
-        operations_root=args.operations_root,
-        change_id=args.change_id,
-        collection_manifest=args.collection_manifest,
-        raw_root=args.input,
-    )
-    result = create_evidence_package(
-        collection_manifest=source.collection_manifest,
-        raw_root=source.raw_root,
-        profile=args.profile,
-        output_dir=args.output_dir,
-        disclosure_preset=args.disclosure_preset,
-        config_content=args.config_content,
-        acknowledge_sensitive_config=args.acknowledge_sensitive_config,
-        created_at=datetime.now().astimezone(),
-    )
+    catalog_input = bool(args.latest_saved or args.source_snapshot or args.project_dir)
+    if catalog_input:
+        if (not args.project_dir or not (args.latest_saved or args.source_snapshot)
+                or args.change_id or args.collection_manifest or args.input
+                or (args.source_snapshot and (args.target_hosts or args.target_hosts_match or args.at_or_before))):
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: catalog input requires --project-dir and --latest-saved or --source-snapshot; source types cannot be mixed")
+        from .evidence_catalog import from_args
+        from .collection_catalog import CatalogError
+        from .project import ProjectError
+        try:
+            result = from_args(args)
+        except (CatalogError, ProjectError) as exc:
+            error = EvidencePackageError(str(exc))
+            error.code = exc.code
+            raise error from exc
+        except OSError as exc:
+            raise EvidencePackageError(
+                "EVIDENCE_INVALID_SOURCE: 固定入力・catalog・出力先のファイルと権限、空き容量を確認してください。"
+            ) from exc
+        source = None
+    else:
+        if getattr(args, "include_dci_boundaries", False):
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: DCI 境界には --project-dir と --latest-saved／--source-snapshot が必要です。")
+        if args.target_hosts or args.target_hosts_match or args.at_or_before:
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: catalog filters require --latest-saved")
+        source = resolve_evidence_collection_source(
+            operations_root=args.operations_root,
+            change_id=args.change_id,
+            collection_manifest=args.collection_manifest,
+            raw_root=args.input,
+        )
+        result = create_evidence_package(
+            collection_manifest=source.collection_manifest,
+            raw_root=source.raw_root,
+            profile=args.profile,
+            output_dir=args.output_dir,
+            disclosure_preset=args.disclosure_preset,
+            config_content=args.config_content,
+            acknowledge_sensitive_config=args.acknowledge_sensitive_config,
+            created_at=datetime.now().astimezone(),
+        )
     retention = prune_evidence_packages(
         args.output_dir,
         keep_latest=keep_latest_packages,
@@ -5922,15 +6146,15 @@ def cmd_evidence_package_create(args: argparse.Namespace) -> None:
         **result,
         "archive": str(result["archive"]),
         "checksum": str(result["checksum"]),
-        "source_selection": source.selection,
-        "source_manifest": str(source.collection_manifest),
+        "source_selection": source.selection if source else result["source_selection"],
+        "source_manifest": str(source.collection_manifest) if source else None,
         "retention": retention,
     }
-    if source.change_id is not None:
+    if source and source.change_id is not None:
         output["source_change_id"] = source.change_id
-    if source.attempt_id is not None:
+    if source and source.attempt_id is not None:
         output["source_attempt_id"] = source.attempt_id
-    if source.completed_at is not None:
+    if source and source.completed_at is not None:
         output["source_completed_at"] = source.completed_at.isoformat()
     print(yaml.safe_dump(output, sort_keys=False).rstrip())
 
@@ -6131,6 +6355,8 @@ def cmd_import_running_config(args: argparse.Namespace) -> None:
 
 def cmd_clab_apply_config(args: argparse.Namespace) -> None:
     """Wait for NX-OS lab readiness, then use the strict direct push path."""
+    if load_runtime_config(getattr(args, "runtime_config", None)) is not None:
+        raise LockError("RUNTIME_COMMAND_UNSUPPORTED", "clab-apply-config の workflow 全体の共通排他は未対応です。共有 runtime 設定のある場所では実行できません。")
     logger = setup_logging(args.log_file, args.verbose)
     hosts_path = resolve_hosts_path(args.hosts, required=True)
     inventory_hosts = {
@@ -6802,6 +7028,7 @@ def cmd_generate_sample_config(args: argparse.Namespace) -> None:
     logger.info("Generated sample config set from %s into %s", templates_dir, outdir)
 
 
+
 def run_collect(args: argparse.Namespace, logger: Logger, old_generation_id: str | None = None) -> None:
     """
     Collect raw LLDP and optional running-config files.
@@ -6809,6 +7036,12 @@ def run_collect(args: argparse.Namespace, logger: Logger, old_generation_id: str
     hosts_path = resolve_hosts_path(args.hosts, required=True)
     inventory_data = load_yaml(hosts_path)
     hosts = load_inventory_data(inventory_data)
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    if checkpoint:
+        checkpoint()
+    if hasattr(args, "_collection_ssh_options"):
+        for host in hosts:
+            host["_ssh_options"] = args._collection_ssh_options
     policy = load_policy_file(args.policy)
     show_commands_file = resolve_show_commands_path(args.show_commands_file)
     run_config_only = getattr(args, "run_config_only", False)
@@ -6844,6 +7077,7 @@ def run_collect(args: argparse.Namespace, logger: Logger, old_generation_id: str
     before_show_run_dir = getattr(args, "before_show_run_dir", None)
     if before_show_run_dir and not args.show_run_diff:
         raise ValueError("--before-show-run-dir can only be used with --show-run-diff or collect-run-diff")
+    validate_route_targets(args, targets, get_ssh_options, logger)
 
     logger.info("Loaded %d hosts from %s", len(hosts), hosts_path)
     logger.info("Policy file: %s", args.policy if args.policy else "(default)")
@@ -6910,126 +7144,166 @@ def run_collect(args: argparse.Namespace, logger: Logger, old_generation_id: str
     run_diff_command_no_change_hosts: List[str] = []
     workers = max(1, args.workers)
     logger.info("Collect targets=%d workers=%d", len(targets), workers)
-    targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
-    print_connect_check_failures("COLLECT", connect_failures)
-    if not targets:
-        logger.warning("No reachable/authenticated collect targets after connect check")
+    host_commands = {
+        host["hostname"]: (resolve_show_commands_for_host(host, show_command_groups, roles)
+                           if show_commands and (not show_hosts or host["hostname"] in show_hosts) else None)
+        for host in targets
+    }
+    fixed_route_commands = getattr(args, "_fixed_route_commands", {})
+    if set(fixed_route_commands) - set(host_commands):
+        raise TargetSelectionError("固定した転送確認の対象機器が収集範囲にありません。")
+    for host in targets:
+        extra = fixed_route_commands.get(host["hostname"], [])
+        if extra:
+            if host["device_type"] != "nxos":
+                raise TargetSelectionError("固定した転送確認の対象 OS が NX-OS ではありません。")
+            host_commands[host["hostname"]] = list(dict.fromkeys([
+                *(host_commands[host["hostname"]] or []), *extra,
+            ]))
+    if checkpoint and args.transport == "ssh" and not args.show_run_diff and not args.show_run_diff_comands:
+        from .collection_control import emit
+        from .health.commands import command_id
+        for host in targets:
+            if host["device_type"] != "nxos":
+                continue
+            base_lldp = not args.show_only and not run_config_only
+            base_run = not args.show_only and should_collect_running_config(host["device_type"], policy)
+            additional = sum(1 for cmd in (host_commands[host["hostname"]] or [])
+                             if not (base_lldp and command_id(cmd) == "lldp_neighbors_detail"))
+            emit(checkpoint, host=host["hostname"], commands_total=int(base_lldp) + int(base_run) + additional)
+    with device_guard(args, targets, "device-read", logger) as runtime_guard:
+        checkpoint = getattr(args, "_collection_checkpoint", None)
+        targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
+        print_connect_check_failures("COLLECT", connect_failures)
+        if not targets:
+            logger.warning("No reachable/authenticated collect targets after connect check")
+            logger.info(
+                "SUMMARY collected=%d skipped=%d failed=%d output_dir=%s",
+                collected,
+                skipped + len(connect_failures),
+                failed,
+                args.output,
+            )
+            return {"collected": 0, "failed": len(connect_failures), "total": len(connect_failures)}
+
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_host = {
+                executor.submit(
+                    collect_from_host,
+                    host,
+                    *get_credentials_for_device(args, str(host.get("device_type", "")), host),
+                    lldp_output_dir,
+                    run_output_dir,
+                    before_run_input_dir,
+                    show_output_dir,
+                    policy,
+                    logger,
+                    args.transport,
+                    host_commands[host["hostname"]],
+                    args.show_read_timeout,
+                    args.show_only,
+                    run_config_only,
+                    args.show_run_diff and (not show_hosts or host["hostname"] in show_hosts),
+                    args.show_run_diff_comands and (not show_hosts or host["hostname"] in show_hosts),
+                    generation_id,
+                    **({"checkpoint": checkpoint} if checkpoint else {}),
+                    **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+                    **({"route_leak_details": True} if getattr(args, "_route_leak_details", False) else {}),
+                    **({"lab_rt_collection": args._lab_rt_collection} if host["hostname"] in getattr(args, "_lab_rt_hosts", ()) else {}),
+                ): host
+                for host in targets
+            }
+
+            for future in as_completed(future_to_host):
+                host = future_to_host[future]
+                try:
+                    result = future.result()
+                    run_diff_section = result.get("run_diff_section", "")
+                    if run_diff_section:
+                        run_diff_sections.append(run_diff_section)
+                    run_diff_no_diff_host = result.get("run_diff_no_diff_host", "")
+                    if run_diff_no_diff_host:
+                        run_diff_no_change_hosts.append(run_diff_no_diff_host)
+                    run_diff_command_section = result.get("run_diff_command_section", "")
+                    if run_diff_command_section:
+                        run_diff_command_sections.append(run_diff_command_section)
+                    run_diff_command_no_diff_host = result.get("run_diff_command_no_diff_host", "")
+                    if run_diff_command_no_diff_host:
+                        run_diff_command_no_change_hosts.append(run_diff_command_no_diff_host)
+                    from .collection_control import emit
+                    emit(checkpoint, host=host["hostname"], state="failed" if int(result.get("command_failure_count", 0)) else "succeeded")
+                    if int(result.get("command_failure_count", 0)):
+                        failed += 1
+                    else:
+                        collected += 1
+                except Exception as exc:
+                    from .collection_control import emit
+                    emit(checkpoint, host=host["hostname"], state="failed")
+                    logger.exception("FAILED %s: %s", host["hostname"], exc)
+                    failed += 1
+
+        from .collection_control import emit
+        emit(checkpoint, phase="analyzing")
+        if args.show_run_diff:
+            if run_diff_sections:
+                diff_parts: List[str] = ["\n\n".join(sorted(run_diff_sections)).rstrip()]
+                if run_diff_no_change_hosts:
+                    no_diff_lines = ["### NO_DIFF_HOSTS", *sorted(run_diff_no_change_hosts)]
+                    diff_parts.append("\n".join(no_diff_lines).rstrip())
+                diff_body = "\n\n".join([x for x in diff_parts if x]).rstrip()
+            else:
+                no_diff_lines = ["### NO_DIFF", "No differences detected in compared hosts."]
+                if run_diff_no_change_hosts:
+                    no_diff_lines.extend(["", "### NO_DIFF_HOSTS", *sorted(run_diff_no_change_hosts)])
+                logger.info("RUN DIFF: no host differences detected (%d hosts)", len(run_diff_no_change_hosts))
+                diff_body = "\n".join(no_diff_lines).rstrip()
+            save_current_and_old_snapshot(
+                output_dir=run_diff_output_dir,
+                filename="running_config_diff.log",
+                content=diff_body + "\n",
+                generation=generation_id,
+                keep_generations=get_log_rotation_limit(),
+                logger=logger,
+                log_label="RUN DIFF",
+            )
+            logger.info("SAVED RUN DIFF SUMMARY (hosts=%d)", len(run_diff_sections))
+
+        if args.show_run_diff_comands:
+            if run_diff_command_sections:
+                diff_parts: List[str] = ["\n\n".join(sorted(run_diff_command_sections)).rstrip()]
+                if run_diff_command_no_change_hosts:
+                    no_diff_lines = ["### NO_DIFF_HOSTS", *sorted(run_diff_command_no_change_hosts)]
+                    diff_parts.append("\n".join(no_diff_lines).rstrip())
+                diff_body = "\n\n".join([x for x in diff_parts if x]).rstrip()
+            else:
+                no_diff_lines = ["### NO_DIFF", "No differences detected in compared hosts."]
+                if run_diff_command_no_change_hosts:
+                    no_diff_lines.extend(["", "### NO_DIFF_HOSTS", *sorted(run_diff_command_no_change_hosts)])
+                logger.info(
+                    "RUN DIFF COMMANDS: no host differences detected (%d hosts)",
+                    len(run_diff_command_no_change_hosts),
+                )
+                diff_body = "\n".join(no_diff_lines).rstrip()
+            save_current_and_old_snapshot(
+                output_dir=run_diff_cmd_output_dir,
+                filename="running_config_diff_commands.log",
+                content=diff_body + "\n",
+                generation=generation_id,
+                keep_generations=get_log_rotation_limit(),
+                logger=logger,
+                log_label="RUN DIFF COMMANDS",
+            )
+            logger.info("SAVED RUN DIFF COMMANDS SUMMARY (hosts=%d)", len(run_diff_command_sections))
+
         logger.info(
             "SUMMARY collected=%d skipped=%d failed=%d output_dir=%s",
-            collected,
-            skipped + len(connect_failures),
-            failed,
-            args.output,
+            collected, skipped, failed, args.output
         )
-        return
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        future_to_host = {
-            executor.submit(
-                collect_from_host,
-                host,
-                *get_credentials_for_device(args, str(host.get("device_type", "")), host),
-                lldp_output_dir,
-                run_output_dir,
-                before_run_input_dir,
-                show_output_dir,
-                policy,
-                logger,
-                args.transport,
-                (
-                    resolve_show_commands_for_host(host, show_command_groups, roles)
-                    if show_commands and (not show_hosts or host["hostname"] in show_hosts)
-                    else None
-                ),
-                args.show_read_timeout,
-                args.show_only,
-                run_config_only,
-                args.show_run_diff and (not show_hosts or host["hostname"] in show_hosts),
-                args.show_run_diff_comands and (not show_hosts or host["hostname"] in show_hosts),
-                generation_id,
-            ): host
-            for host in targets
-        }
 
-        for future in as_completed(future_to_host):
-            host = future_to_host[future]
-            try:
-                result = future.result()
-                run_diff_section = result.get("run_diff_section", "")
-                if run_diff_section:
-                    run_diff_sections.append(run_diff_section)
-                run_diff_no_diff_host = result.get("run_diff_no_diff_host", "")
-                if run_diff_no_diff_host:
-                    run_diff_no_change_hosts.append(run_diff_no_diff_host)
-                run_diff_command_section = result.get("run_diff_command_section", "")
-                if run_diff_command_section:
-                    run_diff_command_sections.append(run_diff_command_section)
-                run_diff_command_no_diff_host = result.get("run_diff_command_no_diff_host", "")
-                if run_diff_command_no_diff_host:
-                    run_diff_command_no_change_hosts.append(run_diff_command_no_diff_host)
-                if int(result.get("command_failure_count", 0)):
-                    failed += 1
-                else:
-                    collected += 1
-            except Exception as exc:
-                logger.exception("FAILED %s: %s", host["hostname"], exc)
-                failed += 1
+    return {"collected": collected, "failed": failed + len(connect_failures), "total": collected + failed + len(connect_failures)}
 
-    if args.show_run_diff:
-        if run_diff_sections:
-            diff_parts: List[str] = ["\n\n".join(sorted(run_diff_sections)).rstrip()]
-            if run_diff_no_change_hosts:
-                no_diff_lines = ["### NO_DIFF_HOSTS", *sorted(run_diff_no_change_hosts)]
-                diff_parts.append("\n".join(no_diff_lines).rstrip())
-            diff_body = "\n\n".join([x for x in diff_parts if x]).rstrip()
-        else:
-            no_diff_lines = ["### NO_DIFF", "No differences detected in compared hosts."]
-            if run_diff_no_change_hosts:
-                no_diff_lines.extend(["", "### NO_DIFF_HOSTS", *sorted(run_diff_no_change_hosts)])
-            logger.info("RUN DIFF: no host differences detected (%d hosts)", len(run_diff_no_change_hosts))
-            diff_body = "\n".join(no_diff_lines).rstrip()
-        save_current_and_old_snapshot(
-            output_dir=run_diff_output_dir,
-            filename="running_config_diff.log",
-            content=diff_body + "\n",
-            generation=generation_id,
-            keep_generations=get_log_rotation_limit(),
-            logger=logger,
-            log_label="RUN DIFF",
-        )
-        logger.info("SAVED RUN DIFF SUMMARY (hosts=%d)", len(run_diff_sections))
-
-    if args.show_run_diff_comands:
-        if run_diff_command_sections:
-            diff_parts: List[str] = ["\n\n".join(sorted(run_diff_command_sections)).rstrip()]
-            if run_diff_command_no_change_hosts:
-                no_diff_lines = ["### NO_DIFF_HOSTS", *sorted(run_diff_command_no_change_hosts)]
-                diff_parts.append("\n".join(no_diff_lines).rstrip())
-            diff_body = "\n\n".join([x for x in diff_parts if x]).rstrip()
-        else:
-            no_diff_lines = ["### NO_DIFF", "No differences detected in compared hosts."]
-            if run_diff_command_no_change_hosts:
-                no_diff_lines.extend(["", "### NO_DIFF_HOSTS", *sorted(run_diff_command_no_change_hosts)])
-            logger.info(
-                "RUN DIFF COMMANDS: no host differences detected (%d hosts)",
-                len(run_diff_command_no_change_hosts),
-            )
-            diff_body = "\n".join(no_diff_lines).rstrip()
-        save_current_and_old_snapshot(
-            output_dir=run_diff_cmd_output_dir,
-            filename="running_config_diff_commands.log",
-            content=diff_body + "\n",
-            generation=generation_id,
-            keep_generations=get_log_rotation_limit(),
-            logger=logger,
-            log_label="RUN DIFF COMMANDS",
-        )
-        logger.info("SAVED RUN DIFF COMMANDS SUMMARY (hosts=%d)", len(run_diff_command_sections))
-
-    logger.info(
-        "SUMMARY collected=%d skipped=%d failed=%d output_dir=%s",
-        collected, skipped, failed, args.output
-    )
+from .ssh_bastion_cli import mutation_route, validate_targets as validate_route_targets
 
 
 def cmd_collect(args: argparse.Namespace) -> None:
@@ -7040,7 +7314,11 @@ def cmd_collect(args: argparse.Namespace) -> None:
         args: Parsed CLI args.
     """
     logger = setup_logging(args.log_file, args.verbose)
-    run_collect(args, logger)
+    from .ssh_bastion_cli import configured
+    with configured(args):
+        if getattr(args, "_ssh_bastion_record", None):
+            logger.info("SSH ROUTE %s", json.dumps(args._ssh_bastion_record, sort_keys=True))
+        run_collect(args, logger)
 
 
 def run_check_logging_for_host(
@@ -7056,6 +7334,9 @@ def run_check_logging_for_host(
     Run check-logging for one host using either raw or live collection.
     """
 
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    if checkpoint:
+        checkpoint()
     hostname = str(host.get("hostname", ""))
     device_type = str(host.get("device_type", "unknown"))
     raw_root = str(args.output)
@@ -7125,12 +7406,17 @@ def run_check_logging_for_host(
         raise ValueError("check-logging does not support --transport nxapi for NX-OS")
 
     command = get_show_logging_command(device_type)
+    credentials = get_credentials_for_device(args, device_type, host)
     collector = build_collector(
         host,
-        *get_credentials_for_device(args, device_type, host),
+        *credentials,
         logger,
         "ssh",
+        **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
     )
+    if checkpoint:
+        from .collection_control import ControlledCollector
+        collector = ControlledCollector(collector, checkpoint, credentials[1:], host=hostname)
     try:
         command_result = collector.run_command(command, read_timeout=120)
     finally:
@@ -7174,7 +7460,8 @@ def run_check_logging(args: argparse.Namespace, logger: Logger) -> tuple[Path, L
     if args.severity is not None and not 0 <= args.severity <= 7:
         raise ValueError("--severity must be between 0 and 7")
 
-    started_at = datetime.now().astimezone()
+    from .logging_check import reference_time
+    started_at = reference_time(getattr(args, "reference_time", None))
     last_window = parse_last_window(int(args.last[0]), str(args.last[1])) if args.last else None
     last_label = f"{args.last[0]} {args.last[1]}" if args.last else "all"
     check_patterns = load_check_patterns(args.check_string)
@@ -7183,6 +7470,12 @@ def run_check_logging(args: argparse.Namespace, logger: Logger) -> tuple[Path, L
     hosts_path = resolve_hosts_path(args.hosts, required=True)
     inventory_data = load_yaml(hosts_path)
     hosts = load_inventory_data(inventory_data)
+    checkpoint = getattr(args, "_collection_checkpoint", None)
+    if checkpoint:
+        checkpoint()
+    if hasattr(args, "_collection_ssh_options"):
+        for host in hosts:
+            host["_ssh_options"] = args._collection_ssh_options
     policy = load_policy_file(args.policy)
     target_hosts = args.target_hosts
     targets, skipped = select_target_hosts(
@@ -7197,6 +7490,8 @@ def run_check_logging(args: argparse.Namespace, logger: Logger) -> tuple[Path, L
     logger.info("check-logging targets=%d skipped_by_policy=%d workers=%d", len(targets), skipped, max(1, args.workers))
     logger.info("check-logging mode=%s raw_dir=%s", "raw" if args.no_collect_raw_check else "live", args.output)
     logger.info("check-logging last=%s", last_label)
+    if not args.no_collect_raw_check:
+        validate_route_targets(args, targets, get_ssh_options, logger)
     logger.info("check-logging patterns=%d", len(check_patterns))
     logger.info("check-logging exclude_patterns=%d", len(exclude_patterns))
 
@@ -7223,67 +7518,77 @@ def run_check_logging(args: argparse.Namespace, logger: Logger) -> tuple[Path, L
             )
         )
 
-    if not args.no_collect_raw_check and supported_targets:
-        connect_args = argparse.Namespace(**vars(args))
-        connect_args.transport = "ssh"
-        supported_targets, connect_failures = filter_hosts_by_connect_check(supported_targets, connect_args, logger)
-        print_connect_check_failures("CHECK-LOGGING", connect_failures)
-        for failure in connect_failures:
-            results.append(
-                HostLoggingCheckResult(
-                    hostname=failure.hostname,
-                    device_type="nxos",
-                    raw_source=f"{failure.hostname} live:show logging",
-                    skipped=True,
-                    warnings=[
-                        LoggingWarning(
-                            hostname=failure.hostname,
-                            warning_type="collect",
-                            message=f"connect check failed: {failure.error or 'unknown error'}",
-                            raw_source=f"{failure.hostname} live:show logging",
-                        )
-                    ],
-                )
-            )
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
-        future_to_host = {
-            executor.submit(
-                run_check_logging_for_host,
-                host,
-                args,
-                logger,
-                started_at,
-                last_window,
-                check_patterns,
-                exclude_patterns,
-            ): host
-            for host in supported_targets
-        }
-        for future in as_completed(future_to_host):
-            host = future_to_host[future]
-            try:
-                results.append(future.result())
-            except Exception as exc:
-                hostname = str(host.get("hostname", ""))
-                logger.exception("CHECK-LOGGING FAILED %s: %s", hostname, exc)
+    from contextlib import nullcontext
+    from .collection_control import emit
+    if not args.no_collect_raw_check:
+        for host in supported_targets:
+            emit(checkpoint, host=host["hostname"], commands_total=1)
+    guard = nullcontext() if args.no_collect_raw_check else device_guard(args, supported_targets, "device-read", logger)
+    with guard:
+        if not args.no_collect_raw_check and supported_targets:
+            connect_args = argparse.Namespace(**vars(args))
+            connect_args.transport = "ssh"
+            supported_targets, connect_failures = filter_hosts_by_connect_check(supported_targets, connect_args, logger)
+            print_connect_check_failures("CHECK-LOGGING", connect_failures)
+            for failure in connect_failures:
                 results.append(
                     HostLoggingCheckResult(
-                        hostname=hostname,
-                        device_type=str(host.get("device_type", "unknown")),
-                        raw_source=str(Path(args.output) / "show_lists" / hostname / f"{hostname}_shows.log"),
+                        hostname=failure.hostname,
+                        device_type="nxos",
+                        raw_source=f"{failure.hostname} live:show logging",
                         skipped=True,
                         warnings=[
                             LoggingWarning(
-                                hostname=hostname,
+                                hostname=failure.hostname,
                                 warning_type="collect",
-                                message=str(exc),
-                                raw_source=str(Path(args.output) / "show_lists" / hostname / f"{hostname}_shows.log"),
+                                message=f"connect check failed: {failure.error or 'unknown error'}",
+                                raw_source=f"{failure.hostname} live:show logging",
                             )
                         ],
                     )
                 )
 
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+            future_to_host = {
+                executor.submit(
+                    run_check_logging_for_host,
+                    host,
+                    args,
+                    logger,
+                    started_at,
+                    last_window,
+                    check_patterns,
+                    exclude_patterns,
+                ): host
+                for host in supported_targets
+            }
+            for future in as_completed(future_to_host):
+                host = future_to_host[future]
+                try:
+                    results.append(future.result())
+                except Exception as exc:
+                    hostname = str(host.get("hostname", ""))
+                    logger.exception("CHECK-LOGGING FAILED %s: %s", hostname, exc)
+                    results.append(
+                        HostLoggingCheckResult(
+                            hostname=hostname,
+                            device_type=str(host.get("device_type", "unknown")),
+                            raw_source=str(Path(args.output) / "show_lists" / hostname / f"{hostname}_shows.log"),
+                            skipped=True,
+                            warnings=[
+                                LoggingWarning(
+                                    hostname=hostname,
+                                    warning_type="collect",
+                                    message=str(exc),
+                                    raw_source=str(Path(args.output) / "show_lists" / hostname / f"{hostname}_shows.log"),
+                                )
+                            ],
+                        )
+                    )
+
+
+    if checkpoint:
+        checkpoint()
     output_dir = Path(args.output) / "check-logging"
     generation_id = started_at.strftime("%Y%m%d%H%M%S")
     output_name = "check-logging.txt"
@@ -7308,6 +7613,7 @@ def run_check_logging(args: argparse.Namespace, logger: Logger) -> tuple[Path, L
     return current_path, report_lines
 
 
+@mutation_route
 def cmd_check_logging(args: argparse.Namespace) -> None:
     """
     Check device show logging output for recent error logs.
@@ -7336,6 +7642,7 @@ def check_clab_startup_config_for_host(
     current_dir: Path,
     file_suffix: str,
     logger: Logger,
+    ssh_route=None,
 ) -> Dict[str, Any]:
     """
     Compare generated startup-config and live running-config for one lab host.
@@ -7364,16 +7671,18 @@ def check_clab_startup_config_for_host(
         return result
 
     expected_text = startup_path.read_text(encoding="utf-8", errors="ignore")
-    conn = connect_to_host(host, username, password, enable_secret, logger)
-    try:
+    from .ssh_bastion import device_connection
+    with device_connection(
+        host, ssh_route,
+        lambda selected: connect_to_host(selected, username, password, enable_secret, logger),
+        get_ssh_options, logger,
+    ) as conn:
         logger.info("RUN %s: %s (for check-clab-startup-config)", hostname, run_cmd)
         current_text = conn.send_command(
             run_cmd,
             read_timeout=300,
             **get_send_command_options(device_type),
         )
-    finally:
-        conn.disconnect()
 
     current_path = current_dir / f"{hostname}{file_suffix}"
     current_path.parent.mkdir(parents=True, exist_ok=True)
@@ -7399,6 +7708,7 @@ def check_clab_startup_config_for_host(
     return result
 
 
+@mutation_route
 def cmd_check_clab_startup_config(args: argparse.Namespace) -> None:
     """
     Verify that lab nodes booted with the expected startup-config.
@@ -7432,6 +7742,7 @@ def cmd_check_clab_startup_config(args: argparse.Namespace) -> None:
     logger.info("Startup config dir=%s", startup_dir)
     logger.info("Startup config file suffix=%s", file_suffix)
     logger.info("Check targets=%d skipped=%d workers=%d", len(targets), skipped, max(1, args.workers))
+    validate_route_targets(args, targets, get_ssh_options, logger)
 
     targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
     skipped += len(connect_failures)
@@ -7465,6 +7776,7 @@ def cmd_check_clab_startup_config(args: argparse.Namespace) -> None:
                     current_dir,
                     file_suffix,
                     logger,
+                    **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
                 ): host
                 for host in targets
             }
@@ -7643,6 +7955,7 @@ def run_collect_all_flow(args: argparse.Namespace, logger: Logger) -> Path:
     return create_collect_archive(args.output, generation_id, logger, allowed_hosts=archive_filter_hosts)
 
 
+@mutation_route
 def cmd_collect_all(args: argparse.Namespace) -> None:
     """
     Run all collect-family flows and package current outputs.
@@ -7737,6 +8050,7 @@ def run_collect_workflow_and_summarize(
         print("\n".join(diff_warning_hosts))
 
 
+@mutation_route
 def cmd_collect_before_work(args: argparse.Namespace) -> None:
     """
     Run pre-work collection, logging check, diff check, and bundle outputs.
@@ -7745,6 +8059,7 @@ def cmd_collect_before_work(args: argparse.Namespace) -> None:
     run_collect_workflow_and_summarize(args, logger, mode="before")
 
 
+@mutation_route
 def cmd_collect_after_work(args: argparse.Namespace) -> None:
     """
     Run post-work collection, logging check, diff check, and bundle outputs.
@@ -7753,6 +8068,7 @@ def cmd_collect_after_work(args: argparse.Namespace) -> None:
     run_collect_workflow_and_summarize(args, logger, mode="after")
 
 
+@mutation_route
 def cmd_push_config(args: argparse.Namespace) -> None:
     """
     Push config lines from file to target hosts.
@@ -7784,124 +8100,131 @@ def cmd_push_config(args: argparse.Namespace) -> None:
     logger.info("Push targets=%d skipped=%d workers=%d", len(targets), skipped, max(1, args.workers))
     logger.info("Config file=%s lines=%d", args.config_file, len(config_lines))
     logger.info("write-memory=%s", args.write_memory)
-    targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
-    skipped += len(connect_failures)
-    print_connect_check_failures("PUSH", connect_failures)
+    validate_route_targets(args, targets, get_ssh_options, logger)
+    with device_guard(args, targets, "device-write", logger) as runtime_guard:
+        targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
+        skipped += len(connect_failures)
+        print_connect_check_failures("PUSH", connect_failures)
 
-    if not targets:
-        logger.info("No targets to push")
-        return
-    if not confirm_default_hostname_mutation(targets, args, logger):
-        return
-
-    print("\n=== PUSH TARGETS ===")
-    for host in sorted(targets, key=lambda x: str(x.get("hostname", ""))):
-        print(f"- {host['hostname']} ({host['ip']}, {host['device_type']})")
-    print("====================")
-    answer = input(f"Proceed with push to {len(targets)} reachable hosts? [yes/no]: ").strip().lower()
-    if answer != "yes":
-        logger.info("Aborted by user input: %s", answer)
-        return
-    if args.ignore_all_cli_errors:
-        print("WARNING: --ignore-all-cli-errors is deprecated; detected CLI errors will not be saved.")
-        ignore_answer = input("Proceed while recording CLI errors as IGNORED_ERROR? [yes/no]: ").strip().lower()
-        if ignore_answer != "yes":
-            logger.info("Aborted deprecated CLI error ignore mode: %s", ignore_answer)
+        if not targets:
+            logger.info("No targets to push")
+            return
+        if not confirm_default_hostname_mutation(targets, args, logger):
             return
 
-    pushed = failed = 0
-    pushed_hosts: List[Dict[str, Any]] = []
-    fail_fast = bool(getattr(args, "fail_fast", False))
+        print("\n=== PUSH TARGETS ===")
+        for host in sorted(targets, key=lambda x: str(x.get("hostname", ""))):
+            print(f"- {host['hostname']} ({host['ip']}, {host['device_type']})")
+        print("====================")
+        answer = input(f"Proceed with push to {len(targets)} reachable hosts? [yes/no]: ").strip().lower()
+        if answer != "yes":
+            logger.info("Aborted by user input: %s", answer)
+            return
+        if args.ignore_all_cli_errors:
+            print("WARNING: --ignore-all-cli-errors is deprecated; detected CLI errors will not be saved.")
+            ignore_answer = input("Proceed while recording CLI errors as IGNORED_ERROR? [yes/no]: ").strip().lower()
+            if ignore_answer != "yes":
+                logger.info("Aborted deprecated CLI error ignore mode: %s", ignore_answer)
+                return
 
-    def push_host(host: Dict[str, Any]) -> str:
-        return push_config_to_host(
-            host,
-            *get_credentials_for_device(
-                args,
-                str(host.get("device_type", "")),
+        pushed = failed = 0
+        pushed_hosts: List[Dict[str, Any]] = []
+        fail_fast = bool(getattr(args, "fail_fast", False))
+
+        def push_host(host: Dict[str, Any]) -> str:
+            return push_config_to_host(
                 host,
-            ),
-            config_lines,
-            logger,
-            cli_error_allowlist,
-            args.ignore_all_cli_errors,
-        )
-
-    successes, failures, not_started_hosts = _execute_host_operation_batches(
-        targets,
-        push_host,
-        workers=args.workers,
-        fail_fast=fail_fast,
-    )
-    for host, push_status in successes:
-        pushed += 1
-        if push_status == "IGNORED_ERROR":
-            logger.warning("SAVE INELIGIBLE %s: IGNORED_ERROR", host["hostname"])
-        else:
-            pushed_hosts.append(host)
-    for host, exc in failures:
-        _log_push_host_failure(logger, str(host["hostname"]), exc)
-        failed += 1
-    if not_started_hosts:
-        logger.error(
-            "PUSH FAIL-FAST STOP failed_hosts=%s not_started_hosts=%s",
-            ",".join(str(host["hostname"]) for host, _exc in failures),
-            ",".join(str(host["hostname"]) for host in not_started_hosts),
-        )
-
-    saved = save_failed = 0
-    failed_save_hosts: List[str] = []
-    if args.write_memory and pushed_hosts and not (fail_fast and failures):
-        logger.info("START SAVE PHASE hosts=%d", len(pushed_hosts))
-        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
-            future_to_host = {
-                executor.submit(
-                    save_config_on_host,
+                *get_credentials_for_device(
+                    args,
+                    str(host.get("device_type", "")),
                     host,
-                    *get_credentials_for_device(args, str(host.get("device_type", "")), host),
-                    logger,
-                ): host
-                for host in pushed_hosts
-            }
-            for future in as_completed(future_to_host):
-                host = future_to_host[future]
-                try:
-                    future.result()
-                    saved += 1
-                except Exception as exc:
-                    logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
-                    save_failed += 1
-                    failed_save_hosts.append(str(host["hostname"]))
-    elif not args.write_memory:
-        logger.info("SKIP SAVE PHASE: --write-memory not set")
-    elif fail_fast and failures:
-        logger.warning("SKIP SAVE PHASE: fail-fast stopped an incomplete push batch")
+                ),
+                config_lines,
+                logger,
+                cli_error_allowlist,
+                args.ignore_all_cli_errors,
+                **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+            )
 
-    logger.info(
-        "SUMMARY pushed=%d skipped=%d failed=%d not_started=%d saved=%d save_failed=%d",
-        pushed,
-        skipped,
-        failed,
-        len(not_started_hosts),
-        saved,
-        save_failed,
-    )
-    if args.write_memory:
-        if not pushed_hosts:
-            logger.info("SAVE RESULT no hosts were processed")
-        elif failed_save_hosts:
-            logger.warning("SAVE RESULT failed_hosts=%s", ",".join(sorted(failed_save_hosts)))
-        else:
-            logger.info("SAVE RESULT all hosts succeeded")
-        print_operation_result_summary(
-            "SAVE",
-            len(pushed_hosts),
-            failed_save_hosts,
-            host_addresses={str(host["hostname"]): str(host.get("ip", "")) for host in pushed_hosts},
-            log_file=args.log_file,
+        runtime_guard.begin()
+        successes, failures, not_started_hosts = _execute_host_operation_batches(
+            targets,
+            push_host,
+            workers=args.workers,
+            fail_fast=fail_fast,
         )
+        for host, push_status in successes:
+            pushed += 1
+            if push_status == "IGNORED_ERROR":
+                logger.warning("SAVE INELIGIBLE %s: IGNORED_ERROR", host["hostname"])
+            else:
+                pushed_hosts.append(host)
+        for host, exc in failures:
+            _log_push_host_failure(logger, str(host["hostname"]), exc)
+            failed += 1
+        if not_started_hosts:
+            logger.error(
+                "PUSH FAIL-FAST STOP failed_hosts=%s not_started_hosts=%s",
+                ",".join(str(host["hostname"]) for host, _exc in failures),
+                ",".join(str(host["hostname"]) for host in not_started_hosts),
+            )
+
+        saved = save_failed = 0
+        failed_save_hosts: List[str] = []
+        if args.write_memory and pushed_hosts and not (fail_fast and failures):
+            logger.info("START SAVE PHASE hosts=%d", len(pushed_hosts))
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+                future_to_host = {
+                    executor.submit(
+                        save_config_on_host,
+                        host,
+                        *get_credentials_for_device(args, str(host.get("device_type", "")), host),
+                        logger,
+                        **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+                    ): host
+                    for host in pushed_hosts
+                }
+                for future in as_completed(future_to_host):
+                    host = future_to_host[future]
+                    try:
+                        future.result()
+                        saved += 1
+                    except Exception as exc:
+                        logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
+                        save_failed += 1
+                        failed_save_hosts.append(str(host["hostname"]))
+        elif not args.write_memory:
+            logger.info("SKIP SAVE PHASE: --write-memory not set")
+        elif fail_fast and failures:
+            logger.warning("SKIP SAVE PHASE: fail-fast stopped an incomplete push batch")
+
+        runtime_guard.complete(not failed and not save_failed and len(pushed_hosts) == pushed)
+        logger.info(
+            "SUMMARY pushed=%d skipped=%d failed=%d not_started=%d saved=%d save_failed=%d",
+            pushed,
+            skipped,
+            failed,
+            len(not_started_hosts),
+            saved,
+            save_failed,
+        )
+        if args.write_memory:
+            if not pushed_hosts:
+                logger.info("SAVE RESULT no hosts were processed")
+            elif failed_save_hosts:
+                logger.warning("SAVE RESULT failed_hosts=%s", ",".join(sorted(failed_save_hosts)))
+            else:
+                logger.info("SAVE RESULT all hosts succeeded")
+            print_operation_result_summary(
+                "SAVE",
+                len(pushed_hosts),
+                failed_save_hosts,
+                host_addresses={str(host["hostname"]): str(host.get("ip", "")) for host in pushed_hosts},
+                log_file=args.log_file,
+            )
 
 
+@mutation_route
 def cmd_push_config_dir(args: argparse.Namespace) -> Dict[str, Any]:
     """
     Push per-host config files from a directory.
@@ -7909,6 +8232,14 @@ def cmd_push_config_dir(args: argparse.Namespace) -> Dict[str, Any]:
     Target file pattern:
       <hostname><suffix>
     """
+    location_document = None
+    if getattr(args, "location_plan", None):
+        from .location_guard import read as read_location_plan
+        location_document = read_location_plan(args.location_plan)
+        if args.ignore_all_cli_errors or getattr(args, "lab_transform_manifest", None):
+            from .collection_catalog import CatalogError
+            raise CatalogError("LOCATION_CONFIG_DRIFT", "location 計画は Lab manifest・全 CLI エラー無視と併用できません。")
+    location_changes = {}
     logger = setup_logging(args.log_file, args.verbose)
     hosts_path = resolve_hosts_path(args.hosts, required=True)
     inventory_data = load_yaml(hosts_path)
@@ -8031,133 +8362,129 @@ def cmd_push_config_dir(args: argparse.Namespace) -> Dict[str, Any]:
         missing,
         max(1, args.workers),
     )
-    targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
-    if capture_command_results:
-        for failure in connect_failures:
-            command_results[failure.hostname] = {
-                "status": "CONNECT_FAILED",
-                "commands": [],
-                "first_failure": {
-                    "stage": failure.stage,
-                    "message": failure.error or "connect check failed",
-                },
+    validate_route_targets(args, targets, get_ssh_options, logger)
+    with device_guard(args, targets, "device-write", logger) as runtime_guard:
+        targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
+        if capture_command_results:
+            for failure in connect_failures:
+                command_results[failure.hostname] = {
+                    "status": "CONNECT_FAILED",
+                    "commands": [],
+                    "first_failure": {
+                        "stage": failure.stage,
+                        "message": failure.error or "connect check failed",
+                    },
+                }
+        skipped += len(connect_failures)
+        print_connect_check_failures("PUSH", connect_failures)
+
+        if not targets:
+            logger.info("No targets to push")
+            return {
+                "aborted": False,
+                "pushed_hosts": [],
+                "failed_hosts": sorted(command_results),
+                "not_started_hosts": [],
+                "command_results": command_results,
             }
-    skipped += len(connect_failures)
-    print_connect_check_failures("PUSH", connect_failures)
 
-    if not targets:
-        logger.info("No targets to push")
-        return {
-            "aborted": False,
-            "pushed_hosts": [],
-            "failed_hosts": sorted(command_results),
-            "not_started_hosts": [],
-            "command_results": command_results,
-        }
-
-    force_connection_config = bool(getattr(args, "force", False))
-    include_line_vty_config = bool(
-        getattr(args, "include_line_vty_config", False)
-    )
-    if bool(getattr(args, "exclude_protected_config", False)):
-        logger.info(
-            "NX-OS connection-protected config exclusion was explicitly requested"
+        force_connection_config = bool(getattr(args, "force", False))
+        include_line_vty_config = bool(
+            getattr(args, "include_line_vty_config", False)
         )
-    if include_line_vty_config:
-        print(
-            "WARNING: --include-line-vty-config includes NX-OS line vty "
-            "configuration and can block the current or subsequent SSH access."
-        )
-        logger.warning(
-            "NX-OS line vty connection protection was explicitly disabled"
-        )
-    connection_safety_enabled = not bool(
-        getattr(args, "_disable_push_dir_connection_safety_filter", False)
-    )
-    prepared_targets: List[
-        Tuple[Dict[str, Any], List[str], Tuple[str, str, str]]
-    ] = []
-    safety_findings_by_host: Dict[str, List[Dict[str, Any]]] = {}
-    for host in targets:
-        credential_override = getattr(
-            args, "_credentials_by_hostname", {}
-        ).get(str(host["hostname"]))
-        credentials = credential_override or get_credentials_for_device(
-            args, str(host.get("device_type", "")), host
-        )
-        if connection_safety_enabled:
-            config_lines, safety_findings = prepare_push_config_dir_lines(
-                str(host["config_path"]),
-                device_type=str(host.get("device_type", "")),
-                login_username=credentials[0],
-                force=force_connection_config,
-                include_line_vty_config=include_line_vty_config,
-            )
-            safety_findings_by_host[str(host["hostname"])] = safety_findings
-        else:
-            config_lines = load_config_lines(str(host["config_path"]))
-        if not config_lines:
+        if bool(getattr(args, "exclude_protected_config", False)):
             logger.info(
-                "SKIP %s: no config lines found after connection safety filter (%s)",
-                host["hostname"],
-                host["config_path"],
+                "NX-OS connection-protected config exclusion was explicitly requested"
             )
-            skipped += 1
-            continue
-        prepared_targets.append((host, config_lines, credentials))
-
-    if connection_safety_enabled:
-        print_push_config_dir_safety_summary(
-            safety_findings_by_host,
-            force=force_connection_config,
-            logger=logger,
+        if include_line_vty_config:
+            print(
+                "WARNING: --include-line-vty-config includes NX-OS line vty "
+                "configuration and can block the current or subsequent SSH access."
+            )
+            logger.warning(
+                "NX-OS line vty connection protection was explicitly disabled"
+            )
+        connection_safety_enabled = not bool(
+            getattr(args, "_disable_push_dir_connection_safety_filter", False)
         )
+        prepared_targets: List[
+            Tuple[Dict[str, Any], List[str], Tuple[str, str, str]]
+        ] = []
+        safety_findings_by_host: Dict[str, List[Dict[str, Any]]] = {}
+        for host in targets:
+            credential_override = getattr(
+                args, "_credentials_by_hostname", {}
+            ).get(str(host["hostname"]))
+            credentials = credential_override or get_credentials_for_device(
+                args, str(host.get("device_type", "")), host
+            )
+            if connection_safety_enabled:
+                config_lines, safety_findings = prepare_push_config_dir_lines(
+                    str(host["config_path"]),
+                    device_type=str(host.get("device_type", "")),
+                    login_username=credentials[0],
+                    force=force_connection_config,
+                    include_line_vty_config=include_line_vty_config,
+                )
+                safety_findings_by_host[str(host["hostname"])] = safety_findings
+            else:
+                config_lines = load_config_lines(str(host["config_path"]))
+            if not config_lines:
+                logger.info(
+                    "SKIP %s: no config lines found after connection safety filter (%s)",
+                    host["hostname"],
+                    host["config_path"],
+                )
+                skipped += 1
+                continue
+            if location_document is not None:
+                if host["device_type"] != "nxos":
+                    from .collection_catalog import CatalogError
+                    raise CatalogError("LOCATION_CONFIG_DRIFT", "location 検証は NX-OS のみ対応しています。")
+                from .location_guard import bind as bind_location_plan
+                location_changes[host["hostname"]] = bind_location_plan(location_document, host["hostname"], config_lines, device_id=host.get("device_id"))
+            prepared_targets.append((host, config_lines, credentials))
 
-    if not prepared_targets:
-        logger.info("No targets have config lines to push")
-        return {
-            "aborted": False,
-            "pushed_hosts": [],
-            "failed_hosts": sorted(command_results),
-            "not_started_hosts": [],
-            "command_results": command_results,
-        }
+        if connection_safety_enabled:
+            print_push_config_dir_safety_summary(
+                safety_findings_by_host,
+                force=force_connection_config,
+                logger=logger,
+            )
 
-    prepared_hosts = [host for host, _config_lines, _credentials in prepared_targets]
-    if not confirm_default_hostname_mutation(prepared_hosts, args, logger):
-        return {
-            "aborted": True,
-            "pushed_hosts": [],
-            "failed_hosts": sorted(command_results),
-            "not_started_hosts": sorted(str(host["hostname"]) for host in prepared_hosts),
-            "command_results": command_results,
-        }
+        if not prepared_targets:
+            logger.info("No targets have config lines to push")
+            return {
+                "aborted": False,
+                "pushed_hosts": [],
+                "failed_hosts": sorted(command_results),
+                "not_started_hosts": [],
+                "command_results": command_results,
+            }
 
-    print("\n=== PUSH TARGETS ===")
-    for host, _config_lines, _credentials in sorted(
-        prepared_targets,
-        key=lambda item: str(item[0].get("hostname", "")),
-    ):
-        print(f"- {host['hostname']} ({host['ip']}, {host['device_type']}): {host['config_path']}")
-    print("====================")
-    answer = input(
-        f"Proceed with push to {len(prepared_targets)} reachable hosts? "
-        "[yes/no]: "
-    ).strip().lower()
-    if answer != "yes":
-        logger.info("Aborted by user input: %s", answer)
-        return {
-            "aborted": True,
-            "pushed_hosts": [],
-            "failed_hosts": [],
-            "not_started_hosts": [],
-            "command_results": command_results,
-        }
-    if args.ignore_all_cli_errors:
-        print("WARNING: --ignore-all-cli-errors is deprecated; detected CLI errors will not be saved.")
-        ignore_answer = input("Proceed while recording CLI errors as IGNORED_ERROR? [yes/no]: ").strip().lower()
-        if ignore_answer != "yes":
-            logger.info("Aborted deprecated CLI error ignore mode: %s", ignore_answer)
+        prepared_hosts = [host for host, _config_lines, _credentials in prepared_targets]
+        if not confirm_default_hostname_mutation(prepared_hosts, args, logger):
+            return {
+                "aborted": True,
+                "pushed_hosts": [],
+                "failed_hosts": sorted(command_results),
+                "not_started_hosts": sorted(str(host["hostname"]) for host in prepared_hosts),
+                "command_results": command_results,
+            }
+
+        print("\n=== PUSH TARGETS ===")
+        for host, _config_lines, _credentials in sorted(
+            prepared_targets,
+            key=lambda item: str(item[0].get("hostname", "")),
+        ):
+            print(f"- {host['hostname']} ({host['ip']}, {host['device_type']}): {host['config_path']}")
+        print("====================")
+        answer = input(
+            f"Proceed with push to {len(prepared_targets)} reachable hosts? "
+            "[yes/no]: "
+        ).strip().lower()
+        if answer != "yes":
+            logger.info("Aborted by user input: %s", answer)
             return {
                 "aborted": True,
                 "pushed_hosts": [],
@@ -8165,123 +8492,141 @@ def cmd_push_config_dir(args: argparse.Namespace) -> Dict[str, Any]:
                 "not_started_hosts": [],
                 "command_results": command_results,
             }
-
-    pushed = failed = 0
-    pushed_hosts: List[Dict[str, Any]] = []
-
-    def push_host(
-        item: Tuple[Dict[str, Any], List[str], Tuple[str, str, str]],
-    ) -> str:
-        host, config_lines, credentials = item
-        return push_config_to_host(
-            host,
-            *credentials,
-            config_lines,
-            logger,
-            cli_error_allowlist,
-            args.ignore_all_cli_errors,
-            capture_result if capture_command_results else None,
-        )
-
-    fail_fast = bool(getattr(args, "fail_fast", False))
-    successes, failures, not_started_items = _execute_host_operation_batches(
-        prepared_targets,
-        push_host,
-        workers=args.workers,
-        fail_fast=fail_fast,
-    )
-    for item, push_status in successes:
-        host = item[0]
-        pushed += 1
-        if push_status == "IGNORED_ERROR":
-            logger.warning("SAVE INELIGIBLE %s: IGNORED_ERROR", host["hostname"])
-        else:
-            pushed_hosts.append(host)
-    failed_hostnames: List[str] = []
-    for item, exc in failures:
-        host = item[0]
-        failed_hostnames.append(str(host["hostname"]))
-        _log_push_host_failure(logger, str(host["hostname"]), exc)
-        failed += 1
-    not_started_hosts = [str(item[0]["hostname"]) for item in not_started_items]
-    if not_started_hosts:
-        logger.error(
-            "PUSH FAIL-FAST STOP failed_hosts=%s not_started_hosts=%s",
-            ",".join(failed_hostnames),
-            ",".join(not_started_hosts),
-        )
-        if capture_command_results:
-            for hostname in not_started_hosts:
-                command_results[hostname] = {
-                    "status": "NOT_STARTED_FAIL_FAST",
-                    "commands": [],
-                    "first_failure": {
-                        "stage": "fail_fast",
-                        "message": "not started after a previous host failure",
-                    },
+        if args.ignore_all_cli_errors:
+            print("WARNING: --ignore-all-cli-errors is deprecated; detected CLI errors will not be saved.")
+            ignore_answer = input("Proceed while recording CLI errors as IGNORED_ERROR? [yes/no]: ").strip().lower()
+            if ignore_answer != "yes":
+                logger.info("Aborted deprecated CLI error ignore mode: %s", ignore_answer)
+                return {
+                    "aborted": True,
+                    "pushed_hosts": [],
+                    "failed_hosts": [],
+                    "not_started_hosts": [],
+                    "command_results": command_results,
                 }
 
-    saved = save_failed = 0
-    failed_save_hosts: List[str] = []
-    if args.write_memory and pushed_hosts and not (fail_fast and failures):
-        logger.info("START SAVE PHASE hosts=%d", len(pushed_hosts))
-        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
-            future_to_host = {
-                executor.submit(
-                    save_config_on_host,
-                    host,
-                    *get_credentials_for_device(args, str(host.get("device_type", "")), host),
-                    logger,
-                ): host
-                for host in pushed_hosts
-            }
-            for future in as_completed(future_to_host):
-                host = future_to_host[future]
-                try:
-                    future.result()
-                    saved += 1
-                except Exception as exc:
-                    logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
-                    save_failed += 1
-                    failed_save_hosts.append(str(host["hostname"]))
-    elif not args.write_memory:
-        logger.info("SKIP SAVE PHASE: --write-memory not set")
-    elif fail_fast and failures:
-        logger.warning("SKIP SAVE PHASE: fail-fast stopped an incomplete push batch")
+        pushed = failed = 0
+        pushed_hosts: List[Dict[str, Any]] = []
 
-    logger.info(
-        "SUMMARY pushed=%d skipped=%d missing=%d failed=%d not_started=%d saved=%d save_failed=%d",
-        pushed,
-        skipped,
-        missing,
-        failed,
-        len(not_started_hosts),
-        saved,
-        save_failed,
-    )
-    if args.write_memory:
-        if not pushed_hosts:
-            logger.info("SAVE RESULT no hosts were processed")
-        elif failed_save_hosts:
-            logger.warning("SAVE RESULT failed_hosts=%s", ",".join(sorted(failed_save_hosts)))
-        else:
-            logger.info("SAVE RESULT all hosts succeeded")
-        print_operation_result_summary(
-            "SAVE",
-            len(pushed_hosts),
-            failed_save_hosts,
-            host_addresses={str(host["hostname"]): str(host.get("ip", "")) for host in pushed_hosts},
-            log_file=args.log_file,
+        def push_host(
+            item: Tuple[Dict[str, Any], List[str], Tuple[str, str, str]],
+        ) -> str:
+            host, config_lines, credentials = item
+            return push_config_to_host(
+                host,
+                *credentials,
+                config_lines,
+                logger,
+                cli_error_allowlist,
+                args.ignore_all_cli_errors,
+                capture_result if capture_command_results else None,
+                **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+                **({"location_change": location_changes[host["hostname"]]} if location_document is not None else {}),
+            )
+
+        fail_fast = bool(getattr(args, "fail_fast", False))
+        runtime_guard.begin()
+        successes, failures, not_started_items = _execute_host_operation_batches(
+            prepared_targets,
+            push_host,
+            workers=args.workers,
+            fail_fast=fail_fast,
         )
-    return {
-        "aborted": False,
-        "pushed_hosts": [str(host["hostname"]) for host in pushed_hosts],
-        "failed_hosts": sorted(failed_hostnames),
-        "not_started_hosts": sorted(not_started_hosts),
-        "command_results": command_results,
-    }
+        for item, push_status in successes:
+            host = item[0]
+            pushed += 1
+            if push_status == "IGNORED_ERROR":
+                logger.warning("SAVE INELIGIBLE %s: IGNORED_ERROR", host["hostname"])
+            else:
+                pushed_hosts.append(host)
+        failed_hostnames: List[str] = []
+        for item, exc in failures:
+            host = item[0]
+            failed_hostnames.append(str(host["hostname"]))
+            _log_push_host_failure(logger, str(host["hostname"]), exc)
+            failed += 1
+        not_started_hosts = [str(item[0]["hostname"]) for item in not_started_items]
+        if not_started_hosts:
+            logger.error(
+                "PUSH FAIL-FAST STOP failed_hosts=%s not_started_hosts=%s",
+                ",".join(failed_hostnames),
+                ",".join(not_started_hosts),
+            )
+            if capture_command_results:
+                for hostname in not_started_hosts:
+                    command_results[hostname] = {
+                        "status": "NOT_STARTED_FAIL_FAST",
+                        "commands": [],
+                        "first_failure": {
+                            "stage": "fail_fast",
+                            "message": "not started after a previous host failure",
+                        },
+                    }
+
+        saved = save_failed = 0
+        failed_save_hosts: List[str] = []
+        if args.write_memory and pushed_hosts and not (fail_fast and failures):
+            logger.info("START SAVE PHASE hosts=%d", len(pushed_hosts))
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+                future_to_host = {
+                    executor.submit(
+                        save_config_on_host,
+                        host,
+                        *get_credentials_for_device(args, str(host.get("device_type", "")), host),
+                        logger,
+                        **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+                    ): host
+                    for host in pushed_hosts
+                }
+                for future in as_completed(future_to_host):
+                    host = future_to_host[future]
+                    try:
+                        future.result()
+                        saved += 1
+                    except Exception as exc:
+                        logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
+                        save_failed += 1
+                        failed_save_hosts.append(str(host["hostname"]))
+        elif not args.write_memory:
+            logger.info("SKIP SAVE PHASE: --write-memory not set")
+        elif fail_fast and failures:
+            logger.warning("SKIP SAVE PHASE: fail-fast stopped an incomplete push batch")
+
+        runtime_guard.complete(not failed and not save_failed and len(pushed_hosts) == pushed)
+        logger.info(
+            "SUMMARY pushed=%d skipped=%d missing=%d failed=%d not_started=%d saved=%d save_failed=%d",
+            pushed,
+            skipped,
+            missing,
+            failed,
+            len(not_started_hosts),
+            saved,
+            save_failed,
+        )
+        if args.write_memory:
+            if not pushed_hosts:
+                logger.info("SAVE RESULT no hosts were processed")
+            elif failed_save_hosts:
+                logger.warning("SAVE RESULT failed_hosts=%s", ",".join(sorted(failed_save_hosts)))
+            else:
+                logger.info("SAVE RESULT all hosts succeeded")
+            print_operation_result_summary(
+                "SAVE",
+                len(pushed_hosts),
+                failed_save_hosts,
+                host_addresses={str(host["hostname"]): str(host.get("ip", "")) for host in pushed_hosts},
+                log_file=args.log_file,
+            )
+        return {
+            "aborted": False,
+            "pushed_hosts": [str(host["hostname"]) for host in pushed_hosts],
+            "failed_hosts": sorted(failed_hostnames),
+            "not_started_hosts": sorted(not_started_hosts),
+            "command_results": command_results,
+        }
 
 
+@mutation_route
 def cmd_write_memory(args: argparse.Namespace) -> None:
     """
     Save running-config on selected hosts without pushing config.
@@ -8308,66 +8653,71 @@ def cmd_write_memory(args: argparse.Namespace) -> None:
         str(host["hostname"]): str(host.get("ip", ""))
         for host in selected_targets
     }
-    targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
-    skipped += len(connect_failures)
-    print_connect_check_failures("WRITE MEMORY", connect_failures)
+    validate_route_targets(args, targets, get_ssh_options, logger)
+    with device_guard(args, targets, "device-write", logger) as runtime_guard:
+        targets, connect_failures = filter_hosts_by_connect_check(targets, args, logger)
+        skipped += len(connect_failures)
+        print_connect_check_failures("WRITE MEMORY", connect_failures)
 
-    if not targets:
-        logger.info("No targets to save")
+        if not targets:
+            logger.info("No targets to save")
+            print_operation_result_summary(
+                "WRITE MEMORY",
+                len(selected_targets),
+                [failure.hostname for failure in connect_failures],
+                host_addresses=selected_addresses,
+                log_file=args.log_file,
+            )
+            return
+        if not confirm_default_hostname_mutation(targets, args, logger):
+            return
+
+        print("\n=== WRITE MEMORY TARGETS ===")
+        for host in sorted(targets, key=lambda x: str(x.get("hostname", ""))):
+            print(f"- {host['hostname']} ({host['ip']}, {host['device_type']})")
+        print("============================")
+        answer = input(f"Proceed with save-config on {len(targets)} reachable hosts? [yes/no]: ").strip().lower()
+        if answer != "yes":
+            logger.info("Aborted by user input: %s", answer)
+            return
+
+        saved = failed = 0
+        failed_hosts: List[str] = []
+        runtime_guard.begin()
+        with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+            future_to_host = {
+                executor.submit(
+                    save_config_on_host,
+                    host,
+                    *get_credentials_for_device(args, str(host.get("device_type", "")), host),
+                    logger,
+                    **({"ssh_route": args._ssh_bastion_session} if getattr(args, "_ssh_bastion_session", None) is not None else {}),
+                ): host
+                for host in targets
+            }
+            for future in as_completed(future_to_host):
+                host = future_to_host[future]
+                try:
+                    future.result()
+                    saved += 1
+                except Exception as exc:
+                    logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
+                    failed += 1
+                    failed_hosts.append(str(host["hostname"]))
+
+        runtime_guard.complete(not failed)
+        logger.info("SUMMARY saved=%d skipped=%d failed=%d", saved, skipped, failed)
+        if failed_hosts:
+            logger.warning("WRITE MEMORY RESULT failed_hosts=%s", ",".join(sorted(failed_hosts)))
+        else:
+            logger.info("WRITE MEMORY RESULT all hosts succeeded")
         print_operation_result_summary(
             "WRITE MEMORY",
             len(selected_targets),
-            [failure.hostname for failure in connect_failures],
+            [*failed_hosts, *(failure.hostname for failure in connect_failures)],
             host_addresses=selected_addresses,
             log_file=args.log_file,
         )
-        return
-    if not confirm_default_hostname_mutation(targets, args, logger):
-        return
-
-    print("\n=== WRITE MEMORY TARGETS ===")
-    for host in sorted(targets, key=lambda x: str(x.get("hostname", ""))):
-        print(f"- {host['hostname']} ({host['ip']}, {host['device_type']})")
-    print("============================")
-    answer = input(f"Proceed with save-config on {len(targets)} reachable hosts? [yes/no]: ").strip().lower()
-    if answer != "yes":
-        logger.info("Aborted by user input: %s", answer)
-        return
-
-    saved = failed = 0
-    failed_hosts: List[str] = []
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
-        future_to_host = {
-            executor.submit(
-                save_config_on_host,
-                host,
-                *get_credentials_for_device(args, str(host.get("device_type", "")), host),
-                logger,
-            ): host
-            for host in targets
-        }
-        for future in as_completed(future_to_host):
-            host = future_to_host[future]
-            try:
-                future.result()
-                saved += 1
-            except Exception as exc:
-                logger.error("FAILED SAVE %s: %s", host["hostname"], exc)
-                failed += 1
-                failed_hosts.append(str(host["hostname"]))
-
-    logger.info("SUMMARY saved=%d skipped=%d failed=%d", saved, skipped, failed)
-    if failed_hosts:
-        logger.warning("WRITE MEMORY RESULT failed_hosts=%s", ",".join(sorted(failed_hosts)))
-    else:
-        logger.info("WRITE MEMORY RESULT all hosts succeeded")
-    print_operation_result_summary(
-        "WRITE MEMORY",
-        len(selected_targets),
-        [*failed_hosts, *(failure.hostname for failure in connect_failures)],
-        host_addresses=selected_addresses,
-        log_file=args.log_file,
-    )
 
 
 def cmd_normalize_links(args: argparse.Namespace) -> None:
@@ -8387,17 +8737,19 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
     lldp_texts: dict[str, str] = {}
     evidence_dir = getattr(args, "evidence_package", None)
     import_source = getattr(args, "running_config_import", None)
-    operation_source = bool(getattr(args, "latest_operation", False)) or bool(
+    operation_source = bool(getattr(args, "_catalog_source", None)) or bool(getattr(args, "latest_operation", False)) or bool(
         getattr(args, "change_id", None)
     )
     evidence_context: tuple[Path, Path, dict[str, Any]] | None = None
     inventory_data: dict[str, Any] | None = None
     if operation_source:
-        source = resolve_evidence_collection_source(
+        source = getattr(args, "_catalog_source", None) or resolve_evidence_collection_source(
             operations_root=getattr(args, "operations_root", DEFAULT_OPERATIONS_ROOT),
             change_id=getattr(args, "change_id", None),
         )
         inventory_data, config_bytes, lldp_bytes = load_collection_link_inputs(source)
+        if getattr(args, "_catalog_inventory", None):
+            inventory_data = load_yaml(args._catalog_inventory)
         run_texts = {
             hostname: content.decode("utf-8", errors="strict")
             for hostname, content in config_bytes.items()
@@ -8466,12 +8818,14 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
     hosts = {h["hostname"]: h for h in load_inventory_data(inventory_data)}
     logger.info("Found %d LLDP inputs", len(lldp_paths) + len(lldp_texts))
     for local_hostname, text in sorted(lldp_texts.items()):
+        getattr(args, "_topology_checkpoint", lambda: None)()
         host = hosts.get(local_hostname)
         device_type = host["device_type"] if host else "unknown"
         records = parse_lldp_file(text, local_hostname, device_type, mappings)
         logger.info("PARSED LLDP %s: %d links", local_hostname, len(records))
         lldp_records.extend(records)
     for local_hostname, path in sorted(lldp_paths.items()):
+        getattr(args, "_topology_checkpoint", lambda: None)()
         host = hosts.get(local_hostname)
         device_type = host["device_type"] if host else "unknown"
         records = load_lldp_records_from_collect_file(
@@ -8482,6 +8836,7 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
 
     logger.info("Found %d running-config inputs", len(run_paths) + len(run_texts))
     for local_hostname, text in sorted(run_texts.items()):
+        getattr(args, "_topology_checkpoint", lambda: None)()
         records = build_description_records(
             local_hostname,
             text,
@@ -8493,6 +8848,7 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
         logger.info("PARSED RUN %s: %d description links", local_hostname, len(records))
         description_records.extend(records)
     for local_hostname, path in sorted(run_paths.items()):
+        getattr(args, "_topology_checkpoint", lambda: None)()
         text = load_run_text_from_collect_file(path)
         records = build_description_records(
             local_hostname,
@@ -8507,6 +8863,24 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
 
     lldp_records = normalize_link_records(lldp_records, mappings, hosts)
     description_records = normalize_link_records(description_records, mappings, hosts)
+
+    observer = getattr(args, "_topology_observations", None)
+    if observer:
+        observer(lldp_records, description_records)
+    if getattr(args,'_dci_observations',None) is not None:
+        args._dci_observations.extend(lldp_records+description_records)
+
+    package_links = None
+    if evidence_context is not None:
+        # Verify the complete package before applying a presentation scope filter.
+        package_links = merge_lldp_and_description_links(lldp_records, description_records)
+
+    if getattr(args, "physical_inventory_only", False):
+        permitted_nodes = {normalize_hostname(name, mappings) for name in hosts}
+        lldp_records = [r for r in lldp_records if {r["src_node"], r["dst_node"]} <= permitted_nodes]
+        description_records = [r for r in description_records if {r["src_node"], r["dst_node"]} <= permitted_nodes]
+        # Ambiguous claims may name endpoints outside the permitted inventory.
+        description_ambiguities = []
 
     confirmed, candidates = merge_lldp_and_description_links(
         lldp_records=lldp_records,
@@ -8554,8 +8928,9 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
     if evidence_context is not None:
         packaged_confirmed_path, packaged_candidates_path, evidence_manifest = evidence_context
         output_dir.mkdir(parents=True, exist_ok=True)
+        verified_confirmed, verified_candidates = package_links
         regenerated_path = output_dir / "normalized-links.regenerated.csv"
-        write_links_csv(confirmed, str(regenerated_path))
+        write_links_csv(verified_confirmed, str(regenerated_path))
         packaged_confirmed = read_links_csv(str(packaged_confirmed_path))
         packaged_candidates = read_links_csv(str(packaged_candidates_path))
         confirmed_resource = next(
@@ -8568,8 +8943,8 @@ def cmd_normalize_links(args: argparse.Namespace) -> None:
             packaged_confirmed
         )
         packaged_candidates_hash = canonical_links_sha256(packaged_candidates)
-        regenerated_confirmed_hash = canonical_confirmed_links_sha256(confirmed)
-        regenerated_candidates_hash = canonical_links_sha256(candidates)
+        regenerated_confirmed_hash = canonical_confirmed_links_sha256(verified_confirmed)
+        regenerated_candidates_hash = canonical_links_sha256(verified_candidates)
         declared = {
             resource["resource_id"]: resource.get("semantic_sha256")
             for resource in evidence_manifest["spec"].get("resources", [])
@@ -8963,10 +9338,18 @@ def collect_vni_gateway_records_from_run_dir(raw_dir: str | Path, logger: Logger
     run_files = list_collect_output_files(run_dir, "run")
     logger.info("Found %d running-config files in %s", len(run_files), run_dir)
 
+    return collect_vni_gateway_records_from_texts(
+        ((get_collect_hostname_from_path(f, "run"), load_run_text_from_collect_file(f), f.name) for f in run_files),
+        logger,
+    )
+
+
+def collect_vni_gateway_records_from_texts(inputs, logger, check=lambda: None):
+    """Use the same legacy parser and consistency warnings for pinned Config inputs."""
+
     records: List[Dict[str, str]] = []
-    for f in run_files:
-        device = get_collect_hostname_from_path(f, "run")
-        text = load_run_text_from_collect_file(f)
+    for device, text, label in inputs:
+        check()
         state = parse_vni_gateway_state_from_run(text, device)
         parsed = list(state.get("records", []))
         vrf_to_l3vni = dict(state.get("vrf_to_l3vni", {}))
@@ -8981,7 +9364,7 @@ def collect_vni_gateway_records_from_run_dir(raw_dir: str | Path, logger: Logger
 
         logger.info(
             "PARSED %s: %d records l3vni=%d nve-l3=%d nve-l2=%d",
-            f.name,
+            label,
             len(parsed),
             len(vrf_to_l3vni),
             len(nve_l3vnis),
@@ -9613,7 +9996,8 @@ def cmd_generate_clab(args: argparse.Namespace) -> None:
     Args:
         args: Parsed CLI args.
     """
-    args = apply_generate_clab_auto_files(args)
+    if not getattr(args, "_explicit_inputs", False):
+        args = apply_generate_clab_auto_files(args)
     logger = setup_logging(args.log_file, args.verbose)
 
     records = read_links_csv(args.input)
@@ -9806,7 +10190,7 @@ def cmd_generate_mermaid(args: argparse.Namespace) -> int | None:
     """
     apply_default_evidence_consumer_source(args)
     view = resolve_diagram_view(args)
-    if view in {"underlay", "evpn", "overlay-service"} and any(
+    if view in {"underlay", "evpn", "overlay-service", "logical-l3", "logical-l2"} and any(
         (
             getattr(args, "evidence_package", None),
             getattr(args, "running_config_import", None),
@@ -9909,10 +10293,17 @@ def _resolve_renderer_link_source(args: argparse.Namespace) -> None:
     running_import = getattr(args, "running_config_import", None)
     latest = bool(getattr(args, "latest_operation", False))
     change_id = getattr(args, "change_id", None)
-    if not any((evidence, running_import, latest, change_id)):
+    catalog_source = getattr(args, "_catalog_source", None)
+    if not any((evidence, running_import, latest, change_id, catalog_source)):
         return
     link_dir = Path(getattr(args, "link_output_dir", None) or "output/links")
     normalize_args = argparse.Namespace(
+        physical_inventory_only=getattr(args, "physical_inventory_only", False),
+        _topology_checkpoint=getattr(args, "_topology_checkpoint", lambda: None),
+        _topology_observations=getattr(args, "_topology_observations", None),
+        _dci_observations=getattr(args, '_dci_observations', None),
+        _catalog_source=catalog_source,
+        _catalog_inventory=getattr(args, "_catalog_inventory", None),
         log_file=getattr(args, "log_file", "logs/normalize-links.log"),
         verbose=bool(getattr(args, "verbose", False)),
         evidence_package=evidence,
@@ -9940,7 +10331,9 @@ def _resolve_renderer_link_source(args: argparse.Namespace) -> None:
     args.input_candidates = str(link_dir / DEFAULT_LINKS_CANDIDATES_FILENAME)
     args.link_diagnostics = str(link_dir / DEFAULT_LINK_DIAGNOSTICS_FILENAME)
     args.input_format = "csv"
-    if evidence:
+    if catalog_source:
+        args.hosts = args._catalog_inventory
+    elif evidence:
         args.hosts = str(Path(evidence) / "inventory" / "hosts.resolved.yaml")
         args.mappings = str(Path(evidence) / "policy" / "mappings.resolved.yaml")
         args.roles = str(Path(evidence) / "policy" / "roles.resolved.yaml")
@@ -10243,10 +10636,10 @@ def resolve_network_diagram_underlay_inputs(
             )
         args.network_source_manifest = str(manifest_path)
         return dict(paths), None
-    if bool(getattr(args, "latest_operation", False)) or getattr(
+    if getattr(args, "_catalog_source", None) or bool(getattr(args, "latest_operation", False)) or getattr(
         args, "change_id", None
     ):
-        source = resolve_evidence_collection_source(
+        source = getattr(args, "_catalog_source", None) or resolve_evidence_collection_source(
             operations_root=getattr(args, "operations_root", DEFAULT_OPERATIONS_ROOT),
             change_id=getattr(args, "change_id", None),
         )
@@ -10271,10 +10664,10 @@ def resolve_network_diagram_evpn_summary_inputs(
         return dict(paths), None
     if getattr(args, "running_config_import", None):
         return None, None
-    if bool(getattr(args, "latest_operation", False)) or getattr(
+    if getattr(args, "_catalog_source", None) or bool(getattr(args, "latest_operation", False)) or getattr(
         args, "change_id", None
     ):
-        source = resolve_evidence_collection_source(
+        source = getattr(args, "_catalog_source", None) or resolve_evidence_collection_source(
             operations_root=getattr(
                 args, "operations_root", DEFAULT_OPERATIONS_ROOT
             ),
@@ -10304,10 +10697,10 @@ def resolve_network_diagram_overlay_operational_inputs(
         )
     if getattr(args, "running_config_import", None):
         return None, None
-    if bool(getattr(args, "latest_operation", False)) or getattr(
+    if getattr(args, "_catalog_source", None) or bool(getattr(args, "latest_operation", False)) or getattr(
         args, "change_id", None
     ):
-        source = resolve_evidence_collection_source(
+        source = getattr(args, "_catalog_source", None) or resolve_evidence_collection_source(
             operations_root=getattr(
                 args, "operations_root", DEFAULT_OPERATIONS_ROOT
             ),
@@ -10328,6 +10721,10 @@ def resolve_network_diagram_overlay_operational_inputs(
 
 def describe_network_diagram_source(args: argparse.Namespace) -> Dict[str, str]:
     """Build the stable source descriptor stored in NetworkDiagramManifest."""
+    if getattr(args, "_selected_package_source", None):
+        return {"type": "evidence-package-selection", "value": args._selected_package_source}
+    if getattr(args, "_catalog_source", None):
+        return {"type": "catalog-snapshot", "value": args._catalog_snapshot}
     if getattr(args, "evidence_package", None):
         return {"type": "evidence-package", "value": str(args.evidence_package)}
     if getattr(args, "running_config_import", None):
@@ -10349,6 +10746,9 @@ def has_non_file_evidence_source(args: argparse.Namespace) -> bool:
     """Return whether a Package, import, or Operation source is selected."""
     return any(
         (
+            getattr(args, "_catalog_source", None),
+            getattr(args, "source_snapshot", None),
+            getattr(args, "latest_per_device", False),
             getattr(args, "evidence_package", None),
             getattr(args, "evidence_import", None),
             getattr(args, "running_config_import", None),
@@ -10453,6 +10853,11 @@ def network_diagram_input_records(args: argparse.Namespace) -> List[Dict[str, st
     records: List[Dict[str, str]] = []
     seen: Set[Path] = set()
     for raw_path in (
+        getattr(args, "_catalog_snapshot", None),
+        getattr(args, '_dci_boundary_source', None),
+        getattr(args, "location_rules", None),
+        getattr(args, "transceiver_catalog", None),
+        getattr(args, "cable_colors", None),
         getattr(args, "input", None),
         getattr(args, "input_candidates", None),
         getattr(args, "link_diagnostics", None),
@@ -10634,10 +11039,20 @@ def network_diagram_result_lines(
 
 def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
     """Normalize one source and atomically publish all network diagram views."""
+    if getattr(args, "cable_plan", None) and not getattr(args, "include_cables", False):
+        from .collection_catalog import CatalogError
+        raise CatalogError("CABLE_PLAN_INVALID", "--cable-plan には --include-cables が必要です。")
+    physical_only = bool(getattr(args, "physical_only", False))
+    if physical_only and getattr(args, "include_logical_topology", False):
+        raise TopologyDiagramError("--physical-only cannot be combined with --include-logical-topology")
+    if physical_only and args.all_graph:
+        raise TopologyDiagramError("--physical-only cannot be combined with --all-graph")
+    from .topology_catalog import initialize
+    initialize(args, check=getattr(args, "_topology_checkpoint", lambda: None))
     validate_drawio_page_options(args)
     if int(getattr(args, "overlay_detail_limit", 20)) < 0:
         raise TopologyDiagramError("--overlay-detail-limit must be zero or greater")
-    if bool(getattr(args, "no_overlay_service", False)) and any(
+    if (physical_only or bool(getattr(args, "no_overlay_service", False))) and any(
         (
             getattr(args, "overlay_sites", None),
             getattr(args, "overlay_vrfs", None),
@@ -10656,7 +11071,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
         )
     ):
         raise TopologyDiagramError(
-            "Overlay Service selectors/details cannot be combined with --no-overlay-service"
+            "Overlay Service selectors/details cannot be combined with --no-overlay-service or --physical-only"
         )
     apply_default_network_diagram_source(args)
     logger = setup_logging(args.log_file, args.verbose)
@@ -10672,6 +11087,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
     )
     if any(
         (
+            getattr(args, "_catalog_source", None),
             getattr(args, "evidence_package", None),
             getattr(args, "running_config_import", None),
             bool(getattr(args, "latest_operation", False)),
@@ -10686,9 +11102,27 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
     args.evpn_summary_texts = evpn_summary_texts
     args.overlay_operational_paths = overlay_operational_paths
     args.overlay_operational_texts = overlay_operational_texts
-    include_overlay_service = not bool(
+    include_overlay_service = not physical_only and not bool(
         getattr(args, "no_overlay_service", False)
     )
+
+    logical_keys = [f"topology_logical_{layer}.{suffix}" for layer in ("l3", "l2") for suffix in ("md", "drawio")] if getattr(args, "include_logical_topology", False) else []
+    vni_keys = ["vni_csv", "vni_md"] if getattr(args, "include_vni_map", False) else []
+    location_keys = ["locations_csv", "locations_md", "locations_json"] if getattr(args, "include_locations", False) or getattr(args, "include_cables", False) else []
+    cable_files = {"cables_" + group + "_" + suffix: "physical-cables-" + group + "." + suffix for group in ("confirmed", "candidates") for suffix in ("csv", "md")} if getattr(args, "include_cables", False) else {}
+    if cable_files:
+        cable_files["cables_json"] = "physical-cables.json"
+    physical_source = getattr(args, "_catalog_source", None)
+    physical_identities = getattr(args,"_selected_package_identities",None)
+    if location_keys and getattr(args, "evidence_package", None):
+        from .portable_evidence import resolve_imported_collection_source
+        physical_source, physical_identities = resolve_imported_collection_source(
+            args.evidence_package,
+            acknowledge_sensitive_config=bool(getattr(args, "acknowledge_sensitive_config", False)),
+        )
+    if location_keys and not physical_source:
+        from .collection_catalog import CatalogError
+        raise CatalogError("PHYSICAL_INVENTORY_INPUT", "設置リストの同時生成は --evidence-package、または --latest-per-device／--source-snapshot と --project-dir を指定してください。")
 
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -10707,6 +11141,9 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
         "mismatch_report": output_dir / DEFAULT_MISMATCH_LINKS_FILENAME,
         "drawio": output_dir / drawio_filename,
     }
+    if physical_only:
+        for key in ("underlay", "evpn", "evpn_model", "evpn_csv"):
+            final_paths.pop(key)
     if include_overlay_service:
         final_paths.update(
             {
@@ -10719,11 +11156,62 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
             }
         )
 
+    if vni_keys:
+        final_paths.update(vni_csv=output_dir / DEFAULT_VNI_MAP_CSV_FILENAME,
+                           vni_md=output_dir / DEFAULT_VNI_MAP_MD_FILENAME)
+    if location_keys:
+        final_paths.update({key: output_dir / ("physical-locations." + suffix) for key, suffix in zip(location_keys, ("csv", "md", "json"))})
+
+    final_paths.update({key: output_dir / name for key, name in cable_files.items()})
+
     with tempfile.TemporaryDirectory(
         prefix=".network-diagram-",
         dir=output_dir,
     ) as temporary_name:
         staging = Path(temporary_name)
+
+        if location_keys:
+            from .physical_inventory import observations, write_observations, read_rules
+            from .location_codec import DEFAULT_RULES
+            from .project_collections import ProjectCollections
+            identities = physical_identities
+            if identities is None:
+                project = ProjectCollections(args.project_dir)
+                fixed = json.loads(Path(args._catalog_snapshot).read_text())
+                identities = {r["hostname"]: project.device(r["hostname"]) for r in fixed["rows"]}
+            rules_path = Path(args.location_rules or "location-rules.yaml")
+            rules = read_rules(rules_path) if args.location_rules or rules_path.exists() or rules_path.is_symlink() else DEFAULT_RULES
+            checkpoint = getattr(args, "_topology_checkpoint", lambda: None)
+            locations = observations(physical_source, identities, rules, check=checkpoint)
+            write_observations(staging, locations, check=checkpoint)
+            if cable_files:
+                from .physical_cables import build as build_cables, write as write_cables
+                from .cable_rules import validate as validate_cable_rules, default_catalog, EMPTY_COLORS
+                catalog_path = Path(args.transceiver_catalog or "transceiver-catalog.yaml")
+                colors_path = Path(args.cable_colors or "CableColor.yaml")
+                catalog = read_rules(catalog_path, validate_cable_rules) if args.transceiver_catalog or catalog_path.exists() or catalog_path.is_symlink() else default_catalog()
+                colors = read_rules(colors_path, validate_cable_rules) if args.cable_colors or colors_path.exists() or colors_path.is_symlink() else EMPTY_COLORS
+                cables = build_cables(physical_source, locations, read_links_csv(args.input), read_links_csv(args.input_candidates), catalog=catalog, colors=colors, allow_external=physical_identities is not None, check=checkpoint)
+                if getattr(args, "cable_plan", None):
+                    from .cable_plan import read as read_cable_plan, apply as apply_cable_plan
+                    cables = apply_cable_plan(cables, read_cable_plan(args.cable_plan), catalog, colors)
+                write_cables(staging, cables, check=checkpoint)
+
+        if vni_keys:
+            if underlay_run_texts is not None:
+                inputs = ((h, text, h) for h, text in sorted(underlay_run_texts.items()))
+            elif underlay_run_paths is not None:
+                inputs = ((h, load_run_text_from_collect_file(path), str(path)) for h, path in sorted(underlay_run_paths.items()))
+            else:
+                inputs = ((get_collect_hostname_from_path(path, "run"), load_run_text_from_collect_file(path), str(path))
+                          for path in list_collect_output_files(get_run_input_dir(args.underlay_raw), "run"))
+            records = collect_vni_gateway_records_from_texts(inputs, logger, getattr(args, "_topology_checkpoint", lambda: None))
+            mappings = load_effective_mappings(args)
+            for record in records:
+                record["device"] = normalize_hostname(record["device"], mappings)
+            write_vni_gateway_csv(records, str(staging / DEFAULT_VNI_MAP_CSV_FILENAME), include_vlan_name=True)
+            write_text(staging / DEFAULT_VNI_MAP_MD_FILENAME,
+                       render_vni_gateway_markdown_lines(records, "VNI / VRF / Gateway Map", include_vlan_name=True))
 
         mermaid_args = deepcopy(args)
         mermaid_args.output = str(staging / DEFAULT_TOPOLOGY_MERMAID_FILENAME)
@@ -10762,46 +11250,61 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
             ),
         )
 
-        underlay_args = deepcopy(args)
-        underlay_args.output = str(
-            staging / DEFAULT_TOPOLOGY_UNDERLAY_MERMAID_FILENAME
-        )
-        underlay_args.underlay = True
-        underlay_context = prepare_topology_diagram_context(underlay_args, logger)
-        write_text(
-            underlay_args.output,
-            render_mermaid_context(
-                underlay_args,
-                underlay_context,
-                group_by_site=group_by_site,
-            ),
-        )
+        getattr(args, "_topology_checkpoint", lambda: None)()
+        if getattr(args, "include_logical_topology", False):
+            for logical_view in ("logical-l3", "logical-l2"):
+                logical_args = deepcopy(args)
+                logical_args.view, logical_args.underlay = logical_view, False
+                logical_args.output = str(staging / ("topology_" + logical_view.replace("-", "_") + ".md"))
+                logical_context = prepare_topology_diagram_context(logical_args, logger)
+                stem = "topology_" + logical_view.replace("-", "_")
+                for suffix in ("md", "drawio"):
+                    final_paths[stem + "." + suffix] = output_dir / (stem + "." + suffix)
+                write_text(staging / (stem + ".md"), render_mermaid_context(logical_args, logical_context, group_by_site=group_by_site))
+                diagram, attrs = build_drawio_page_diagram(logical_args, logger, args.direction, logical_view, logical_view)
+                write_text(staging / (stem + ".drawio"), build_drawio_multipage_lines([diagram], attrs))
+        evpn_context = None
+        if not physical_only:
+            underlay_args = deepcopy(args)
+            underlay_args.output = str(
+                staging / DEFAULT_TOPOLOGY_UNDERLAY_MERMAID_FILENAME
+            )
+            underlay_args.underlay = True
+            underlay_context = prepare_topology_diagram_context(underlay_args, logger)
+            write_text(
+                underlay_args.output,
+                render_mermaid_context(
+                    underlay_args,
+                    underlay_context,
+                    group_by_site=group_by_site,
+                ),
+            )
 
-        evpn_args = deepcopy(args)
-        evpn_args.output = str(staging / DEFAULT_TOPOLOGY_EVPN_MERMAID_FILENAME)
-        evpn_args.view = "evpn"
-        evpn_args.underlay = False
-        evpn_context = prepare_evpn_diagram_context(evpn_args, logger)
-        write_text(
-            evpn_args.output,
-            render_mermaid_context(
-                evpn_args,
-                evpn_context,
-                group_by_site=group_by_site,
-            ),
-        )
-        write_text(
-            staging / DEFAULT_EVPN_CONTROL_PLANE_MODEL_FILENAME,
-            yaml.safe_dump(
-                evpn_context["evpn_model"],
-                sort_keys=False,
-                allow_unicode=True,
-            ).rstrip("\n").splitlines(),
-        )
-        write_text(
-            staging / DEFAULT_EVPN_SESSION_LINKS_FILENAME,
-            evpn_sessions_csv_lines(evpn_context["evpn_model"]),
-        )
+            evpn_args = deepcopy(args)
+            evpn_args.output = str(staging / DEFAULT_TOPOLOGY_EVPN_MERMAID_FILENAME)
+            evpn_args.view = "evpn"
+            evpn_args.underlay = False
+            evpn_context = prepare_evpn_diagram_context(evpn_args, logger)
+            write_text(
+                evpn_args.output,
+                render_mermaid_context(
+                    evpn_args,
+                    evpn_context,
+                    group_by_site=group_by_site,
+                ),
+            )
+            write_text(
+                staging / DEFAULT_EVPN_CONTROL_PLANE_MODEL_FILENAME,
+                yaml.safe_dump(
+                    evpn_context["evpn_model"],
+                    sort_keys=False,
+                    allow_unicode=True,
+                ).rstrip("\n").splitlines(),
+            )
+            write_text(
+                staging / DEFAULT_EVPN_SESSION_LINKS_FILENAME,
+                evpn_sessions_csv_lines(evpn_context["evpn_model"]),
+            )
 
         overlay_context = None
         detail_keys: List[str] = []
@@ -10905,86 +11408,19 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
                             "route_leaks"
                         ],
                     )
-                    detail_drawio_lines = render_drawio_xml_lines(
-                        rendered_links=detail_context["rendered_links"],
-                        roles=detail_context["roles"],
-                        normalized_inventory_map=detail_context[
-                            "normalized_inventory_map"
-                        ],
-                        normalized_mgmt_ip_map={},
+                    from .overlay_service_layout import (
+                        build_overlay_service_detail_layout,
+                        serialize_overlay_service_detail,
+                    )
+                    detail_layout = build_overlay_service_detail_layout(
+                        detail_context, direction=args.direction,
                         detect_node_role_func=detect_node_role,
                         get_role_priority_func=get_role_priority,
                         is_network_device_type_func=is_network_device_type,
-                        direction=args.direction,
-                        group_by_role=True,
-                        group_by_site=True,
-                        add_comments=False,
-                        title=detail_context["title"],
-                        candidate_links=detail_context[
-                            "rendered_candidate_links"
-                        ],
-                        node_address_lines_map=detail_context[
-                            "node_address_lines_map"
-                        ],
-                        link_label_map=detail_context["link_label_map"],
-                        node_role_map=detail_context["node_role_map"],
-                        node_site_map=detail_context["node_site_map"],
-                        sites=detail_context["sites"],
                     )
-                    detail_root = ET.fromstring("\n".join(detail_drawio_lines))
-                    placement_roles = set(detail_context["placement_roles"])
-                    detail_roles = {
-                        "inbound",
-                        "outbound",
-                        "service",
-                        "l3vni-interface",
-                        "l2-service",
-                        "service-edge",
-                    } | placement_roles
-                    center_drawio_role_group(
-                        detail_root,
-                        roles={
-                            "l3vni-interface",
-                            "l2-service",
-                            "service-edge",
-                        },
-                        peer_roles=detail_roles,
-                    )
-                    center_drawio_role_container(
-                        detail_root,
-                        role="service",
-                        peer_roles=detail_roles,
-                    )
-                    center_drawio_role_group(
-                        detail_root,
-                        roles=placement_roles,
-                        peer_roles=detail_roles,
-                    )
-                    collapse_drawio_vpc_membership_edges(
-                        detail_root,
-                        vpc_group_roles=set(
-                            detail_context["vpc_group_roles"]
-                        ),
-                    )
-                    detail_page = detail_root.find("diagram")
-                    if detail_page is None:
-                        raise TopologyDiagramError(
-                            "Overlay Service detail draw.io has no diagram page"
-                        )
-                    detail_page.attrib["name"] = f"Overlay Detail {service_id}"
-                    detail_page.attrib["id"] = (
-                        re.sub(
-                            r"[^a-z0-9]+",
-                            "-",
-                            f"overlay-detail-{service_id}".casefold(),
-                        ).strip("-")
-                        or "overlay-detail"
-                    )
-                    write_text(
-                        staged_detail,
-                        ET.tostring(detail_root, encoding="unicode").splitlines(),
-                    )
+                    write_text(staged_detail, serialize_overlay_service_detail(detail_layout, service_id))
 
+        getattr(args, "_topology_checkpoint", lambda: None)()
         drawio_args = deepcopy(args)
         drawio_args.output = str(staging / drawio_filename)
         drawio_args.group_by_site = group_by_site
@@ -11035,6 +11471,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
                     add_comments=drawio_args.add_comments,
                     title=drawio_context["title"],
                     candidate_links=drawio_context["rendered_candidate_links"],
+                    extra_node_names=drawio_context["extra_node_names"],
                     node_address_map=drawio_context["node_address_map"],
                     node_address_label_map=drawio_context[
                         "node_address_label_map"
@@ -11052,6 +11489,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
                 ),
             )
 
+        getattr(args, "_topology_checkpoint", lambda: None)()
         staged_paths = {
             key: (
                 staging / DEFAULT_OVERLAY_SERVICE_DETAILS_DIRNAME / path.name
@@ -11060,7 +11498,9 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
             )
             for key, path in final_paths.items()
         }
-        view_names = ["physical", "underlay", "evpn"]
+        view_names = ["physical"] if physical_only else ["physical", "underlay", "evpn"]
+        if getattr(args, "include_logical_topology", False):
+            view_names.extend(["logical-l3", "logical-l2"])
         if include_overlay_service:
             view_names.append("overlay-service")
         manifest = {
@@ -11070,6 +11510,12 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
                 "source": source,
                 "options": {
                     "min_confidence": args.min_confidence,
+                    "physical_only": physical_only,
+                    "physical_inventory_only": bool(getattr(args, "physical_inventory_only", False)),
+                    "include_dci_boundaries": bool(getattr(args,'include_dci_boundaries',False)),
+                    "include_vni_map": bool(vni_keys),
+                    "include_locations": bool(location_keys),
+                    "include_cables": bool(cable_files),
                     "direction": args.direction,
                     "group_by_role": bool(args.group_by_role),
                     "group_by_site": group_by_site,
@@ -11125,11 +11571,12 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
                         "evpn_csv", "link_diagnostics", "mismatch_report", *(
                             ["overlay", "overlay_model", "overlay_csv"]
                             if include_overlay_service else []
-                        ), "drawio", *detail_keys,
-                    ]
+                        ), "drawio", *detail_keys, *vni_keys, *location_keys, *cable_files, *logical_keys,
+                    ] if key in final_paths
                 ],
             },
         }
+        getattr(args, "_topology_checkpoint", lambda: None)()
         validate_document(manifest, kind="NetworkDiagramManifest")
         for key in [
             "mermaid", "underlay", "evpn", "evpn_model", "evpn_csv",
@@ -11137,8 +11584,10 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
             *(
                 ["overlay", "overlay_model", "overlay_csv"]
                 if include_overlay_service else []
-            ), "drawio", *detail_keys,
+            ), "drawio", *detail_keys, *vni_keys, *location_keys, *cable_files, *logical_keys,
         ]:
+            if key not in final_paths:
+                continue
             atomic_write_bytes(
                 output_dir,
                 final_paths[key],
@@ -11153,10 +11602,11 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
         )
 
     logger.info("Wrote Mermaid topology to %s", final_paths["mermaid"])
-    logger.info("Wrote Mermaid underlay to %s", final_paths["underlay"])
-    logger.info("Wrote Mermaid EVPN to %s", final_paths["evpn"])
-    logger.info("Wrote EVPN model to %s", final_paths["evpn_model"])
-    logger.info("Wrote EVPN session CSV to %s", final_paths["evpn_csv"])
+    if not physical_only:
+        logger.info("Wrote Mermaid underlay to %s", final_paths["underlay"])
+        logger.info("Wrote Mermaid EVPN to %s", final_paths["evpn"])
+        logger.info("Wrote EVPN model to %s", final_paths["evpn_model"])
+        logger.info("Wrote EVPN session CSV to %s", final_paths["evpn_csv"])
     logger.info("Wrote link diagnostics to %s", final_paths["link_diagnostics"])
     logger.info("Wrote mismatch report to %s", final_paths["mismatch_report"])
     if include_overlay_service:
@@ -11170,7 +11620,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
         )
     logger.info("Wrote draw.io diagram to %s", final_paths["drawio"])
     logger.info("Wrote network diagram Manifest to %s", manifest_path)
-    partial = evpn_context["evpn_model"]["spec"]["status"] == "partial"
+    partial = bool(evpn_context and evpn_context["evpn_model"]["spec"]["status"] == "partial")
     if partial:
         logger.warning(
             "EVPN diagram was generated with unresolved or conflicting evidence"
@@ -11185,7 +11635,7 @@ def cmd_generate_network_diagram(args: argparse.Namespace) -> int | None:
             "Overlay Service diagram was generated with unresolved or conflicting evidence"
         )
     partial = partial or overlay_partial
-    diagram_keys = ["mermaid", "underlay", "evpn"]
+    diagram_keys = (["mermaid"] if physical_only else ["mermaid", "underlay", "evpn"]) + logical_keys
     if include_overlay_service:
         diagram_keys.append("overlay")
     diagram_keys.append("drawio")
@@ -12286,8 +12736,18 @@ def cmd_overlay_change_approve(args: argparse.Namespace) -> None:
         for name, value in sorted(summary["constraints"].items()):
             print(f"  - {name}: {value}")
 
+        acknowledge_unverified = False
+        if summary.get("capability_warning"):
+            print(json.dumps(summary["capability_warning"], ensure_ascii=False, indent=2))
+            acknowledge_unverified = input("未検証の機種・OS と生成 Config・復旧手順を確認しましたか。Type 'yes': ").strip().lower() == "yes"
+
         def confirm(_summary: Dict[str, Any]) -> bool:
-            return input("Type 'yes' to approve: ").strip().lower() == "yes"
+            accepted = input("Type 'yes' to approve: ").strip().lower() == "yes"
+            if accepted and getattr(args, "work_lease", None):
+                from .overlay_work_lease import transfer
+                plan = json.loads(Path(plan_path).read_bytes())
+                transfer(args.work_lease, workspace, list(plan["devices"]))
+            return accepted
 
         with OperationLock(workspace, "approve") as lock:
             output_path = create_approval_record(
@@ -12295,10 +12755,56 @@ def cmd_overlay_change_approve(args: argparse.Namespace) -> None:
                 summary,
                 lock=lock,
                 confirm=confirm,
+                acknowledge_unverified=acknowledge_unverified,
                 approval_hours=args.approval_hours,
+                expires_at=getattr(args, "approval_expires_at", None),
             )
         print(f"Approval: {output_path}")
-    except (ApprovalError, OperationError, ValueError, OSError) as exc:
+    except (ApprovalError, OperationError, LockError, ValueError, OSError) as exc:
+        _operation_cli_error(exc)
+
+
+def cmd_overlay_change_approve_rollback(args):
+    """Confirm rollback of the precise plan used for the successful dispatch."""
+    from .approval import create_rollback_approval_record
+    from .schema import canonical_sha256, validate_document
+    import getpass
+    import socket
+
+    try:
+        workspace = open_operation_workspace(args.operations_root, args.change_id)
+        root = workspace.operation_root
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise ApprovalRequiredError("rollback approval requires an interactive TTY")
+        with OperationLock(workspace, "approve-rollback") as lock:
+            execution = json.loads((root / "apply/execution.json").read_bytes())
+            validate_document(execution, kind="OverlayConfigExecution")
+            original = load_approval_record(root / "approval/approval-record.json")
+            summary = build_approval_summary(workspace, plan_path=root / "plan/execution-plan.json",
+                                             rollback_plan_path=root / "plan/rollback-plan.json",
+                                             **original["constraints"])
+            if (original["approval_id"] != execution["spec"]["approval_id"]
+                    or original["change_id"] != workspace.change_id
+                    or execution["metadata"]["change_id"] != workspace.change_id
+                    or execution["metadata"]["mode"] != "apply"
+                    or execution["spec"]["rollback_plan_sha256"] != summary["artifacts"]["rollback_plan"]
+                    or original["artifacts"] != summary["artifacts"]
+                    or execution["spec"]["execution_plan_sha256"] != summary["artifacts"]["execution_plan"]):
+                raise ApprovalError("投入時の承認・実行記録と切り戻し成果物が一致しません。")
+            print(f"Change ID: {workspace.change_id}  (rollback only)")
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            ack = bool(summary.get("capability_warning")) and input(
+                "未検証の機種・OS と切り戻し Config を確認しましたか。Type 'yes': "
+            ).strip() == "yes"
+            phrase = "APPROVE ROLLBACK " + workspace.change_id
+            if input(f"Type {phrase}\n> ").strip() != phrase:
+                raise ApprovalRequiredError("切り戻し専用承認を確認できません。")
+            path = create_rollback_approval_record(workspace, summary, lock=lock,
+                        approver=dict(os_user=getpass.getuser(), hostname=socket.gethostname()),
+                        interactive=True, confirmed_summary_sha256=canonical_sha256(summary),
+                        acknowledge_unverified=ack, approval_hours=args.approval_hours)
+        print(f"Approval: {path}")
+    except (ApprovalError, OperationError, LockError, ValueError, OSError) as exc:
         _operation_cli_error(exc)
 
 
@@ -12395,8 +12901,222 @@ def cmd_overlay_change_qualify_approve(args: argparse.Namespace) -> None:
         _operation_cli_error(exc)
 
 
+def cmd_overlay_complete(args):
+    """Close a verified apply without saving; no device access."""
+    from .work_completion import complete_without_save
+    from .overlay_work_lease import bound_lease, release
+    try:
+        if args.confirm_change_id != args.change_id or not args.reason.strip():
+            raise OperationStateError("Change ID と保存せず終了する理由を確認してください。")
+        workspace=open_operation_workspace(args.operations_root,args.change_id)
+        with OperationLock(workspace,"complete-without-save") as lock:
+            lease = bound_lease(args.work_lease, workspace) if args.work_lease else None
+            record=complete_without_save(workspace,actor="cli:"+__import__("getpass").getuser(),reason=args.reason,now=datetime.now(timezone.utc),lock=lock)
+            if lease:
+                release(*lease, expected_work_ref=str(workspace.operation_root.resolve()))
+        print(json.dumps(record,ensure_ascii=False,indent=2))
+        return 0
+    except (OperationError,LockError,ValueError,OSError) as exc:
+        _operation_cli_error(exc)
+        return 2
+
+
+def cmd_overlay_work(args):
+    from .overlay_work_lease import start, finish
+    from .runtime_config import load_runtime_config
+
+    try:
+        if args.overlay_change_command == "finish-work":
+            finish(args.work_lease)
+        else:
+            workspace = open_operation_workspace(args.operations_root, args.change_id)
+            runtime = load_runtime_config(args.runtime_config)
+            if runtime is None:
+                raise LockError(
+                    "RUNTIME_CONFIG_INVALID",
+                    "start-work には共通 runtime 設定または CWD/.lock が必要です。",
+                )
+            hosts = load_inventory_data(load_yaml(args.hosts))
+            print(start(workspace, runtime, hosts, args.work_lease))
+        return 0
+    except (OperationError, LockError, ValueError, OSError) as exc:
+        _operation_cli_error(exc)
+        return 2
+
+
+def cmd_overlay_advance_approval(args):
+    """Approve intent or verify its fresh-before plan without device access."""
+    from . import overlay_advance_approval as advance
+    from .overlay_preparation_baseline import read, encoded
+    import getpass
+    import socket
+
+    try:
+        workspace = open_operation_workspace(args.operations_root, args.change_id)
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            raise ApprovalRequiredError(
+                "advance approval/verification requires an interactive TTY"
+            )
+        with OperationLock(workspace, args.overlay_change_command) as lock:
+            now = now_in_timezone(workspace.timezone)
+            if args.overlay_change_command == "approve-preparation":
+                baseline = read(args.preparation_baseline)
+                summary = advance.summary(baseline)
+                if summary["change_id"] != workspace.change_id:
+                    raise ApprovalError("preparation change ID mismatch")
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+                phrase = "APPROVE PREPARATION " + workspace.change_id
+                print("Type: " + phrase)
+                if input("> ").strip() != phrase:
+                    raise ApprovalRequiredError(
+                        "exact approval phrase was not provided"
+                    )
+                record = advance.create(
+                    baseline,
+                    approver=dict(
+                        os_user=getpass.getuser(), hostname=socket.gethostname()
+                    ),
+                    hours=args.approval_hours,
+                    expires_at=args.approval_expires_at,
+                    now=now,
+                )
+                output = (
+                    workspace.operation_root
+                    / "approval"
+                    / (record["approval_id"] + ".json")
+                )
+                atomic_write_bytes(workspace.operation_root, output, encoded(record))
+            else:
+                path = Path(args.advance_approval)
+                if (
+                    any(p.is_symlink() for p in [path, *path.parents])
+                    or path.stat().st_size > 3 * 1024**2
+                ):
+                    raise ApprovalError("advance approval path/size is invalid")
+                record = json.loads(path.read_bytes())
+                if not isinstance(record, dict):
+                    raise ApprovalError("advance approval must be an object")
+                if "user_id" in record.get("approver", {}):
+                    raise ApprovalError(
+                        "Web advance approval requires Web identity and policy verification"
+                    )
+                advance.verify(workspace, record, now=now)
+                phrase = "VERIFY PREPARATION " + workspace.change_id
+                print("Type: " + phrase)
+                if input("> ").strip() != phrase:
+                    raise ApprovalRequiredError(
+                        "exact verification phrase was not provided"
+                    )
+                if args.work_lease:
+                    from .overlay_work_lease import read as read_work
+                    from .overlay_preparation_baseline import require_fresh_before
+
+                    lease, work = read_work(args.work_lease)
+                    snapshot = json.loads(
+                        (
+                            workspace.operation_root / "health/before/snapshot.json"
+                        ).read_bytes()
+                    )
+                    require_fresh_before(
+                        {"created_at": work["started_at"]},
+                        snapshot,
+                        record["summary"]["targets"],
+                    )
+                    lease.pin_work(
+                        work["id"],
+                        work["capability"],
+                        str(workspace.operation_root),
+                        previous_ref=work["operation_ref"],
+                    )
+                output = advance.authorize(workspace, record, lock=lock, now=now)
+        print(str(output))
+        print("Device configuration has not been sent.")
+        return 0
+    except (ApprovalError, OperationError, LockError, ValueError, OSError) as exc:
+        _operation_cli_error(exc)
+        return 2
+
+
+def _managed_connection_route(args, workspace, inventory, logger):
+    from .ssh_bastion_cli import managed_configured
+
+    def connect(host):
+        username, password, enable_secret = get_credentials_for_device(
+            args, str(host.get("device_type", "")), host
+        )
+        return connect_to_host(host, username, password, enable_secret, logger)
+
+    if getattr(args, "overlay_change_command", None) not in {
+        "apply",
+        "rollback",
+        "save",
+        "save-rollback",
+    }:
+        return managed_configured(args, workspace, inventory, connect, get_ssh_options)
+    from contextlib import contextmanager
+    from .runtime_config import device_guard
+
+    @contextmanager
+    def guarded():
+        if getattr(args, "work_lease", None):
+            from .overlay_work_lease import bound_lease
+
+            bound_lease(args.work_lease, workspace)
+        plan = json.loads(
+            (workspace.operation_root / "plan/execution-plan.json").read_bytes()
+        )
+        from .desired_route_preflight import required_hosts
+        from .runtime_dispatch import dependency_scope
+        from .desired_state import DesiredError
+        from .resource_allocation import AllocationError
+        target_names = set(plan["devices"])
+        if args.overlay_change_command == "apply" or (
+            args.overlay_change_command == "rollback"
+            and "residual_fixture" in plan["artifacts"].get("approval_artifacts", {})
+        ):
+            target_names.update(required_hosts(workspace, plan))
+        if target_names - set(inventory):
+            raise QualificationError("dependency target is absent from pinned inventory")
+        targets = [inventory[h] for h in sorted(target_names)]
+        with managed_configured(
+            args, workspace, inventory, connect, get_ssh_options
+        ) as route:
+            with device_guard(args, targets, "device-write", logger) as guard:
+                initial_state = load_operation_metadata(workspace.operation_root)[
+                    "spec"
+                ]["workflow_state"]
+                guard.begin()
+                try:
+                    with dependency_scope(guard.lease, target_names, workspace.operation_root.resolve()):
+                        yield route
+                except (ApprovalError, OperationError, DesiredError, QualificationError, AllocationError):
+                    if (
+                        load_operation_metadata(workspace.operation_root)["spec"][
+                            "workflow_state"
+                        ]
+                        == initial_state
+                    ):
+                        guard.complete(True)
+                        guard.release_on_error = True
+                    raise
+                state = load_operation_metadata(workspace.operation_root)["spec"][
+                    "workflow_state"
+                ]
+                guard.complete(
+                    state
+                    in {
+                        "apply_completed",
+                        "completed",
+                        "rolled_back",
+                        "rolled_back_and_verified",
+                    }
+                )
+
+    return guarded()
+
+
 def cmd_overlay_change_apply(args: argparse.Namespace) -> int:
-    """Execute an interactively approved APPLY_VERIFIED plan."""
+    """Execute an interactively approved plan with pinned capability checks."""
     try:
         workspace = open_operation_workspace(
             args.operations_root,
@@ -12423,7 +13143,8 @@ def cmd_overlay_change_apply(args: argparse.Namespace) -> int:
         print(f"Change ID : {workspace.change_id}")
         print("Devices   : " + ", ".join(plan["devices"]))
         print("Serial    : 1")
-        print("Save      : after health only")
+        save_policy = "after health only" if approval["constraints"]["save_on_success"] else "disabled by approval"
+        print(f"Save      : {save_policy}")
         print("Type the exact apply phrase:")
         print(phrase)
         if input("> ").strip() != phrase:
@@ -12444,28 +13165,33 @@ def cmd_overlay_change_apply(args: argparse.Namespace) -> int:
                 host, username, password, enable_secret, logger
             )
 
-        with OperationLock(workspace, "overlay-change-apply") as lock:
-            with OperationInterruptGuard(
-                workspace, lock, phase="approved_apply"
-            ) as guard:
-                execution = execute_approved_apply(
-                    workspace,
-                    approval,
-                    plan_path=plan_path,
-                    rollback_plan_path=rollback_path,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=guard,
-                )
+        from .lab_route_probe_cli import apply_probe
+        with apply_probe(args, workspace, plan) as endpoint_probe, _managed_connection_route(args, workspace, inventory_hosts, logger) as route_connection:
+            with OperationLock(workspace, "overlay-change-apply") as lock:
+                with OperationInterruptGuard(
+                    workspace, lock, phase="approved_apply"
+                ) as guard:
+                    execution = execute_approved_apply(
+                        workspace,
+                        approval,
+                        plan_path=plan_path,
+                        rollback_plan_path=rollback_path,
+                        inventory_hosts=inventory_hosts,
+                        route_connection=route_connection,
+                        endpoint_probe=endpoint_probe,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=guard,
+                    )
         print(f"Execution : {root / 'apply/execution.json'}")
         for host, result in execution["status"]["devices"].items():
             print(f"- {host}: {result['status']}")
         print(f"Result    : {execution['status']['result']}")
         return 0 if execution["status"]["result"] == "APPLIED_PENDING_HEALTH" else 4
     except (
+        LockError,
         ApprovalError,
         QualificationError,
         OperationError,
@@ -12529,23 +13255,25 @@ def cmd_overlay_change_rollback(args: argparse.Namespace) -> int:
                 host, username, password, enable_secret, logger
             )
 
-        with OperationLock(workspace, "overlay-change-rollback") as lock:
-            with OperationInterruptGuard(
-                workspace, lock, phase="approved_rollback"
-            ) as guard:
-                execution = execute_approved_rollback(
-                    workspace,
-                    approval,
-                    plan_path=plan_path,
-                    rollback_plan_path=rollback_path,
-                    current_snapshot_path=current_snapshot,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=guard,
-                )
+        with _managed_connection_route(args, workspace, inventory_hosts, logger) as route_connection:
+            with OperationLock(workspace, "overlay-change-rollback") as lock:
+                with OperationInterruptGuard(
+                    workspace, lock, phase="approved_rollback"
+                ) as guard:
+                    execution = execute_approved_rollback(
+                        workspace,
+                        approval,
+                        plan_path=plan_path,
+                        rollback_plan_path=rollback_path,
+                        current_snapshot_path=current_snapshot,
+                        inventory_hosts=inventory_hosts,
+                        route_connection=route_connection,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=guard,
+                    )
         print(f"Execution : {root / 'rollback/execution.json'}")
         for host, result in execution["status"]["devices"].items():
             print(f"- {host}: {result['status']}")
@@ -12558,6 +13286,7 @@ def cmd_overlay_change_rollback(args: argparse.Namespace) -> int:
             else 4
         )
     except (
+        LockError,
         ApprovalError,
         QualificationError,
         OperationError,
@@ -12650,30 +13379,32 @@ def cmd_overlay_change_save(args: argparse.Namespace) -> int:
         print("Approval  : save_on_success=true")
         print("Serial    : 1")
         print("Retry     : disabled")
-        with OperationLock(workspace, "overlay-change-save") as lock:
-            with OperationInterruptGuard(
-                workspace, lock, phase="approved_save"
-            ) as guard:
-                save_executor = (
-                    execute_approved_save
-                    if save_mode == "apply"
-                    else execute_approved_rollback_save
-                )
-                execution = save_executor(
-                    workspace,
-                    approval,
-                    plan_path=plan_path,
-                    rollback_plan_path=rollback_path,
-                    after_snapshot_path=snapshot,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    save_command=get_save_config_command("nxos"),
-                    success_marker=get_save_config_success_marker("nxos"),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=guard,
-                )
+        with _managed_connection_route(args, workspace, inventory_hosts, logger) as route_connection:
+            with OperationLock(workspace, "overlay-change-save") as lock:
+                with OperationInterruptGuard(
+                    workspace, lock, phase="approved_save"
+                ) as guard:
+                    save_executor = (
+                        execute_approved_save
+                        if save_mode == "apply"
+                        else execute_approved_rollback_save
+                    )
+                    execution = save_executor(
+                        workspace,
+                        approval,
+                        plan_path=plan_path,
+                        rollback_plan_path=rollback_path,
+                        after_snapshot_path=snapshot,
+                        inventory_hosts=inventory_hosts,
+                        route_connection=route_connection,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        save_command=get_save_config_command("nxos"),
+                        success_marker=get_save_config_success_marker("nxos"),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=guard,
+                    )
         print(
             f"Execution : "
             f"{root / save_mode / 'save-execution.json'}"
@@ -12691,6 +13422,7 @@ def cmd_overlay_change_save(args: argparse.Namespace) -> int:
             else 5
         )
     except (
+        LockError,
         ApprovalError,
         QualificationError,
         OperationError,
@@ -12868,22 +13600,24 @@ def cmd_overlay_change_qualify(args: argparse.Namespace) -> int:
                 logger,
             )
 
-        with OperationLock(workspace, "qualify") as lock:
-            with OperationInterruptGuard(
-                workspace,
-                lock,
-                phase="qualification_apply",
-            ) as interrupt_guard:
-                execution = execute_qualification_apply(
+        with _managed_connection_route(args, workspace, inventory_hosts, logger) as routed:
+            with OperationLock(workspace, "qualify") as lock:
+                with OperationInterruptGuard(
                     workspace,
-                    record,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=interrupt_guard,
-                )
+                    lock,
+                    phase="qualification_apply",
+                ) as interrupt_guard:
+                    execution = execute_qualification_apply(
+                        workspace,
+                        record,
+                        inventory_hosts=inventory_hosts,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=interrupt_guard,
+                        route_connection=routed,
+                    )
         print("Qualification execution:")
         print(
             workspace.operation_root
@@ -13008,23 +13742,25 @@ def cmd_overlay_change_qualify_rollback(args: argparse.Namespace) -> int:
                 logger,
             )
 
-        with OperationLock(workspace, "qualify-rollback") as lock:
-            with OperationInterruptGuard(
-                workspace,
-                lock,
-                phase="qualification_rollback",
-            ) as interrupt_guard:
-                execution = execute_qualification_rollback(
+        with _managed_connection_route(args, workspace, inventory_hosts, logger) as routed:
+            with OperationLock(workspace, "qualify-rollback") as lock:
+                with OperationInterruptGuard(
                     workspace,
-                    record,
-                    current_snapshot_path=current_snapshot,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=interrupt_guard,
-                )
+                    lock,
+                    phase="qualification_rollback",
+                ) as interrupt_guard:
+                    execution = execute_qualification_rollback(
+                        workspace,
+                        record,
+                        current_snapshot_path=current_snapshot,
+                        inventory_hosts=inventory_hosts,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=interrupt_guard,
+                        route_connection=routed,
+                    )
         print("Qualification rollback execution:")
         print(
             workspace.operation_root
@@ -13146,24 +13882,26 @@ def cmd_overlay_change_qualify_save_baseline(
                 logger,
             )
 
-        with OperationLock(workspace, "qualify-save-baseline") as lock:
-            with OperationInterruptGuard(
-                workspace,
-                lock,
-                phase="qualification_save",
-            ) as interrupt_guard:
-                execution = execute_qualification_baseline_save(
+        with _managed_connection_route(args, workspace, inventory_hosts, logger) as routed:
+            with OperationLock(workspace, "qualify-save-baseline") as lock:
+                with OperationInterruptGuard(
                     workspace,
-                    record,
-                    inventory_hosts=inventory_hosts,
-                    connect=connect,
-                    disconnect=lambda connection: connection.disconnect(),
-                    save_command=get_save_config_command("nxos"),
-                    success_marker=get_save_config_success_marker("nxos"),
-                    lock=lock,
-                    now=lambda: now_in_timezone(workspace.timezone),
-                    interrupt_guard=interrupt_guard,
-                )
+                    lock,
+                    phase="qualification_save",
+                ) as interrupt_guard:
+                    execution = execute_qualification_baseline_save(
+                        workspace,
+                        record,
+                        inventory_hosts=inventory_hosts,
+                        connect=connect,
+                        disconnect=lambda connection: connection.disconnect(),
+                        save_command=get_save_config_command("nxos"),
+                        success_marker=get_save_config_success_marker("nxos"),
+                        lock=lock,
+                        now=lambda: now_in_timezone(workspace.timezone),
+                        interrupt_guard=interrupt_guard,
+                        route_connection=routed,
+                    )
         print("Qualification baseline save execution:")
         print(
             workspace.operation_root
@@ -13213,6 +13951,15 @@ def _write_overlay_conflict_report(
 
 def cmd_overlay_change_prepare_plan(args: argparse.Namespace) -> None:
     """Build a preparation-only plan from one prior healthy terminal state."""
+    if getattr(args, "reference_input", None):
+        from .overlay_preparation_input import build
+        try:
+            result = build(args)
+            print(f"Execution plan: {result['execution_path']}")
+            print("Apply: BLOCKED (fresh before and normal plan required)")
+        except (ValueError, OperationError, OSError) as exc:
+            _operation_cli_error(exc)
+        return
     workspace = None
     conflict_markdown_path: Path | None = None
     try:
@@ -13382,12 +14129,15 @@ def cmd_overlay_change_prepare_plan(args: argparse.Namespace) -> None:
                     }
                     for host, result in sorted(rendered.items())
                 }
+                from .overlay_preparation_baseline import make as make_baseline, encoded as encode_baseline
+                atomic_write_bytes(workspace.operation_root, preparation_dir / "plan/preparation-baseline.json",
+                    encode_baseline(make_baseline(change_set, rendered, evaluated_at.isoformat())))
                 execution_warnings = [
                     {
                         "code": "PREPARATION_ONLY",
                         "message": (
                             "Collect a fresh before Snapshot and run normal "
-                            "overlay-change plan before approval or apply"
+                            "overlay-change plan before verification or apply"
                         ),
                     }
                 ]
@@ -13618,10 +14368,13 @@ def _validate_overlay_plan_health_result(
     *,
     change_id: str,
     require_gate_decision: bool = True,
+    acknowledge_fail: bool = False,
 ) -> None:
     if health.get("change_id") != change_id or health.get("phase") != "before":
         raise OperationStateError("before HealthResult operation identity mismatch")
     result = health.get("result")
+    if result == "FAIL" and acknowledge_fail:
+        return  # Plan-only acknowledgement; original health/gates remain unchanged.
     if result not in {"PASS", "WARN"}:
         raise OperationStateError(
             f"before HealthResult {result!r} is not eligible for plan"
@@ -13643,6 +14396,10 @@ def _resolve_overlay_plan_before(
     args: argparse.Namespace,
     change_id: str,
 ) -> tuple[Any, dict[str, Any], Path, dict[str, str]]:
+    acknowledged = bool(getattr(args, "acknowledge_before_fail", False))
+    reason = (getattr(args, "before_fail_reason", None) or "").strip()
+    if acknowledged != bool(reason) or len(reason) > 1000:
+        raise OperationStateError("FAIL の確認と 1～1000 文字の利用理由を一緒に指定してください。")
     workspace = open_operation_workspace(args.operations_root, change_id)
     phase_root = workspace.operation_root / "health" / "before"
     expected_before = phase_root / "snapshot.json"
@@ -13724,8 +14481,9 @@ def _resolve_overlay_plan_before(
             attempt_health,
             change_id=change_id,
             require_gate_decision=False,
+            acknowledge_fail=acknowledged,
         )
-        _validate_overlay_plan_health_result(health, change_id=change_id)
+        _validate_overlay_plan_health_result(health, change_id=change_id, acknowledge_fail=acknowledged)
         if (
             attempt_health.get("result") != current["health_result"]
             or health.get("result") != current["health_result"]
@@ -13749,7 +14507,7 @@ def _resolve_overlay_plan_before(
         health = _read_overlay_plan_artifact(
             phase_root / "health-result.json", "HealthResult"
         )
-        _validate_overlay_plan_health_result(health, change_id=change_id)
+        _validate_overlay_plan_health_result(health, change_id=change_id, acknowledge_fail=acknowledged)
         if before.get("change_id") != change_id or before.get("phase") != "before":
             raise OperationStateError("before Snapshot operation identity mismatch")
         attempt_id = str(phase.get("current_attempt") or "legacy")
@@ -13766,20 +14524,32 @@ def _resolve_overlay_plan_before(
     }
 
 
-def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
-    """Build a PLAN_ONLY execution/rollback plan from a declared ChangeSet."""
-    conflict_markdown_path: Path | None = None
-    try:
-        change_set_path = Path(args.change_set)
-        loaded_change_set = load_overlay_change_set(change_set_path)
-        change_set = loaded_change_set.document
-        change_id = change_set.get("metadata", {}).get("change_id")
-        if not isinstance(change_id, str) or not change_id:
-            raise OverlayRenderError("ChangeSet metadata.change_id is required")
+def build_overlay_change_plan(args: argparse.Namespace, *, lab_fixture=None) -> dict:
+    """Build fixed plan artifacts without stdout, CLI exits, or device access.
+
+    CLI and the Web adapter use the same renderer, conflict checks, capability
+    gate and operation lock. Callers supply validated paths, never a shell.
+    """
+    change_set_path = Path(args.change_set)
+    loaded_change_set = load_overlay_change_set(change_set_path)
+    change_set = loaded_change_set.document
+    from . import overlay_preparation_baseline as preparation
+    baseline = preparation.read(args.preparation_baseline) if getattr(args, "preparation_baseline", None) else None
+    change_id = change_set.get("metadata", {}).get("change_id")
+    if not isinstance(change_id, str) or not change_id:
+        raise OverlayRenderError("ChangeSet metadata.change_id is required")
+    workspace, before, expected_before, before_selection = (
+        _resolve_overlay_plan_before(args, change_id)
+    )
+    with OperationLock(workspace, "overlay-change-plan") as lock:
+        # Revalidate before under the same lock that protects every plan write.
         workspace, before, expected_before, before_selection = (
             _resolve_overlay_plan_before(args, change_id)
         )
         plan_dir = workspace.operation_root / "plan"
+        if baseline:
+            from .overlay_render import resolve_changeset
+            preparation.require_fresh_before(baseline, before, resolve_changeset(change_set, require_bgp_address_families=False))
         execution_path = plan_dir / "execution-plan.json"
         rollback_path = plan_dir / "rollback-plan.json"
         if (
@@ -13795,8 +14565,34 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
             plan_dir,
             conflict_report,
         )
-        require_conflict_free(conflict_report)
+        try:
+            require_conflict_free(conflict_report)
+        except OverlayConflictError as exc:
+            exc.report_path = conflict_markdown_path
+            raise
+        completeness_exclusions = []
+        if before_selection["health_result"] == "FAIL":
+            from .overlay_render import resolve_changeset
+            from .overlay_before_eligibility import incomplete_observations
+            roles_path = workspace.operation_root / 'health/resolved-roles.yaml'
+            profiles_path = workspace.operation_root / 'health/resolved-profiles.yaml'
+            from .health.roles import load_resolved_roles
+            incomplete, completeness_exclusions = incomplete_observations(
+                before,
+                load_resolved_roles(roles_path) if roles_path.exists() else None,
+                load_resolved_profiles(profiles_path) if profiles_path.exists() else None,
+            )
+            if incomplete:
+                raise OperationStateError("FAIL の明示利用でも観測対象の収集不完全は許可できません。" + ' / '.join(incomplete[:8]))
+            for host in resolve_changeset(change_set):
+                record = before["hosts"][host]
+                source = record.get("sources", {}).get("running_config", {})
+                if source.get("parse_status") != "parsed":
+                    raise OperationStateError(f"{host}: FAIL の明示利用でも収集不完全・Config 解析不能は許可できません。")
         rendered = render_changeset(change_set, before)
+        if lab_fixture is not None:
+            from .lab_fixture_plan import prepare_creation
+            rendered, fixture_pin = prepare_creation(lab_fixture, workspace, change_set, before, expected_before, rendered)
         input_manifest, _resolved_targets = write_overlay_plan_inputs(
             workspace.operation_root,
             loaded_change_set,
@@ -13876,7 +14672,7 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
         capability_level = capability["level"]
         inventory_path = None
         inventory_sha256 = None
-        if capability_level == "APPLY_VERIFIED":
+        if args.hosts or capability_level == "APPLY_VERIFIED":
             if not args.hosts:
                 raise CapabilityError(
                     "APPLY_VERIFIED plan requires --hosts to pin inventory"
@@ -13894,13 +14690,33 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
             )
             inventory_sha256 = source_sha256(inventory_path)
         warnings = []
+        fail_ack = None
+        if before_selection["health_result"] == "FAIL":
+            from getpass import getuser
+            fail_ack = {
+                "schema_version": 1,
+                "change_id": change_id,
+                "before_attempt": before_selection["attempt_id"],
+                "before_snapshot_sha256": source_sha256(expected_before),
+                "before_health_sha256": source_sha256(expected_before.parent / "health-result.json"),
+                "change_set_sha256": input_manifest["change_set"]["resolved_canonical_sha256"],
+                "targets": sorted(rendered),
+                "actor": getattr(args, "before_fail_actor", None) or getuser(),
+                "confirmed_at": getattr(args, "before_fail_confirmed_at", None) or now_in_timezone(workspace.timezone).isoformat(),
+                "reason": args.before_fail_reason.strip(),
+                "completeness_exclusions": completeness_exclusions,
+            }
+            ack_path = plan_dir / "before-fail-acknowledgement.json"
+            atomic_write_bytes(workspace.operation_root, ack_path,
+                (json.dumps(fail_ack, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode())
+            warnings.append({"code": "BEFORE_FAIL_ACKNOWLEDGED", "message": "FAIL の before を明示確認して計画しました。投入・保存の許可ではありません。", "acknowledgement": fail_ack})
         if capability_level != "APPLY_VERIFIED":
             warnings.append(
                 {
-                    "code": "APPLY_CAPABILITY_UNVERIFIED",
+                    "code": "APPLY_CAPABILITY_UNVERIFIED" if capability_level == "PLAN_ONLY" else "APPLY_CAPABILITY_BLOCKED",
                     "message": (
-                        "One or more exact model/release/role capability "
-                        "sets are not APPLY_VERIFIED"
+                        "機種・OS・役割・必要機能の投入検証が未登録です。生成 Config と復旧手順を確認して明示承認してください。"
+                        if capability_level == "PLAN_ONLY" else "この Capability レベルでは投入できません。対応条件を確認してください。"
                     ),
                 }
             )
@@ -13913,6 +14729,16 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
             "resolved_targets": str(plan_dir / "resolved-targets.yaml"),
             "conflict_report": str(conflict_path),
         }
+        approval_artifacts["capability_evaluation"] = str(capability_path)
+        if lab_fixture is not None:
+            from .lab_rs_completion import PIN, write_once
+            write_once(workspace.operation_root, PIN, fixture_pin)
+            approval_artifacts["ds05a_rs_before"] = str((workspace.operation_root / PIN).resolve())
+        if fail_ack:
+            approval_artifacts["before_fail_acknowledgement"] = str(ack_path)
+        if baseline:
+            approval_artifacts.update(preparation.publish(workspace.operation_root, baseline, change_set, rendered))
+            warnings.append(dict(code="PREPARATION_REPLANNED", message="準備計画との差分を確認してください。一致時は有効な事前承認を引き継ぎ、差分がある場合は再承認してください。"))
         pinned_groups = input_manifest["device_groups"].get("pinned_path")
         if pinned_groups:
             approval_artifacts["device_groups"] = str(
@@ -13968,58 +14794,80 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
             },
         }
         started_at = now_in_timezone(workspace.timezone)
-        with OperationLock(workspace, "overlay-change-plan") as lock:
-            metadata = load_operation_metadata(workspace.operation_root)
-            if metadata["spec"]["lifecycle"] == "waiting_for_user":
-                transition_operation(
-                    workspace,
-                    "running",
-                    lock=lock,
-                    reason="overlay_plan_resumed_after_before",
-                    now=started_at,
-                )
-                metadata = load_operation_metadata(workspace.operation_root)
-            if metadata["spec"]["workflow_state"] is None:
-                transition_workflow(
-                    workspace,
-                    "planned",
-                    lock=lock,
-                    reason="overlay_plan_started",
-                    now=started_at,
-                )
-                transition_workflow(
-                    workspace,
-                    "before_running",
-                    lock=lock,
-                    reason="existing_before_snapshot_selected",
-                    now=started_at,
-                )
-                transition_workflow(
-                    workspace,
-                    "before_completed",
-                    lock=lock,
-                    reason="existing_before_snapshot_validated",
-                    now=started_at,
-                )
-            atomic_write_json(
-                workspace.operation_root,
-                execution_path,
-                execution_plan,
-                kind="ExecutionPlan",
+        metadata = load_operation_metadata(workspace.operation_root)
+        if metadata["spec"]["lifecycle"] == "waiting_for_user":
+            transition_operation(
+                workspace,
+                "running",
+                lock=lock,
+                reason="overlay_plan_resumed_after_before",
+                now=started_at,
             )
-            atomic_write_json(
-                workspace.operation_root,
-                rollback_path,
-                rollback_plan,
-                kind="RollbackPlan",
+            metadata = load_operation_metadata(workspace.operation_root)
+        if metadata["spec"]["workflow_state"] is None:
+            transition_workflow(
+                workspace,
+                "planned",
+                lock=lock,
+                reason="overlay_plan_started",
+                now=started_at,
             )
             transition_workflow(
                 workspace,
-                "plan_ready",
+                "before_running",
                 lock=lock,
-                reason="execution_and_rollback_plans_created",
-                now=now_in_timezone(workspace.timezone),
+                reason="existing_before_snapshot_selected",
+                now=started_at,
             )
+            transition_workflow(
+                workspace,
+                "before_completed",
+                lock=lock,
+                reason="existing_before_snapshot_validated",
+                now=started_at,
+            )
+        atomic_write_json(
+            workspace.operation_root,
+            execution_path,
+            execution_plan,
+            kind="ExecutionPlan",
+        )
+        atomic_write_json(
+            workspace.operation_root,
+            rollback_path,
+            rollback_plan,
+            kind="RollbackPlan",
+        )
+        transition_workflow(
+            workspace,
+            "plan_ready",
+            lock=lock,
+            reason="execution_and_rollback_plans_created",
+            now=now_in_timezone(workspace.timezone),
+        )
+    return dict(
+        workspace=workspace, before_selection=before_selection,
+        before_path=expected_before, execution_plan=execution_plan,
+        rollback_plan=rollback_plan, execution_path=execution_path,
+        rollback_path=rollback_path, conflict_path=conflict_path,
+        capability_path=capability_path,
+    )
+
+
+def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
+    """CLI formatting and exit behavior around the shared plan builder."""
+    try:
+        result = build_overlay_change_plan(args)
+        workspace = result["workspace"]
+        before_selection = result["before_selection"]
+        expected_before = result["before_path"]
+        capability_level = result["execution_plan"]["capability_level"]
+        devices = result["execution_plan"]["devices"]
+        execution_path = result["execution_path"]
+        rollback_path = result["rollback_path"]
+        plan_dir = execution_path.parent
+        conflict_path = result["conflict_path"]
+        capability_path = result["capability_path"]
         print("=== OVERLAY CHANGE PLAN ===")
         print(f"Change ID       : {workspace.change_id}")
         print(f"Before source   : {before_selection['source']}")
@@ -14050,7 +14898,9 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
             + (
                 "ELIGIBLE FOR APPROVAL"
                 if capability_level == "APPLY_VERIFIED"
-                else "BLOCKED (APPLY_VERIFIED evidence required)"
+                else "WARNING (explicit unverified capability acknowledgement required)"
+                if capability_level == "PLAN_ONLY"
+                else "BLOCKED (capability does not permit apply)"
             )
         )
     except (
@@ -14064,9 +14914,9 @@ def cmd_overlay_change_plan(args: argparse.Namespace) -> None:
         _operation_cli_error(
             exc,
             artifacts=(
-                (("Conflict report", conflict_markdown_path),)
+                (("Conflict report", getattr(exc, "report_path", None)),)
                 if isinstance(exc, OverlayConflictError)
-                and conflict_markdown_path is not None
+                and getattr(exc, "report_path", None) is not None
                 else ()
             ),
         )
@@ -14271,6 +15121,10 @@ def _resolve_health_roles(
 
 
 def _resolve_transcript_import_options(args: argparse.Namespace) -> None:
+    prefix = getattr(args, "transcript_timestamp_prefix", None)
+    if prefix is not None and (args.input_format != "nxos-transcript" or getattr(args, "collect", False)):
+        raise TranscriptPrefixError("arguments", 1, "timestamp prefix requires offline nxos-transcript input")
+    args.transcript_timestamp_prefix = prefix or "none" if args.input_format == "nxos-transcript" else None
     duplicate_policy = getattr(args, "transcript_duplicate_policy", None)
     file_order = getattr(args, "transcript_file_order", None)
     if args.input_format == "nxos-transcript":
@@ -14290,6 +15144,8 @@ def cmd_health_check_snapshot(args: argparse.Namespace) -> int:
     """Build a Snapshot from existing files without device access."""
     try:
         _resolve_transcript_import_options(args)
+        if args.transcript_timestamp_prefix == "leading-bracket":
+            print("WARNING: leading-bracket removes arbitrary bracket content, including device output; originals are retained.", file=sys.stderr)
         workspace, output_dir = _snapshot_workspace(args)
         args.change_id = workspace.change_id
         if (
@@ -14449,7 +15305,7 @@ def cmd_health_check_snapshot(args: argparse.Namespace) -> int:
         profile_sha256 = resolved_profiles["spec"]["resolved"][
             "effective_sha256"
         ]
-        attempt_id = getattr(args, "_health_attempt_id", None) or generate_attempt_id(
+        attempt_id = getattr(args, "_health_attempt_id", None) or getattr(args, "_lab_rt_attempt_id", None) or generate_attempt_id(
             args.phase,
             workspace.timezone,
             now=started_at,
@@ -14575,6 +15431,8 @@ def cmd_health_check_snapshot(args: argparse.Namespace) -> int:
                         hosts_path=args.hosts,
                         duplicate_policy=args.transcript_duplicate_policy,
                         file_order=args.transcript_file_order,
+                        timestamp_prefix=args.transcript_timestamp_prefix,
+                        transcript_directory=output_dir / "transcripts",
                     )
                     for hostname, host_record in manifest["spec"]["hosts"].items():
                         if hostname in host_addresses:
@@ -14960,6 +15818,8 @@ def _optional_existing_file(path: str | None, *, label: str) -> str | None:
 
 
 def _resolved_credentials_path(args: argparse.Namespace) -> str | None:
+    if getattr(args, "_runtime_credentials_only", False):
+        return None
     if args.credentials:
         return _optional_existing_file(
             args.credentials,
@@ -15007,11 +15867,15 @@ def _write_health_execution_context(
         args.target_hosts = ",".join(host["hostname"] for host in selection.hosts)
         args.target_hosts_match = "exact"
         collection = {
+            **({"ssh_port": args.ssh_port} if getattr(args, "ssh_port", None) is not None else {}),
+            **{name: source_file_reference(getattr(args, name)) for name in ("ssh_known_hosts", "runtime_config") if getattr(args, name, None)},
+            **({"ssh_bastion": dict(args._ssh_bastion_record)} if getattr(args, "_ssh_bastion_record", None) else {}),
             "transport": args.transport,
             "target_hosts": sorted(parse_host_filter(args.target_hosts)),
             "target_selection": args._health_target_selection,
             "workers": args.workers,
             "show_read_timeout": args.show_read_timeout,
+            "extra_show_commands": extra_show_commands(getattr(args, "extra_show_command", None)),
             "skip_connect_check": args.skip_connect_check,
             "connect_check_timeout": args.connect_check_timeout,
             "allow_hostname_mismatch": bool(
@@ -15022,6 +15886,13 @@ def _write_health_execution_context(
         if args.hosts is not None:
             args.hosts = _optional_existing_file(args.hosts, label="inventory")
         collection = None
+    # Pin the same implicit local rule file that the link parser actually loads.
+    description_path = getattr(args, "description_rules", None)
+    if description_path is None and Path(DEFAULT_DESCRIPTION_RULES_PATH).exists():
+        description_path = DEFAULT_DESCRIPTION_RULES_PATH
+    args.description_rules = _optional_existing_file(
+        description_path, label="description rules"
+    )
     sites_path = getattr(args, "sites", None)
     if sites_path is None:
         default_sites = Path(DEFAULT_SITES_PATH)
@@ -15040,6 +15911,9 @@ def _write_health_execution_context(
             {
                 "duplicate_policy": args.transcript_duplicate_policy,
                 "file_order": args.transcript_file_order,
+                **({"timestamp_prefix": args.transcript_timestamp_prefix,
+                    "preprocessor_version": "1.0"}
+                   if args.transcript_timestamp_prefix != "none" else {}),
             }
             if not args.collect and args.input_format == "nxos-transcript"
             else None
@@ -15183,17 +16057,34 @@ def _apply_health_followup_execution_context(
     if args.sites is None:
         args._health_sites_default_disabled = True
 
+    # Link interpretation is fixed for both collected and offline follow-ups.
+    args.mappings = _inherit_context_source(
+        spec.get("mappings"),
+        getattr(args, "mappings", None),
+        label="mappings",
+        phase=phase,
+    )
+    args.description_rules = _inherit_context_source(
+        spec.get("description_rules"),
+        getattr(args, "description_rules", None),
+        label="description rules",
+        phase=phase,
+    )
+
     if args.input:
         if args.input_format is None and spec["input_mode"] == "input":
             args.input_format = spec["input_format"]
         transcript_import = spec.get("transcript_import")
         if args.input_format == "nxos-transcript" and transcript_import:
+            if transcript_import.get("preprocessor_version", "1.0") != "1.0":
+                raise HealthExecutionContextError("unsupported before transcript preprocessor version")
             for attribute, key in (
                 ("transcript_duplicate_policy", "duplicate_policy"),
                 ("transcript_file_order", "file_order"),
+                ("transcript_timestamp_prefix", "timestamp_prefix"),
             ):
                 supplied = getattr(args, attribute, None)
-                fixed = transcript_import[key]
+                fixed = transcript_import.get(key, "none")
                 if supplied is not None and supplied != fixed:
                     raise HealthExecutionContextError(
                         f"--{attribute.replace('_', '-')} does not match before"
@@ -15209,19 +16100,13 @@ def _apply_health_followup_execution_context(
         label="policy",
         phase=phase,
     )
-    args.mappings = _inherit_context_source(
-        spec.get("mappings"),
-        getattr(args, "mappings", None),
-        label="mappings",
-        phase=phase,
-    )
-    args.description_rules = _inherit_context_source(
-        spec.get("description_rules"),
-        getattr(args, "description_rules", None),
-        label="description rules",
-        phase=phase,
-    )
     collection = spec["collection"]
+    fixed_extra = collection.get("extra_show_commands", [])
+    supplied_extra = getattr(args, "extra_show_command", None)
+    if supplied_extra is not None and extra_show_commands(supplied_extra) != fixed_extra:
+        raise HealthExecutionContextError("--extra-show-command does not match before")
+    args.extra_show_command = list(fixed_extra)
+    _inherit_health_connection(args, collection)
     _inherit_health_target_selection(args, collection)
     for name in (
         "transport",
@@ -15310,7 +16195,9 @@ def _direct_health_collect(
             role_config, role_source = load_role_config(candidate)
         elif getattr(args, "roles", None):
             raise RoleResolutionError(f"roles file is missing or unsafe: {candidate}")
-    command_groups = build_role_command_groups(effective, role_config)
+    command_groups = add_extra_commands(
+        build_role_command_groups(effective, role_config), getattr(args, "extra_show_command", None)
+    )
     attempt_id = getattr(args, "_health_attempt_id", None)
     phase_root = workspace.operation_root / "health" / phase
     if phase in {"before", "rollback"} and attempt_id:
@@ -15322,6 +16209,15 @@ def _direct_health_collect(
         command_path,
         render_role_command_groups(command_groups).encode("utf-8"),
     )
+    if getattr(args, "ssh_port", None) is not None and not 1 <= args.ssh_port <= 65535:
+        raise TargetSelectionError("--ssh-port must be between 1 and 65535")
+    if getattr(args, "ssh_known_hosts", None):
+        from .utils import get_ssh_options
+        args._collection_ssh_options = dict(get_ssh_options(), ssh_strict=True, system_host_keys=False,
+                                           alt_host_keys=True, alt_key_file=args.ssh_known_hosts)
+    if getattr(args, "ssh_port", None) is not None:
+        from .utils import get_ssh_options
+        args._collection_ssh_options = dict(getattr(args, "_collection_ssh_options", get_ssh_options()), port=args.ssh_port)
     collect_args = argparse.Namespace(
         command="collect",
         hosts=args.hosts,
@@ -15354,6 +16250,33 @@ def _direct_health_collect(
         show_only=False,
         run_config_only=False,
     )
+    from .lab_route_rt_evidence import HOSTS as rt_hosts, enabled as rt_enabled
+    if rt_enabled(workspace.change_id, resolved_profiles) or getattr(args, "_ds07_rt_evidence", False):
+        if not attempt_id:
+            attempt_id = generate_attempt_id(phase, workspace.timezone)
+            args._lab_rt_attempt_id = attempt_id
+        collect_args._lab_rt_hosts = rt_hosts
+        collect_args._lab_rt_collection = f"{workspace.change_id}-{attempt_id}"
+    collect_args._route_leak_details = any(
+        check.get("id") == "route_leak_collection_complete"
+        for check in effective["spec"].get("checks", [])
+    )
+    from .desired_route_forwarding import operation_collection_commands
+    collect_args._fixed_route_commands = operation_collection_commands(
+        workspace, phase, origin=getattr(args, "_desired_contract_origin", None)
+    )
+    if phase == "before" and getattr(args, "_before_forwarding_commands", None):
+        collect_args._fixed_route_commands = args._before_forwarding_commands
+        atomic_write_bytes(workspace.operation_root, phase_root / "route-leak-forwarding-request.json",
+            (json.dumps(args._before_forwarding_request, sort_keys=True, indent=2) + "\n").encode())
+    from .lab_acceptance_policy import extend_collection
+    extend_collection(collect_args, workspace, resolved_profiles, phase)
+    if collect_args._fixed_route_commands:
+        atomic_write_bytes(workspace.operation_root, phase_root / "route-leak-forwarding-commands.json",
+            (json.dumps(collect_args._fixed_route_commands, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode())
+    for attribute in ("_ssh_bastion_session", "_ssh_bastion_record", "_collection_checkpoint", "_collection_ssh_options", "_runtime_credentials_only", "_resolved_runtime_config", "runtime_config", "_reservation_capability", "work_lease"):
+        if hasattr(args, attribute):
+            setattr(collect_args, attribute, getattr(args, attribute))
     started_at = now_in_timezone(workspace.timezone)
     args._health_collection_started_at = started_at
     collection_phase = f"{phase}_collect"
@@ -15415,10 +16338,13 @@ def _direct_health_collect(
             collect_logger = setup_logging(collect_args.log_file, collect_args.verbose)
             collect_logger.info("Pinned target selection: %s; hosts=%s",
                                 getattr(args, "_health_target_selection", None), args.target_hosts)
-            run_collect(
+            args._collection_result = run_collect(
                 collect_args,
                 collect_logger,
             )
+            from . import lab_po149
+            if lab_po149.enabled(workspace.change_id, resolved_profiles, phase):
+                lab_po149.collect(collect_args, collect_logger, phase_root, run_collect)
             completed_at = now_in_timezone(workspace.timezone)
             args._health_collection_completed_at = completed_at
             transition_phase(
@@ -15467,6 +16393,22 @@ def _direct_health_collect(
     return raw_dir
 
 
+def _inherit_health_connection(args, collection):
+    saved_port = collection.get("ssh_port")
+    supplied_port = getattr(args, "ssh_port", None)
+    if saved_port is not None:
+        if supplied_port is not None and supplied_port != saved_port:
+            raise HealthExecutionContextError("SSH port differs from before")
+        args.ssh_port = saved_port
+    for name in ("ssh_known_hosts", "runtime_config"):
+        reference = collection.get(name)
+        if reference:
+            setattr(args, name, verify_source_file(reference, getattr(args, name, None), label=name))
+    if getattr(args, "runtime_config", None):
+        from .runtime_config import load_runtime_config
+        args._resolved_runtime_config = load_runtime_config(args.runtime_config)
+
+
 def _validate_before_retry_context(args: argparse.Namespace, workspace) -> None:
     context = load_health_execution_context(workspace.operation_root)
     if context is None:
@@ -15482,6 +16424,14 @@ def _validate_before_retry_context(args: argparse.Namespace, workspace) -> None:
         raise HealthExecutionContextError(
             "before retry input mode does not match the fixed before context"
         )
+    if not args.collect:
+        fixed_transcript = spec.get("transcript_import") or {}
+        fixed_prefix = fixed_transcript.get("timestamp_prefix", "none")
+        requested_prefix = getattr(args, "transcript_timestamp_prefix", None) or "none"
+        if fixed_prefix != requested_prefix or fixed_transcript.get("preprocessor_version", "1.0") != "1.0":
+            raise HealthExecutionContextError(
+                "before retry transcript timestamp prefix does not match the fixed before context"
+            )
     if spec["inventory"] is not None:
         args.hosts = verify_source_file(
             spec["inventory"],
@@ -15493,6 +16443,7 @@ def _validate_before_retry_context(args: argparse.Namespace, workspace) -> None:
             "inventory was not fixed by the original before"
         )
     if args.collect:
+        _inherit_health_connection(args, spec["collection"])
         if spec["policy"] is not None:
             args.policy = verify_source_file(
                 spec["policy"],
@@ -15953,10 +16904,13 @@ def _copy_attempt_artifacts(
     excluded: set[str],
 ) -> None:
     """Publish immutable attempt files to compatibility paths atomically."""
+    from .overlay_health_retry import _publication_path
+
     for child in source.iterdir():
         if child.name in excluded:
             continue
         destination = destination_root / child.name
+        _publication_path(workspace.operation_root, destination)
         if child.name == "route-diff-attempts":
             # The immutable report attempt is already retained below the operation.
             continue
@@ -15967,6 +16921,8 @@ def _copy_attempt_artifacts(
                 workspace.operation_root, destination, child.resolve(strict=True)
             )
             continue
+        if child.is_symlink():
+            raise OperationStateError("公開する成果物に未対応の symbolic link があります。")
         if child.is_dir():
             staged = (
                 destination_root
@@ -15975,7 +16931,9 @@ def _copy_attempt_artifacts(
             if staged.exists():
                 shutil.rmtree(staged)
             shutil.copytree(child, staged)
-            if destination.exists():
+            if destination.is_symlink():
+                destination.unlink()
+            elif destination.exists():
                 shutil.rmtree(destination)
             staged.replace(destination)
         elif child.is_file() and not child.is_symlink():
@@ -16209,6 +17167,14 @@ def _fail_rollback_attempt(
     attempt: dict[str, Any],
     exc: BaseException,
 ) -> None:
+    retained = Path(attempt["artifact_dir"]) / "result.json"
+    if retained.is_file() and json.loads(retained.read_bytes()).get("status") == "COMPLETED":
+        # Collection/verification evidence remains immutable after completion.
+        # Publication failure is a separate event, not a failed recollection.
+        atomic_write_bytes(workspace.operation_root, retained.with_name("publication-failure.json"),
+            json.dumps(dict(status="FAILED", code=str(getattr(exc, "code", type(exc).__name__)),
+                at=now_in_timezone(workspace.timezone).isoformat()), sort_keys=True).encode())
+        return
     attempt.update(
         {
             "status": "FAILED",
@@ -16317,6 +17283,7 @@ def _publish_rollback_attempt(
 def _verify_and_publish_rollback_attempt(
     workspace,
     rollback_attempt: dict[str, Any],
+    *, probe_runner=None, checkpoint=lambda: None,
 ) -> tuple[dict[str, Any], Path, Path]:
     attempt_id = rollback_attempt["attempt_id"]
     attempt_dir = Path(rollback_attempt["artifact_dir"])
@@ -16360,6 +17327,10 @@ def _verify_and_publish_rollback_attempt(
             workspace,
             "approved-rollback-verify",
         ) as lock:
+            if probe_runner is not None:
+                from .desired_route_communication import record_operation
+                record_operation(workspace, attempt_dir / "snapshot.json", run=probe_runner,
+                    checkpoint=checkpoint, lock=lock)
             verification = verify_approved_rollback(
                 workspace,
                 rollback_snapshot_path=attempt_dir / "snapshot.json",
@@ -16372,36 +17343,43 @@ def _verify_and_publish_rollback_attempt(
                 lock=lock,
                 now=lambda: now_in_timezone(workspace.timezone),
             )
-    _publish_rollback_attempt(
-        workspace,
-        rollback_attempt,
-        report_dir=report_dir,
-        verification_dir=verification_dir,
-        verification=verification,
-    )
-    verified = (
-        verification["status"]["result"]
-        == "ROLLED_BACK_AND_VERIFIED"
-    )
-    with OperationLock(
-        workspace,
-        "rollback-health-workflow",
-    ) as lock:
-        transition_workflow(
-            workspace,
-            (
-                "rolled_back_and_verified"
-                if verified
-                else "rollback_health_failed"
-            ),
-            lock=lock,
-            reason=(
-                "rollback_health_retry_verified"
-                if verified
-                else "rollback_health_attempt_failed"
-            ),
-            now=now_in_timezone(workspace.timezone),
-        )
+    from .rollback_publication import publishing
+    with OperationLock(workspace, "rollback-health-publication") as lock:
+        with publishing(workspace, attempt_dir, report_dir, verification_dir):
+            _publish_rollback_attempt(
+                workspace,
+                rollback_attempt,
+                report_dir=report_dir,
+                verification_dir=verification_dir,
+                verification=verification,
+            )
+            verified = (
+                verification["status"]["result"]
+                == "ROLLED_BACK_AND_VERIFIED"
+            )
+            plan_path = workspace.operation_root / "plan/execution-plan.json"
+            desired_plan = json.loads(plan_path.read_text()) if plan_path.is_file() else {}
+            if desired_plan.get("artifacts", {}).get("desired_candidate"):
+                from .desired_result import verify as verify_desired
+                desired_report = verify_desired(workspace, desired_plan,
+                    workspace.operation_root / "health/rollback/snapshot.json", lock=lock)
+                if desired_report["result"] != "PASS" and verified:
+                    raise QualificationError("希望状態の切り戻し構成照合が完了していません。")
+            transition_workflow(
+                workspace,
+                (
+                    "rolled_back_and_verified"
+                    if verified
+                    else "rollback_health_failed"
+                ),
+                lock=lock,
+                reason=(
+                    "rollback_health_retry_verified"
+                    if verified
+                    else "rollback_health_attempt_failed"
+                ),
+                now=now_in_timezone(workspace.timezone),
+            )
     return (
         verification,
         verification_dir / "verification.json",
@@ -16411,8 +17389,38 @@ def _verify_and_publish_rollback_attempt(
 
 def cmd_health_check_phase(args: argparse.Namespace) -> int:
     """Run before/after/rollback using input or the shared collect runner."""
+    if getattr(args, "lab_endpoint_context", None):
+        from .lab_route_probe_cli import collect_health
+        return collect_health(args, cmd_health_check_phase)
     phase = args.health_check_command
     args.phase = phase
+    request_path = getattr(args, "forwarding_request", None)
+    if request_path:
+        from .desired_cli import read as read_desired_input
+        from .desired_route_request import before_commands
+        if phase != "before" or not args.collect or args.input:
+            raise OperationStateError("--forwarding-request requires health-check before --collect")
+        try:
+            request = yaml.safe_load(read_desired_input(request_path))
+            args._before_forwarding_commands = before_commands(request)
+            args._before_forwarding_request = request
+        except (ValueError, OSError, yaml.YAMLError) as exc:
+            raise OperationStateError("転送確認要求のファイル・形式・宛先を確認してください。") from exc
+    if phase == "after" and args.change_id and not getattr(args, "_desired_staged", False):
+        desired_workspace = open_operation_workspace(args.operations_root, args.change_id)
+        if (desired_workspace.operation_root / "plan/desired_candidate.json").is_file():
+            args.retry = True
+    if phase == "after" and getattr(args, "retry", False):
+        from .overlay_health_retry import execute
+        if not args.change_id:
+            raise OperationStateError("health-check after --retry requires --change-id")
+        workspace = open_operation_workspace(args.operations_root, args.change_id)
+        _apply_health_followup_execution_context(args, workspace)
+        from .collection_hook import capture, publish
+        catalog = capture(args)
+        result = execute(workspace, args)
+        publish(catalog, workspace, "after")
+        return result
     active_change_inherited = False
     logging_time_range = _logging_time_range_from_args(args)
     if phase != "before" and logging_time_range is not None:
@@ -16470,6 +17478,25 @@ def cmd_health_check_phase(args: argparse.Namespace) -> int:
     if args.input and getattr(args, "target_hosts_match", None) is not None:
         raise TargetSelectionError("--target-hosts-match requires direct collection")
     _resolve_transcript_import_options(args)
+    from .collection_hook import capture as capture_catalog
+    catalog_context = capture_catalog(args)
+    workspace = _snapshot_workspace(args)[0] if phase == "before" else open_operation_workspace(args.operations_root, args.change_id)
+    if phase == "before":
+        args.change_id = workspace.change_id
+    from .ssh_bastion_cli import health_configured
+    with health_configured(args, workspace):
+        if phase == "rollback" and args.collect and (workspace.operation_root / "plan/desired_candidate.json").is_file():
+            from .desired_result import _document
+            candidate = _document(workspace.operation_root.resolve(), "plan/desired_candidate.json")
+            if any(c["kind"] == "route_leaks" for c in candidate["changes"]):
+                from .desired_route_rollback_convergence import collect_until_stable
+                return collect_until_stable(workspace, args,
+                    lambda run: _execute_health_phase(run, phase, logging_time_range, catalog_context))
+        return _execute_health_phase(args, phase, logging_time_range, catalog_context)
+
+
+def _execute_health_phase(args, phase, logging_time_range, catalog_context):
+    from .collection_hook import publish as publish_catalog
     before_attempt = None
     rollback_attempt = None
     if phase == "before":
@@ -16647,6 +17674,8 @@ def cmd_health_check_phase(args: argparse.Namespace) -> int:
             ) = _verify_and_publish_rollback_attempt(
                 workspace,
                 rollback_attempt,
+                probe_runner=getattr(args, "_route_communication_runner", None),
+                checkpoint=getattr(args, "_collection_checkpoint", lambda: None),
             )
         except (Exception, SystemExit) as exc:
             _fail_rollback_attempt(workspace, rollback_attempt, exc)
@@ -16703,6 +17732,7 @@ def cmd_health_check_phase(args: argparse.Namespace) -> int:
                 now=completed_at,
             )
     publish_latest_operation_link(workspace)
+    publish_catalog(catalog_context, workspace, phase)
     return result
 
 
@@ -17030,6 +18060,10 @@ def cmd_overlay_check_discover(args: argparse.Namespace) -> None:
 def cmd_overlay_check_evaluate(args: argparse.Namespace) -> int:
     """Evaluate an expected or discovered ChangeSet against offline Snapshots."""
     try:
+        if getattr(args, "standalone", False):
+            from .overlay_diagnostics import standalone
+            _, status = standalone(args)
+            return status
         requested_change_id = getattr(args, "change_id", None)
         if requested_change_id:
             workspace = open_operation_workspace(
@@ -17091,8 +18125,23 @@ def cmd_overlay_check_evaluate(args: argparse.Namespace) -> int:
                 if declared_change_set.is_file()
                 else discovered_change_set
             )
-        change_set = load_overlay_change_set(change_set_path).document
-        if change_set["metadata"]["change_id"] != workspace.change_id:
+        desired_candidate = None
+        desired_path = workspace.operation_root / "plan/desired_candidate.json"
+        residual_fixture = workspace.operation_root / "lab-stage/residual-fixture.json"
+        if residual_fixture.is_file():
+            if args.change_set or desired_path.is_file():
+                raise OverlayEvaluationError("残存基盤の撤去では固定した撤去計画を指定してください。")
+            change_set_path = residual_fixture
+            change_set = None
+        elif desired_path.is_file():
+            if args.change_set:
+                raise OverlayEvaluationError("希望状態の計画では固定候補を照合します。別の --change-set で置き換えられません。")
+            desired_candidate = json.loads(desired_path.read_text(encoding="utf-8"))
+            change_set_path = desired_path
+            change_set = None
+        else:
+            change_set = load_overlay_change_set(change_set_path).document
+        if change_set is not None and change_set["metadata"]["change_id"] != workspace.change_id:
             raise OverlayEvaluationError(
                 "ChangeSet change_id does not match operation change_id"
             )
@@ -17220,13 +18269,32 @@ def cmd_overlay_check_evaluate(args: argparse.Namespace) -> int:
             )
             try:
                 completed_at = now_in_timezone(workspace.timezone)
-                result = evaluate_overlay_change(
-                    before,
-                    after,
-                    change_set,
-                    started_at=started_at,
-                    completed_at=completed_at,
-                )
+                if residual_fixture.is_file():
+                    from .lab_fixture_residual import evaluate as evaluate_residual
+                    result = evaluate_residual(workspace, before, after, before_path, after_path, started_at, completed_at)
+                elif desired_candidate is not None:
+                    from .desired_health import evaluate as evaluate_desired
+                    from .desired_result import pinned_configuration_contract, staged_configuration_contract, pinned_forwarding_verification
+                    from .lab_route_coverage import phase_candidate
+                    origin = getattr(args, "_desired_contract_origin", None)
+                    fixed_contract = (
+                        staged_configuration_contract(origin[0], workspace, desired_candidate, lock=origin[1])
+                        if origin is not None else pinned_configuration_contract(workspace, desired_candidate)
+                    )
+                    result = evaluate_desired(phase_candidate(origin[0] if origin is not None else workspace, desired_candidate), before, after,
+                        before_path=before_path, after_path=after_path,
+                        started_at=started_at, completed_at=completed_at,
+                        configuration_contract=fixed_contract,
+                        forwarding_verification=pinned_forwarding_verification(
+                            origin[0] if origin is not None else workspace, desired_candidate))
+                else:
+                    result = evaluate_overlay_change(
+                        before,
+                        after,
+                        change_set,
+                        started_at=started_at,
+                        completed_at=completed_at,
+                    )
                 atomic_write_json(
                     workspace.operation_root,
                     output_json,
@@ -17357,6 +18425,8 @@ def cmd_overlay_check_evaluate(args: argparse.Namespace) -> int:
 
 def cmd_overlay_check_converge(args: argparse.Namespace) -> int:
     """Assess an ordered set of saved Overlay health attempts."""
+    from .project import ProjectError
+
     try:
         results = []
         change_id = None
@@ -17371,9 +18441,9 @@ def cmd_overlay_check_converge(args: argparse.Namespace) -> int:
                     "convergence result change_id mismatch"
                 )
             results.append(document)
-        workspace = open_operation_workspace(
-            args.operations_root,
-            change_id,
+        explicit_output = getattr(args, "output", None)
+        workspace = None if explicit_output else open_operation_workspace(
+            args.operations_root, change_id,
         )
         assessment = assess_overlay_convergence(
             results,
@@ -17387,17 +18457,17 @@ def cmd_overlay_check_converge(args: argparse.Namespace) -> int:
             strict=True,
         ):
             record["source_file"] = str(Path(source))
-        output_path = workspace.operation_root / "overlay" / "convergence.json"
+        output_path = Path(explicit_output) if explicit_output else workspace.operation_root / "overlay" / "convergence.json"
         if output_path.exists():
             raise OperationStateError(
                 f"convergence artifact already exists: {output_path}"
             )
-        atomic_write_json(
-            workspace.operation_root,
-            output_path,
-            assessment,
-            kind="OverlayConvergenceResult",
-        )
+        if explicit_output:
+            from .inventory_export import write_export
+            validate_document(assessment, kind="OverlayConvergenceResult")
+            write_export(output_path, (json.dumps(assessment, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode())
+        else:
+            atomic_write_json(workspace.operation_root, output_path, assessment, kind="OverlayConvergenceResult")
         print("=== OVERLAY CONVERGENCE ===")
         print(f"Change ID  : {change_id}")
         print(f"Attempts   : {len(results)}")
@@ -17408,6 +18478,7 @@ def cmd_overlay_check_converge(args: argparse.Namespace) -> int:
     except (
         OverlayEvaluationError,
         OperationError,
+        ProjectError,
         ValueError,
         OSError,
     ) as exc:
@@ -17495,7 +18566,11 @@ def build_parser() -> argparse.ArgumentParser:
     default_topology_dir = get_topology_dir("output")
 
     parser = argparse.ArgumentParser(
-        description = "Collect LLDP and running-config, normalize links, generate containerlab, Mermaid, Terraform, and VNI outputs, and push config to devices"
+        description=(
+            "Collect device configurations and operational data, check network health, "
+            "compare routes, visualize topology, and manage Cisco NX-OS overlay changes "
+            "via CLI or web UI."
+        )
     )
     parser.add_argument(
         "--version",
@@ -17507,6 +18582,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .route_diff.cli import add_parser as add_route_diff_parser
     add_route_diff_parser(subparsers)
+
+    from .runtime_cli import add_parser as add_runtime_parser
+    add_runtime_parser(subparsers)
+    from .webui.cli import add_parser as add_webui_parser
+    add_webui_parser(subparsers)
+    from .physical_inventory import add_parser as add_physical_inventory_parser
+    add_physical_inventory_parser(subparsers)
+    from .project_cli import add_parser as add_project_parser
+    from .clab_server_cli import add_parser as add_clab_server_parser
+    add_clab_server_parser(subparsers)
+    add_project_parser(subparsers)
+    from .collection_cli import add_parser as add_collection_parser
+    add_collection_parser(subparsers)
+    from .collection_export import add_parser as add_collection_export_parser
+    add_collection_export_parser(subparsers)
 
     p_operation = subparsers.add_parser(
         "operation",
@@ -17581,6 +18671,14 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Operation root directory (default: {DEFAULT_OPERATIONS_ROOT})",
     )
     p_operation_restore.set_defaults(func=cmd_operation_restore)
+    from .operation_retention import run_cli as run_retention
+    p_retention = operation_subparsers.add_parser("retention", help="Preview portable retention policy; optionally apply enabled rules")
+    p_retention.add_argument("--operations-root", default=DEFAULT_OPERATIONS_ROOT)
+    retention_action = p_retention.add_mutually_exclusive_group()
+    retention_action.add_argument("--apply", action="store_true", help="Apply enabled rules from retention-policy.yaml once")
+    retention_action.add_argument("--acknowledge-pending", metavar="CONFIRMATION", help="Acknowledge a reviewed interrupted retention intent; do not modify evidence")
+    p_retention.add_argument("--reason", default="", help="Required reason when acknowledging an interrupted retention intent")
+    p_retention.set_defaults(func=run_retention)
     p_operation_archive = operation_subparsers.add_parser(
         "archive",
         help="Manually archive eligible terminal operation directories",
@@ -17637,6 +18735,35 @@ def build_parser() -> argparse.ArgumentParser:
         dest="overlay_change_command",
         required=True,
     )
+    p_complete=overlay_change_subparsers.add_parser("complete-without-save",help="Close verified apply without saving startup-config")
+    p_complete.add_argument("--change-id",required=True)
+    p_complete.add_argument("--operations-root",default=DEFAULT_OPERATIONS_ROOT)
+    p_complete.add_argument("--confirm-change-id",required=True)
+    p_complete.add_argument("--reason",required=True)
+    p_complete.add_argument("--work-lease")
+    p_complete.set_defaults(func=cmd_overlay_complete)
+    for command in ("start-work", "finish-work"):
+        work_parser = overlay_change_subparsers.add_parser(command, help="Hold/release cooperative device exclusion across before/apply/after/save")
+        work_parser.add_argument("--work-lease", required=True, help="Private 0600 lease file (contains a token; do not share)")
+        if command == "start-work":
+            work_parser.add_argument("--change-id", required=True)
+            work_parser.add_argument("--operations-root", default=DEFAULT_OPERATIONS_ROOT)
+            work_parser.add_argument("--runtime-config")
+            work_parser.add_argument("--hosts", default="hosts.yaml")
+        work_parser.set_defaults(func=cmd_overlay_work)
+    for command in ("approve-preparation", "verify-preparation"):
+        advance_parser = overlay_change_subparsers.add_parser(command, help="Approve saved intent or verify a new before plan without device access")
+        advance_parser.add_argument("--change-id", required=True)
+        advance_parser.add_argument("--operations-root", default=DEFAULT_OPERATIONS_ROOT)
+        if command == "approve-preparation":
+            advance_parser.add_argument("--preparation-baseline", required=True)
+            expiry = advance_parser.add_mutually_exclusive_group()
+            expiry.add_argument("--approval-hours", type=int, choices=range(1,721))
+            expiry.add_argument("--approval-expires-at", help="Approval expiry RFC3339 with UTC offset (default: 7 days, maximum: 30 days)")
+        else:
+            advance_parser.add_argument("--advance-approval", required=True)
+        advance_parser.add_argument("--work-lease", help="Optional private filesystem work lease")
+        advance_parser.set_defaults(func=cmd_overlay_advance_approval)
     p_overlay_plan = overlay_change_subparsers.add_parser(
         "plan",
         help="Generate PLAN_ONLY forward and rollback artifacts",
@@ -17661,7 +18788,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--inventory",
         "--hosts",
         dest="hosts",
-        help="Inventory to pin for APPLY_VERIFIED execution",
+        help="Inventory to pin for approval and execution, including acknowledged unverified models",
     )
     p_overlay_plan.add_argument(
         "--capability-registry",
@@ -17671,6 +18798,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--operations-root",
         default=DEFAULT_OPERATIONS_ROOT,
     )
+    p_overlay_plan.add_argument("--acknowledge-before-fail", action="store_true", help="Explicitly acknowledge a FAIL before for planning only; requires --before-fail-reason")
+    p_overlay_plan.add_argument("--before-fail-reason", help="Reason for using the failed before (1-1000 characters; no secrets)")
+    p_overlay_plan.add_argument("--preparation-baseline", help="Pinned preparation-baseline.json; requires a new before and records input/config differences for approval")
     p_overlay_plan.set_defaults(func=cmd_overlay_change_plan)
     p_overlay_prepare_plan = overlay_change_subparsers.add_parser(
         "prepare-plan",
@@ -17690,6 +18820,7 @@ def build_parser() -> argparse.ArgumentParser:
     reference_group = p_overlay_prepare_plan.add_mutually_exclusive_group(
         required=True
     )
+    reference_group.add_argument("--reference-input", help="Pinned OverlayPreparationInput JSON; preparation only, fresh before required")
     reference_group.add_argument(
         "--reference-state",
         choices=["latest-known-good"],
@@ -17761,12 +18892,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="Additional approved artifact as NAME=PATH (repeatable)",
     )
-    p_overlay_approve.add_argument(
-        "--approval-hours",
-        type=int,
-        default=24,
-        help="Approval validity in hours, 1-24 (default: 24)",
-    )
+    approval_expiry = p_overlay_approve.add_mutually_exclusive_group()
+    approval_expiry.add_argument("--approval-hours", type=int, help="Approval validity in hours, 1-720 (default: 168)")
+    approval_expiry.add_argument("--approval-expires-at", help="Approval expiry RFC3339 with UTC offset, maximum 30 days")
     p_overlay_approve.add_argument(
         "--max-devices",
         type=int,
@@ -17795,10 +18923,16 @@ def build_parser() -> argparse.ArgumentParser:
         default="manual",
         help="Rollback policy (initial implementation: manual)",
     )
+    p_overlay_approve.add_argument("--work-lease", help="Retain existing work exclusion when approving a revised plan")
     p_overlay_approve.set_defaults(func=cmd_overlay_change_approve)
+    recovery = overlay_change_subparsers.add_parser("approve-rollback", help="Interactively renew rollback-only approval")
+    recovery.add_argument("--change-id", required=True)
+    recovery.add_argument("--operations-root", default=DEFAULT_OPERATIONS_ROOT)
+    recovery.add_argument("--approval-hours", type=int, choices=range(1, 25), default=1)
+    recovery.set_defaults(func=cmd_overlay_change_approve_rollback)
     p_overlay_apply = overlay_change_subparsers.add_parser(
         "apply",
-        help="Apply an approved APPLY_VERIFIED plan serially",
+        help="Apply an approved plan serially with capability acknowledgement checks",
         description=(
             "Revalidate approval, plan, rollback, inventory, config hashes, "
             "and live running config before serial managed apply."
@@ -17941,6 +19075,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--operations-root", default=DEFAULT_OPERATIONS_ROOT
     )
     p_overlay_rollback.set_defaults(func=cmd_overlay_change_rollback)
+    from .ssh_bastion_cli import add_arguments as add_managed_bastion_arguments
+    p_overlay_apply.add_argument("--lab-endpoint-context", help="Recheck approved lab endpoint bindings before apply")
+    for managed_route_parser in (p_overlay_apply, p_overlay_rollback, p_overlay_save, p_overlay_rollback_save):
+        add_managed_bastion_arguments(managed_route_parser)
+        managed_route_parser.add_argument("--runtime-config", help="Shared device locks; defaults to CWD/.lock when present")
+        managed_route_parser.add_argument("--work-lease", help="Private work lease acquired with overlay-change start-work")
     p_overlay_qualify_approve = overlay_change_subparsers.add_parser(
         "qualify-approve",
         help=(
@@ -18144,6 +19284,10 @@ def build_parser() -> argparse.ArgumentParser:
         func=cmd_overlay_change_qualify_save_baseline
     )
 
+    from .ssh_bastion_cli import add_arguments as add_qualification_bastion_arguments
+    for qualification_parser in (p_overlay_qualify, p_overlay_qualify_rollback, p_overlay_qualify_save):
+        add_qualification_bastion_arguments(qualification_parser)
+
     p_health_check = subparsers.add_parser(
         "health-check",
         help="Build and evaluate reusable health snapshots",
@@ -18152,6 +19296,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="health_check_command",
         required=True,
     )
+    from .health_batch import register as register_health_batch
+    register_health_batch(health_check_subparsers)
     for phase_name in ("before", "after", "rollback"):
         phase_parser = health_check_subparsers.add_parser(
             phase_name,
@@ -18179,6 +19325,11 @@ def build_parser() -> argparse.ArgumentParser:
                 "format from an offline before; automatic detection is not "
                 "used"
             ),
+        )
+        phase_parser.add_argument(
+            "--transcript-timestamp-prefix",
+            choices=["none", "teraterm-default", "leading-bracket"],
+            help="Offline transcript prefix removal (default: none; after/rollback inherit before)",
         )
         phase_parser.add_argument(
             "--transcript-duplicate-policy",
@@ -18262,7 +19413,12 @@ def build_parser() -> argparse.ArgumentParser:
                 "inherit and hash-verify the before source"
             ),
         )
+        if phase_name in {"after", "rollback"}:
+            phase_parser.add_argument("--lab-endpoint-context", help="Run the approved lab communication probes during a direct collection under the work lease")
+        if phase_name == "after":
+            phase_parser.add_argument("--retry", action="store_true", help="Recollect managed After in a retained attempt and reevaluate Overlay; never resend configuration")
         if phase_name == "before":
+            phase_parser.add_argument("--forwarding-request", help="Collect FIB and adjacency on the hosts and address families in a RouteLeakForwardingRequest")
             phase_parser.add_argument(
                 "--revision-reason",
                 help=(
@@ -18282,6 +19438,11 @@ def build_parser() -> argparse.ArgumentParser:
             ),
         )
         phase_parser.add_argument("--policy", help="Collection policy YAML")
+        phase_parser.add_argument("--extra-show-command", action="append", help="Additional read-only show command, optionally prefixed with [nxos:ROLE] (repeatable, max 50); after/rollback inherit before")
+        phase_parser.add_argument("--runtime-config", help="Shared device lock settings; otherwise use CWD/.lock if present")
+        phase_parser.add_argument("--work-lease", help="Private work lease for a continuous Overlay change")
+        phase_parser.add_argument("--ssh-known-hosts", help="Verified OpenSSH known_hosts file; enables strict SSH host key validation")
+        phase_parser.add_argument("--ssh-port", type=int, help="SSH port; defaults to the existing SSH environment settings")
         phase_parser.add_argument(
             "-u", "--user", "--username", dest="username"
         )
@@ -18317,6 +19478,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--show-read-timeout",
             type=int,
             default=None if phase_name in {"after", "rollback"} else 120,
+            help="Command read timeout in seconds (default: 120; reserved CLI cap: 300; Web cancellation cap: 120)",
         )
         phase_parser.add_argument(
             "--skip-connect-check",
@@ -18357,6 +19519,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--timezone",
             help="IANA timezone (default: ALRED_TIMEZONE or Asia/Tokyo)",
         )
+        from .ssh_bastion_cli import add_arguments as add_health_bastion_arguments
+        add_health_bastion_arguments(phase_parser)
         phase_parser.set_defaults(func=cmd_health_check_phase)
     p_health_snapshot = health_check_subparsers.add_parser(
         "snapshot",
@@ -18373,6 +19537,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["alred-collect", "nxos-transcript"],
         required=True,
         help="Explicit input adapter; automatic detection is not used",
+    )
+    p_health_snapshot.add_argument(
+        "--transcript-timestamp-prefix",
+        choices=["none", "teraterm-default", "leading-bracket"],
+        help="Offline transcript prefix removal (default: none; after/rollback inherit before)",
     )
     p_health_snapshot.add_argument(
         "--transcript-duplicate-policy",
@@ -18567,6 +19736,10 @@ def build_parser() -> argparse.ArgumentParser:
             "original UNKNOWN may reconcile rollback_required"
         ),
     )
+    p_overlay_evaluate.add_argument(
+        "--standalone", action="store_true",
+        help="Evaluate saved before/after in a new empty operations root; discover changes when --change-set is omitted",
+    )
     p_overlay_evaluate.set_defaults(func=cmd_overlay_check_evaluate)
     p_overlay_converge = overlay_check_subparsers.add_parser(
         "converge",
@@ -18586,6 +19759,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_overlay_converge.add_argument(
         "--operations-root",
         default=DEFAULT_OPERATIONS_ROOT,
+    )
+    p_overlay_converge.add_argument(
+        "--output", help="Write a new convergence JSON without modifying an operation (existing files are refused)",
     )
     p_overlay_converge.set_defaults(func=cmd_overlay_check_converge)
 
@@ -18613,6 +19789,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--collection-manifest",
         help="Explicit Collection Manifest; requires --input",
     )
+    evidence_source_group.add_argument("--latest-saved", action="store_true", help="Use fixed latest per-device Project catalog data")
+    evidence_source_group.add_argument("--source-snapshot", help="Use a fixed EvidenceCatalogInput JSON")
+    p_evidence_create.add_argument("--include-dci-boundaries", action="store_true", help="Include verified unmanaged PE and closed-service references for fully selected Project DCI domains")
+    p_evidence_create.add_argument("--project-dir", help="Project containing the shared collection catalog")
+    p_evidence_create.add_argument("--target-hosts", nargs="+", help="Select catalog hostnames")
+    p_evidence_create.add_argument("--target-hosts-match", choices=["exact", "contains"], default=None)
+    p_evidence_create.add_argument("--at-or-before", help="Select catalog records at or before this timezone-aware ISO time")
     p_evidence_create.add_argument(
         "--input",
         help="Raw collection root used with --collection-manifest",
@@ -19050,11 +20233,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_sample.add_argument("--verbose", action="store_true", help="Verbose logging")
     p_sample.set_defaults(func=cmd_generate_sample_config)
 
+    from .ssh_bastion_cli import add_arguments as add_bastion_arguments
+
     def add_collect_common_arguments(
         p: argparse.ArgumentParser,
         require_show_commands_file: bool = False,
         default_transport: str = "auto",
     ) -> None:
+        add_bastion_arguments(p)
+        p.add_argument("--runtime-config", help="Shared device lock settings; otherwise use CWD/.lock if present")
         p.add_argument("-i", "--inventory", "--hosts", dest="hosts", help=f"Input hosts.yaml (default: ./{DEFAULT_HOSTS_PATH})")
         p.add_argument("--policy", help="Policy YAML path")
         p.add_argument(
@@ -19317,6 +20504,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check_logging.add_argument("-i", "--inventory", "--hosts", dest="hosts", help=f"Input hosts.yaml (default: ./{DEFAULT_HOSTS_PATH})")
     p_check_logging.add_argument("--policy", help="Policy YAML path")
+    p_check_logging.add_argument("--runtime-config", help="Shared device lock settings; otherwise use CWD/.lock if present")
     p_check_logging.add_argument("-u", "--user", "--username", dest="username", help="SSH username")
     p_check_logging.add_argument("--password", help="SSH password")
     p_check_logging.add_argument("-k", "--ask-pass", action="store_true", help="Prompt for SSH password at runtime")
@@ -19351,6 +20539,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Raw root directory for raw input lookup and report output",
     )
     p_check_logging.add_argument("--workers", type=int, default=5, help="Number of parallel device checks")
+    p_check_logging.add_argument("--reference-time", help="Fixed timezone-aware ISO8601 time for saved-log analysis; defaults to command start")
     p_check_logging.add_argument(
         "--no-collect-raw-check",
         action="store_true",
@@ -19401,6 +20590,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check_logging.add_argument("--verbose", action="store_true", help="Verbose logging")
     p_check_logging.set_defaults(func=cmd_check_logging)
+    add_bastion_arguments(p_check_logging)
 
     p_check_clab_startup = subparsers.add_parser(
         "check-clab-startup-config",
@@ -19475,6 +20665,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_check_clab_startup.add_argument("--verbose", action="store_true", help="Verbose logging")
     p_check_clab_startup.set_defaults(func=cmd_check_clab_startup_config)
+    add_bastion_arguments(p_check_clab_startup)
 
     p_clab_set = subparsers.add_parser(
         "clab-set-cmds",
@@ -19617,6 +20808,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_clab_set.set_defaults(func=cmd_clab_set_cmds)
 
     def add_push_target_arguments(p: argparse.ArgumentParser) -> None:
+        if p.prog.split()[-1] != "clab-apply-config":
+            p.add_argument("--runtime-config", help="Shared device lock settings; otherwise use CWD/.lock if present")
         p.add_argument("-i", "--inventory", "--hosts", dest="hosts", help=f"Input hosts.yaml (default: ./{DEFAULT_HOSTS_PATH})")
         p.add_argument("--policy", help="Policy YAML path")
         p.add_argument(
@@ -19742,6 +20935,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_push.add_argument("--log-file", default=f"{default_log_dir}/push-config.log", help="Log file path")
     p_push.add_argument("--verbose", action="store_true", help="Verbose logging")
+    add_bastion_arguments(p_push)
     p_push.set_defaults(func=cmd_push_config)
 
     p_push_dir = subparsers.add_parser(
@@ -19759,6 +20953,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Deprecated: continue after detected CLI errors and disable save eligibility",
     )
+    p_push_dir.add_argument("--location-plan", help="Generated location-plan.json; verify forward Config and live location before/after push")
     p_push_dir_input = p_push_dir.add_mutually_exclusive_group()
     p_push_dir_input.add_argument(
         "--input-dir",
@@ -19817,6 +21012,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_push_dir.add_argument("--log-file", default=f"{default_log_dir}/push-config-dir.log", help="Log file path")
     p_push_dir.add_argument("--verbose", action="store_true", help="Verbose logging")
+    add_bastion_arguments(p_push_dir)
     p_push_dir.set_defaults(func=cmd_push_config_dir)
 
     p_write_memory = subparsers.add_parser(
@@ -19830,6 +21026,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Log file path",
     )
     p_write_memory.add_argument("--verbose", action="store_true", help="Verbose logging")
+    add_bastion_arguments(p_write_memory)
     p_write_memory.set_defaults(func=cmd_write_memory)
 
     p_norm = subparsers.add_parser(
@@ -20062,9 +21259,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not group nodes by site or auto-detect site metadata",
     )
     p_mermaid.add_argument("--add-comments", action="store_true")
+    p_mermaid.add_argument("--logical-vrf", help="Filter logical-l3 by device-local VRF name")
+    p_mermaid.add_argument("--logical-vlan", type=int, choices=range(1, 4095), metavar="1-4094", help="Filter logical-l2 by configured VLAN")
     p_mermaid.add_argument(
         "--view",
-        choices=["physical", "underlay", "evpn", "overlay-service"],
+        choices=["physical", "underlay", "evpn", "overlay-service", "logical-l3", "logical-l2"],
         default=None,
         help="Diagram view (default: physical)",
     )
@@ -20115,7 +21314,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--link-diagnostics",
         help="Optional LinkDiagnostics YAML for edge styling and mismatch report",
     )
+    p_network_diagram.add_argument("--include-logical-topology", action="store_true", help="Also generate saved L3/VRF and L2/VLAN logical diagrams")
+    p_network_diagram.add_argument("--physical-only", action="store_true", help="Generate only physical diagrams and link diagnostics; skip Underlay, EVPN and Overlay views")
+    p_network_diagram.add_argument("--physical-inventory-only", action="store_true", help="Limit normalized physical links to endpoints in the input inventory")
+    p_network_diagram.add_argument('--include-dci-boundaries',action='store_true',help='Include unmanaged PE and closed-service references from selected Project DCI domains or a verified Evidence Package; never collect or infer physical confirmation')
+    p_network_diagram.add_argument("--project-dir", help="Project directory for per-device catalog sources")
+    p_network_diagram.add_argument("--supplement-missing", action="store_true", help="Explicitly fill missing Package commands from Project records collected no later than the Package completion time")
+    p_network_diagram.add_argument("--supplement-source-snapshot", help="Optional fixed EvidenceCatalogInput JSON for Package supplements; requires --supplement-missing and --project-dir")
+    p_network_diagram.add_argument("--target-hosts", nargs="+", help="Limit latest catalog or verified Evidence Package input by hostname")
+    p_network_diagram.add_argument("--target-hosts-match", choices=["exact", "contains"], default=None)
+    p_network_diagram.add_argument("--at-or-before", help="Latest catalog input cutoff (ISO 8601)")
     p_network_diagram_source = p_network_diagram.add_mutually_exclusive_group()
+    p_network_diagram_source.add_argument("--source-snapshot", help="Fixed EvidenceCatalogInput JSON")
+    p_network_diagram_source.add_argument("--latest-per-device", action="store_true", help="Use latest saved Config and command log per device")
     p_network_diagram_source.add_argument(
         "--evidence-package",
         help="Imported Evidence Package directory",
@@ -20220,6 +21431,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not generate Overlay Service artifacts or draw.io pages",
     )
+    p_network_diagram.add_argument("--include-vni-map", action="store_true", help="Generate VNI gateway CSV and Markdown from the same Config inputs")
+    p_network_diagram.add_argument("--include-cables", action="store_true", help="Generate unverified cable worksheets and installation observations from fixed catalog inputs or an imported Evidence Package")
+    p_network_diagram.add_argument("--transceiver-catalog", help="TransceiverCatalog YAML (default: ./transceiver-catalog.yaml, otherwise built-in)")
+    p_network_diagram.add_argument("--cable-plan", help="Explicit construction-plan CSV; requires --include-cables; observed values remain unchanged")
+    p_network_diagram.add_argument("--cable-colors", help="CableColorRules YAML (default: ./CableColor.yaml, otherwise empty)")
+    p_network_diagram.add_argument("--include-locations", action="store_true", help="Generate installation observations from the same fixed catalog inputs")
+    p_network_diagram.add_argument("--location-rules", help="LocationRules YAML (default: ./location-rules.yaml, otherwise built-in)")
     add_overlay_service_selector_arguments(p_network_diagram)
     p_network_diagram_detail = p_network_diagram.add_mutually_exclusive_group()
     p_network_diagram_detail.add_argument(
@@ -20288,9 +21506,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_graphviz.add_argument("--group-by-role", action="store_true")
     p_graphviz.add_argument("--group-by-site", action="store_true", help="Group nodes by site/domain metadata or sites.yaml")
     p_graphviz.add_argument("--add-comments", action="store_true")
+    p_graphviz.add_argument("--logical-vrf", help="Filter logical-l3 by device-local VRF name")
+    p_graphviz.add_argument("--logical-vlan", type=int, choices=range(1, 4095), metavar="1-4094", help="Filter logical-l2 by configured VLAN")
     p_graphviz.add_argument(
         "--view",
-        choices=["physical", "underlay", "evpn", "overlay-service"],
+        choices=["physical", "underlay", "evpn", "overlay-service", "logical-l3", "logical-l2"],
         default=None,
         help="Diagram view (default: physical)",
     )
@@ -20330,9 +21550,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_drawio.add_argument("--group-by-role", action="store_true")
     p_drawio.add_argument("--group-by-site", action="store_true", help="Group nodes by site/domain metadata or sites.yaml")
     p_drawio.add_argument("--add-comments", action="store_true")
+    p_drawio.add_argument("--logical-vrf", help="Filter logical-l3 by device-local VRF name")
+    p_drawio.add_argument("--logical-vlan", type=int, choices=range(1, 4095), metavar="1-4094", help="Filter logical-l2 by configured VLAN")
     p_drawio.add_argument(
         "--view",
-        choices=["physical", "underlay", "evpn", "overlay-service"],
+        choices=["physical", "underlay", "evpn", "overlay-service", "logical-l3", "logical-l2"],
         default=None,
         help="Diagram view (default: physical)",
     )
@@ -20589,13 +21811,38 @@ def main() -> None:
     """
     Main CLI entrypoint.
     """
+    if sys.argv[1:2] == ["__webui-definition-probe"]:
+        from .webui.definition_editor import probe_main
+        raise SystemExit(probe_main())
+    if sys.argv[1:2] == ["__location-codec"]:
+        from .location_codec import worker_main
+        raise SystemExit(worker_main())
+    if sys.argv[1:2] == ["__webui-worker"]:
+        from .webui.job_worker import internal_main
+        raise SystemExit(internal_main(sys.argv[2:]))
     load_dotenv()
     parser = build_parser()
     args = parser.parse_args()
+    # A standalone collector can later feed a managed WebUI Operation.
+    # Its raw Config and command files must be private from creation.
+    if args.command == "health-check" and getattr(args, "collect", False):
+        os.umask(0o077)
     apply_password_prompt_options(args)
+    from .collection_catalog import CatalogError
+    from .project import ProjectError
+    from .ssh_bastion import BastionError
+    from .desired_state import DesiredError
     try:
+        if hasattr(args, "runtime_config") and args.command != "webui":
+            args._resolved_runtime_config = load_runtime_config(args.runtime_config)
         result = args.func(args)
-    except (OperationError, ProfileResolutionError) as exc:
+    except (CatalogError, ProjectError, BastionError, DesiredError) as exc:
+        print(f"{getattr(exc, 'code', 'VALIDATION_ERROR')}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    except LockError as exc:
+        print(f"{exc.code}: {exc}", file=sys.stderr)
+        raise SystemExit(2)
+    except (OperationError, ProfileResolutionError, TranscriptPrefixError) as exc:
         _operation_cli_error(exc)
     except EVPNDiagramError as exc:
         print(f"{exc.code}: {exc}", file=sys.stderr)

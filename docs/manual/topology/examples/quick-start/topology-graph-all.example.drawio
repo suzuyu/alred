@@ -465,6 +465,15 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
+        <mxCell id="3" value="default" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="1">
+          <mxGeometry x="40" y="80" width="300" height="224" as="geometry" />
+        </mxCell>
+        <mxCell id="4" value="diagnostic" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="3">
+          <mxGeometry x="20" y="56" width="260" height="148" as="geometry" />
+        </mxCell>
+        <mxCell id="5" value="EVPN evidence unavailable&lt;br&gt;No EVPN configuration or operational evidence" style="rounded=1;whiteSpace=wrap;html=1;strokeColor=#1f2937;fillColor=#f9fafb;fontColor=#111827;" vertex="1" parent="4">
+          <mxGeometry x="20" y="56" width="220" height="72" as="geometry" />
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
@@ -473,6 +482,15 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
+        <mxCell id="3" value="default" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="1">
+          <mxGeometry x="40" y="428" width="300" height="224" as="geometry" />
+        </mxCell>
+        <mxCell id="4" value="diagnostic" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="3">
+          <mxGeometry x="20" y="56" width="260" height="148" as="geometry" />
+        </mxCell>
+        <mxCell id="5" value="EVPN evidence unavailable&lt;br&gt;No EVPN configuration or operational evidence" style="rounded=1;whiteSpace=wrap;html=1;strokeColor=#1f2937;fillColor=#f9fafb;fontColor=#111827;" vertex="1" parent="4">
+          <mxGeometry x="20" y="56" width="220" height="72" as="geometry" />
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
@@ -481,6 +499,15 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
+        <mxCell id="3" value="default" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="1">
+          <mxGeometry x="40" y="80" width="300" height="224" as="geometry" />
+        </mxCell>
+        <mxCell id="4" value="diagnostic" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="3">
+          <mxGeometry x="20" y="56" width="260" height="148" as="geometry" />
+        </mxCell>
+        <mxCell id="5" value="Overlay Service evidence unavailable&lt;br&gt;No VRF, VNI, or route-target evidence" style="rounded=1;whiteSpace=wrap;html=1;strokeColor=#1f2937;fillColor=#f9fafb;fontColor=#111827;" vertex="1" parent="4">
+          <mxGeometry x="20" y="56" width="220" height="72" as="geometry" />
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>
@@ -489,6 +516,15 @@
       <root>
         <mxCell id="0" />
         <mxCell id="1" parent="0" />
+        <mxCell id="3" value="default" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="1">
+          <mxGeometry x="40" y="428" width="300" height="224" as="geometry" />
+        </mxCell>
+        <mxCell id="4" value="diagnostic" style="swimlane;rounded=1;whiteSpace=wrap;html=1;strokeColor=#94a3b8;fillColor=#eef2ff;fontColor=#0f172a;startSize=36;" vertex="1" parent="3">
+          <mxGeometry x="20" y="56" width="260" height="148" as="geometry" />
+        </mxCell>
+        <mxCell id="5" value="Overlay Service evidence unavailable&lt;br&gt;No VRF, VNI, or route-target evidence" style="rounded=1;whiteSpace=wrap;html=1;strokeColor=#1f2937;fillColor=#f9fafb;fontColor=#111827;" vertex="1" parent="4">
+          <mxGeometry x="20" y="56" width="220" height="72" as="geometry" />
+        </mxCell>
       </root>
     </mxGraphModel>
   </diagram>

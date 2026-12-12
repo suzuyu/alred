@@ -8,9 +8,11 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .approval import (
+    ApprovalError,
     ApprovalRequiredError,
     calculate_approval_artifact_hashes,
     validate_approval,
+    validate_capability_acknowledgement,
 )
 from .health.evaluator import compare_snapshots
 from .health.profile import load_resolved_profiles
@@ -429,9 +431,17 @@ def execute_approved_apply(
     lock: OperationLock,
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+    route_connection=None,
+    endpoint_probe=None,
 ) -> dict[str, Any]:
     """Apply an exact approved plan with same-session running-config drift checks."""
+    if approval.get('purpose')=='rollback_only':
+        raise ApprovalError('rollback-only approval cannot apply forward Config')
     lock.assert_held()
+    from .managed_route import connections
+    connect, disconnect = connections(workspace, route_connection, inventory_hosts, connect, disconnect, checkpoint=checkpoint, on_event=on_event)
     started_at = now()
     plan_file = Path(plan_path).resolve()
     rollback_file = Path(rollback_plan_path).resolve()
@@ -447,9 +457,11 @@ def execute_approved_apply(
         expected_change_id=workspace.change_id,
         expected_artifacts=expected_hashes,
         now=started_at,
+        operation_root=workspace.operation_root,
     )
-    if plan.get("capability_level") != "APPLY_VERIFIED":
-        raise QualificationError("approved plan is not APPLY_VERIFIED")
+    from .execution_start import event as start_event
+    on_event = start_event(workspace, approval, expected_hashes, now, on_event)
+    validate_capability_acknowledgement(workspace, plan, approval)
     if load_operation_metadata(workspace.operation_root)["spec"][
         "workflow_state"
     ] != "approved":
@@ -465,7 +477,7 @@ def execute_approved_apply(
     if source_sha256(inventory_path) != plan["artifacts"]["inventory_sha256"]:
         raise QualificationError("pinned inventory hash mismatch")
     before = _load_json(Path(plan["artifacts"]["before_snapshot"]))
-    expected_configs = _expected_running_configs(before, devices)
+    expected_configs = _expected_running_configs(before, devices, snapshot_path=plan["artifacts"]["before_snapshot"])
     pre_apply_diffs: dict[str, str | None] = {
         host: None for host in devices
     }
@@ -519,82 +531,117 @@ def execute_approved_apply(
                 )
         return True, "running-config matches approved before", "FAILED"
 
-    started = False
+    if plan.get("artifacts", {}).get("desired_candidate"):
+        from .desired_operation import ApplyGuard
+    else:
+        from .allocation_overlay import ApplyGuard
+    with ApplyGuard(workspace, plan, lock) as allocation_guard:
+        started = False
 
-    def before_commands(_host: str) -> None:
-        nonlocal started
+        def guarded_checkpoint():
+            if checkpoint:
+                checkpoint()
+            if hasattr(allocation_guard, "checkpoint"):
+                allocation_guard.checkpoint()
+
+        def before_commands(_host: str) -> None:
+            nonlocal started
+            if "residual_fixture" in plan["artifacts"].get("approval_artifacts", {}):
+                from .lab_fixture_plan import check_dispatch
+                check_dispatch(workspace, plan)
+            from .desired_route_preflight import require_current
+            require_current(workspace, plan, dependency_proof)
+            if not started:
+                allocation_guard.start()
+                transition_workflow(
+                    workspace,
+                    "apply_running",
+                    lock=lock,
+                    reason="approved_overlay_apply_started",
+                    now=now(),
+                )
+                started = True
+            if interrupt_guard:
+                interrupt_guard.mark_device_commands_started()
+
+        try:
+            from .desired_route_preflight import execute as dependency_preflight
+            dependency_proof = dependency_preflight(
+                workspace, plan, inventory=inventory_hosts, connect=connect,
+                disconnect=disconnect, checkpoint=guarded_checkpoint, endpoint_probe=endpoint_probe,
+            )
+            serial = execute_serial_devices(
+                devices,
+                commands,
+                connect=connect,
+                disconnect=disconnect,
+                precheck=precheck,
+                before_commands=before_commands,
+                now=now,
+                checkpoint=guarded_checkpoint,
+                on_event=on_event,
+            )
+        except BaseException:
+            allocation_guard.finish(success=False)
+            raise
+        completed_at = now()
         if not started:
             transition_workflow(
                 workspace,
                 "apply_running",
                 lock=lock,
-                reason="approved_overlay_apply_started",
-                now=now(),
+                reason=(
+                    "approved_overlay_apply_no_changes"
+                    if not devices
+                    else "approved_apply_precheck_failed"
+                ),
+                now=completed_at,
             )
-            started = True
-        if interrupt_guard:
-            interrupt_guard.mark_device_commands_started()
-
-    serial = execute_serial_devices(
-        devices,
-        commands,
-        connect=connect,
-        disconnect=disconnect,
-        precheck=precheck,
-        before_commands=before_commands,
-        now=now,
-    )
-    completed_at = now()
-    if not started:
+        execution = build_execution_document(
+            change_id=workspace.change_id,
+            mode="apply",
+            started_at=started_at,
+            completed_at=completed_at,
+            timezone_name=workspace.timezone,
+            execution_plan_sha256=expected_hashes["execution_plan"],
+            rollback_plan_sha256=expected_hashes["rollback_plan"],
+            approval_id=approval["approval_id"],
+            serial_result=serial,
+            config_artifacts=configs,
+        )
+        for host, diff in pre_apply_diffs.items():
+            execution["status"]["devices"][host]["pre_apply_diff"] = diff
+        if dependency_proof is not None:
+            proof_path = workspace.operation_root / dependency_proof["record_path"]
+            execution["spec"]["dependency_precheck"] = dict(
+                path=dependency_proof["record_path"], sha256=source_sha256(proof_path),
+                review_sha256=dependency_proof["review_sha256"],
+            )
+        validate_document(execution, kind="OverlayConfigExecution")
+        _write_evidence(workspace, serial)
+        atomic_write_json(
+            workspace.operation_root,
+            workspace.operation_root / "apply" / "execution.json",
+            execution,
+            kind="OverlayConfigExecution",
+        )
         transition_workflow(
             workspace,
-            "apply_running",
+            "apply_completed" if serial["status"] == "SUCCESS" else "apply_failed",
             lock=lock,
-            reason=(
-                "approved_overlay_apply_no_changes"
-                if not devices
-                else "approved_apply_precheck_failed"
-            ),
+            reason="approved_overlay_apply_finished",
             now=completed_at,
         )
-    execution = build_execution_document(
-        change_id=workspace.change_id,
-        mode="apply",
-        started_at=started_at,
-        completed_at=completed_at,
-        timezone_name=workspace.timezone,
-        execution_plan_sha256=expected_hashes["execution_plan"],
-        rollback_plan_sha256=expected_hashes["rollback_plan"],
-        approval_id=approval["approval_id"],
-        serial_result=serial,
-        config_artifacts=configs,
-    )
-    for host, diff in pre_apply_diffs.items():
-        execution["status"]["devices"][host]["pre_apply_diff"] = diff
-    validate_document(execution, kind="OverlayConfigExecution")
-    _write_evidence(workspace, serial)
-    atomic_write_json(
-        workspace.operation_root,
-        workspace.operation_root / "apply" / "execution.json",
-        execution,
-        kind="OverlayConfigExecution",
-    )
-    transition_workflow(
-        workspace,
-        "apply_completed" if serial["status"] == "SUCCESS" else "apply_failed",
-        lock=lock,
-        reason="approved_overlay_apply_finished",
-        now=completed_at,
-    )
-    if serial["status"] != "SUCCESS":
-        transition_workflow(
-            workspace,
-            "rollback_required",
-            lock=lock,
-            reason="manual_rollback_decision_required",
-            now=completed_at,
-        )
-    return execution
+        if serial["status"] != "SUCCESS":
+            transition_workflow(
+                workspace,
+                "rollback_required",
+                lock=lock,
+                reason="manual_rollback_decision_required",
+                now=completed_at,
+            )
+        allocation_guard.finish(success=serial["status"] == "SUCCESS")
+        return execution
 
 
 def execute_approved_save(
@@ -613,9 +660,16 @@ def execute_approved_save(
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
     save_mode: str = "apply",
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+    route_connection=None,
 ) -> dict[str, Any]:
     """Save a verified approved apply serially, without automatic retry."""
+    if approval.get('purpose')=='rollback_only' and save_mode!='rollback':
+        raise ApprovalError('rollback-only approval cannot save forward Config')
     lock.assert_held()
+    from .managed_route import connections
+    connect, disconnect = connections(workspace, route_connection, inventory_hosts, connect, disconnect, checkpoint=checkpoint, on_event=on_event)
     if save_mode not in {"apply", "rollback"}:
         raise ValueError(f"unsupported approved save mode: {save_mode}")
     started_at = now()
@@ -628,6 +682,7 @@ def execute_approved_save(
             expected_change_id=workspace.change_id,
             expected_artifacts=hashes,
             now=started_at,
+            operation_root=workspace.operation_root,
         )
     else:
         # A verified rollback may need its startup-config restored after the
@@ -644,6 +699,8 @@ def execute_approved_save(
             raise QualificationError(
                 "rollback save approval artifact mismatch"
             )
+    from .execution_start import event as start_event
+    on_event = start_event(workspace, approval, hashes, now, on_event)
     if not approval["constraints"]["save_on_success"]:
         raise QualificationError(
             "approval record does not authorize save_on_success"
@@ -656,7 +713,11 @@ def execute_approved_save(
     workflow_state = load_operation_metadata(workspace.operation_root)["spec"][
         "workflow_state"
     ]
-    if workflow_state != required_state:
+    after_acceptance = None
+    if save_mode == "apply" and workflow_state == "rollback_required":
+        from .after_health_review import require_acceptance
+        after_acceptance = require_acceptance(workspace)
+    if workflow_state != required_state and after_acceptance is None:
         state_details = [f"current workflow state: {workflow_state}"]
         if save_mode == "rollback":
             verification_path = (
@@ -684,10 +745,14 @@ def execute_approved_save(
             f"approved {save_mode} save requires {required_state} "
             f"workflow state ({'; '.join(state_details)})"
         )
-    if plan.get("capability_level") != "APPLY_VERIFIED":
-        raise QualificationError("approved plan is not APPLY_VERIFIED")
+    validate_capability_acknowledgement(workspace, plan, approval)
 
     apply_path = workspace.operation_root / "apply/execution.json"
+    if plan.get("artifacts", {}).get("desired_candidate"):
+        from .desired_result import verify
+        desired_report = verify(workspace, plan, after_snapshot_path, lock=lock)
+        if desired_report["result"] != "PASS":
+            raise QualificationError("希望状態の構成照合が未完了です。設定保存はできません。")
     apply_execution = _load_json(apply_path)
     validate_document(apply_execution, kind="OverlayConfigExecution")
     state_warn_acceptance: tuple[str, str, str] | None = None
@@ -704,7 +769,10 @@ def execute_approved_save(
         )
         validate_document(common_health, kind="HealthResult")
         validate_document(overlay_health, kind="OverlayHealthResult")
-        if common_health["result"] not in {"PASS", "WARN"} or overlay_health[
+        if common_health["result"] == "FAIL":
+            from .after_health_review import require_acceptance
+            after_acceptance = require_acceptance(workspace)
+        if (common_health["result"] not in {"PASS", "WARN"} and after_acceptance is None) or overlay_health[
             "result"
         ] not in {
             "VERIFIED",
@@ -787,7 +855,7 @@ def execute_approved_save(
             f"approved {save_mode} save requires a "
             f"{expected_phase} Snapshot"
         )
-    expected_configs = _expected_running_configs(snapshot, devices)
+    expected_configs = _expected_running_configs(snapshot, devices, snapshot_path=after_snapshot_path)
     device_results: dict[str, dict[str, Any]] = {
         host: {
             "status": "NOT_STARTED",
@@ -838,6 +906,8 @@ def execute_approved_save(
     for host in devices:
         connection = None
         try:
+            if checkpoint is not None:
+                checkpoint()
             connection = connect(host)
             diff = inspect_after(host, connection)
             device_results[host]["running_config_equal"] = True
@@ -869,6 +939,8 @@ def execute_approved_save(
         for host in devices:
             connection = None
             try:
+                if checkpoint is not None:
+                    checkpoint()
                 connection = connect(host)
                 diff = inspect_after(host, connection)
                 device_results[host]["running_config_equal"] = True
@@ -880,6 +952,8 @@ def execute_approved_save(
                     command=save_command,
                     success_marker=success_marker,
                     now=now,
+                    checkpoint=checkpoint,
+                    on_event=(lambda kind, record: on_event(host, kind, record)) if on_event is not None else None,
                 )
                 device_results[host]["save"] = save
                 if save["status"] != "SUCCESS":
@@ -959,6 +1033,14 @@ def execute_approved_save(
             ],
             "save_command": save_command,
             "success_marker": success_marker,
+            "after_health_acceptance_path": (
+                "approval/after-health-acceptances/" + after_acceptance["confirmation"].removeprefix("sha256:") + ".json"
+                if after_acceptance else None
+            ),
+            "after_health_acceptance_sha256": (
+                source_sha256(workspace.operation_root / "approval/after-health-acceptances" / (after_acceptance["confirmation"].removeprefix("sha256:") + ".json"))
+                if after_acceptance else None
+            ),
             "state_warn_acceptance_path": (
                 state_warn_acceptance[0]
                 if save_mode == "rollback" and state_warn_acceptance
@@ -1101,13 +1183,22 @@ def execute_approved_rollback(
     lock: OperationLock,
     now: Callable[[], datetime],
     interrupt_guard: OperationInterruptGuard | None = None,
+    checkpoint: Callable[[], None] | None = None,
+    on_event: Callable[[str, str, dict[str, Any]], None] | None = None,
+    route_connection=None,
 ) -> dict[str, Any]:
     """Execute the approved inverse config after a pinned after Snapshot."""
     lock.assert_held()
+    from .managed_route import connections
+    connect, disconnect = connections(workspace, route_connection, inventory_hosts, connect, disconnect, checkpoint=checkpoint, on_event=on_event)
     started_at = now()
     plan = _load_json(Path(plan_path).resolve())
     rollback = _load_json(Path(rollback_plan_path).resolve())
     hashes = calculate_approval_artifact_hashes(workspace, plan, rollback)
+    desired_guard = None
+    if plan.get("artifacts", {}).get("desired_candidate"):
+        from .desired_operation import RollbackGuard
+        desired_guard = RollbackGuard(workspace, plan, lock)
     validate_document(approval, kind="ApprovalRecord", allow_unknown_fields=True)
     if approval["change_id"] != workspace.change_id or dict(
         approval["artifacts"]
@@ -1121,6 +1212,10 @@ def execute_approved_rollback(
             "approved rollback requires after_completed, completed, "
             "or rollback_required"
         )
+    validate_approval(approval, expected_change_id=workspace.change_id,
+        expected_artifacts=hashes, now=now(), operation_root=workspace.operation_root)
+    from .execution_start import event as start_event
+    on_event = start_event(workspace, approval, hashes, now, on_event)
     snapshot = _load_json(Path(current_snapshot_path))
     if snapshot.get("phase") != "after":
         raise QualificationError("rollback requires an after Snapshot")
@@ -1133,7 +1228,14 @@ def execute_approved_rollback(
             ]
         )
     )
-    expected = _expected_running_configs(snapshot, devices)
+    expected = _expected_running_configs(snapshot, devices, snapshot_path=current_snapshot_path)
+    before_path = Path(plan["artifacts"]["before_snapshot"])
+    original = _expected_running_configs(_load_json(before_path), devices, snapshot_path=before_path)
+    residual_fixture = plan["artifacts"].get("approval_artifacts", {}).get("residual_fixture")
+    if residual_fixture:
+        from .lab_fixture_plan import check_dispatch, verify_rollback_start
+        check_dispatch(workspace, plan)
+        verify_rollback_start(_load_json(Path(residual_fixture)), original, expected)
     commands = {}
     configs = {}
     for host in devices:
@@ -1144,9 +1246,14 @@ def execute_approved_rollback(
         if digest != rollback["devices"][host]["rollback_sha256"]:
             raise QualificationError(f"{host}: rollback config hash mismatch")
         commands[host] = load_managed_config_commands(path)
-        residual = _rollback_residual_references(
+        residual = [] if expected[host] == original[host] else _rollback_residual_references(
             expected[host], commands[host]
         )
+        from .lab_acceptance_policy import permits_fixture_rollback
+        if residual and permits_fixture_rollback(workspace.change_id, hashes, commands[host]):
+            from .lab_fixture_plan import after_owned_static_removal
+            remaining = after_owned_static_removal(workspace, host, expected[host], commands[host])
+            residual = _rollback_residual_references(remaining, commands[host])
         if residual:
             raise QualificationError(
                 f"{host}: rollback residual references detected: "
@@ -1168,6 +1275,8 @@ def execute_approved_rollback(
             return False, f"{type(exc).__name__}: {exc}", "UNKNOWN"
         if _normalized_running_config(current) != expected[host]:
             return False, "running-config drift from after Snapshot", "FAILED"
+        if expected[host] == original[host]:
+            return True, "running-config matches fixed Before; rollback config unnecessary", "NO_CHANGE"
         return True, "running-config matches after Snapshot", "FAILED"
 
     if state in {"after_completed", "completed"}:
@@ -1182,7 +1291,11 @@ def execute_approved_rollback(
 
     def before_commands(_host: str) -> None:
         nonlocal started
+        if residual_fixture:
+            check_dispatch(workspace, plan)
         if not started:
+            if desired_guard:
+                desired_guard.start()
             transition_workflow(
                 workspace,
                 "rollback_running",
@@ -1194,22 +1307,37 @@ def execute_approved_rollback(
         if interrupt_guard:
             interrupt_guard.mark_device_commands_started()
 
-    serial = execute_serial_devices(
-        devices,
-        commands,
-        connect=connect,
-        disconnect=disconnect,
-        precheck=precheck,
-        before_commands=before_commands,
-        now=now,
-    )
+    def guarded_checkpoint():
+        if checkpoint:
+            checkpoint()
+        if desired_guard:
+            desired_guard.checkpoint()
+
+    try:
+        serial = execute_serial_devices(
+            devices,
+            commands,
+            connect=connect,
+            disconnect=disconnect,
+            precheck=precheck,
+            before_commands=before_commands,
+            now=now,
+            checkpoint=guarded_checkpoint,
+            on_event=on_event,
+        )
+    except BaseException:
+        if desired_guard:
+            desired_guard.finish(success=False)
+        raise
     completed_at = now()
     if not started:
+        if desired_guard and serial["status"] == "SUCCESS":
+            desired_guard.start()
         transition_workflow(
             workspace,
             "rollback_running",
             lock=lock,
-            reason="approved_rollback_precheck_failed",
+            reason="approved_rollback_no_change" if serial["status"] == "SUCCESS" else "approved_rollback_precheck_failed",
             now=completed_at,
         )
     execution = build_execution_document(
@@ -1238,6 +1366,8 @@ def execute_approved_rollback(
         reason="approved_overlay_rollback_finished",
         now=completed_at,
     )
+    if desired_guard:
+        desired_guard.finish(success=serial["status"] == "SUCCESS")
     return execution
 
 
@@ -1295,6 +1425,26 @@ def verify_approved_rollback(
         route_bundles=route_bundles,
     )
     health["phase"] = "rollback"
+    if plan.get("artifacts", {}).get("desired_candidate"):
+        from .desired_result import pinned_configuration_contract, pinned_forwarding_verification, _document
+        from .desired_health import evaluate as evaluate_desired, add_safety_checks
+
+        candidate = _document(workspace.operation_root.resolve(), plan["artifacts"]["desired_candidate"])
+        if any(c["kind"] == "route_leaks" for c in candidate["changes"]):
+            from .lab_route_coverage import phase_candidate
+            fixed = pinned_configuration_contract(workspace, candidate, plan)
+            desired_health = evaluate_desired(
+                phase_candidate(workspace, candidate), before, rollback, before_path=before_path,
+                after_path=rollback_path, started_at=verified_at,
+                completed_at=verified_at, configuration_contract=fixed,
+                forwarding_verification=pinned_forwarding_verification(workspace, candidate),
+            )
+            from .desired_route_rollback_convergence import evaluate as rollback_convergence
+            desired_health = rollback_convergence(
+                workspace, plan, rollback_path, desired_health, health,
+                profiles["spec"]["resolved"], Path(verification_dir) if verification_dir else workspace.operation_root / "rollback",
+            )
+            add_safety_checks(health, desired_health)
     report = Path(report_dir) if report_dir else (
         workspace.operation_root / "health/rollback-report"
     )
@@ -1329,8 +1479,8 @@ def verify_approved_rollback(
         for host, item in plan["devices"].items()
         if item["status"] == "PLANNED"
     ]
-    before_configs = _expected_running_configs(before, targets)
-    rollback_configs = _expected_running_configs(rollback, targets)
+    before_configs = _expected_running_configs(before, targets, snapshot_path=before_path)
+    rollback_configs = _expected_running_configs(rollback, targets, snapshot_path=rollback_path)
     devices = {}
     for host in targets:
         before_semantic = (

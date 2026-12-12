@@ -8,6 +8,7 @@ import ipaddress
 import re
 from typing import Any, Callable, Mapping
 
+from .eos import evaluate as evaluate_eos_observation
 from .roles import overlay_profile_scope
 from .ntp_state import NtpEvidenceError, ntp_state_view
 from .interface_state import interface_state_view
@@ -75,10 +76,18 @@ def _source_evidence(
             "sha256": source.get("sha256"),
             "parse_status": source.get("parse_status"),
             **{
-                key: source[key] for key in (
-                    "collected_at", "parser", "parser_version", "output_start_line",
-                    "output_end_line", "start_line", "end_line", "parse_warning",
-                ) if key in source
+                key: source[key]
+                for key in (
+                    "collected_at",
+                    "parser",
+                    "parser_version",
+                    "output_start_line",
+                    "output_end_line",
+                    "start_line",
+                    "end_line",
+                    "parse_warning",
+                )
+                if key in source
             },
         }
     ]
@@ -339,12 +348,13 @@ def _evaluate_logging(
 
 def _required_commands(
     effective: Mapping[str, Any],
+    platform: str = "nxos",
 ) -> list[dict[str, Any]]:
     return [
         command
         for command in effective["spec"]
         .get("collectors", {})
-        .get("nxos", {})
+        .get(platform, {})
         .get("commands", [])
         if command["required"]
     ]
@@ -358,16 +368,67 @@ def _evaluate_collection(
 ) -> dict[str, Any]:
     sources = snapshot["hosts"][host]["sources"]
     missing: list[str] = []
-    for command in _required_commands(effective):
+    exempt: list[str] = []
+    evidence = []
+    from .bgp_applicability import optional_unicast_absence
+    for command in _required_commands(
+        effective, snapshot["hosts"][host].get("platform", "nxos")
+    ):
         source = sources.get(command["id"])
+        reason = optional_unicast_absence(snapshot["hosts"][host], command["id"])
+        if reason:
+            exempt.append(f"{command['id']}: {reason}")
+            evidence.extend(_source_evidence(snapshot, host, command["id"]))
+            continue
         if source is None or source.get("parse_status") != "parsed":
-            missing.append(command["id"])
+            if source is None:
+                detail = "未収集"
+            elif source.get("status") != "success":
+                detail = "収集失敗／未完了: " + str(source.get("status", "unknown"))
+            else:
+                detail = "解析未対応／解析失敗: " + str(source.get("parse_warning") or source.get("parse_status", "unknown"))
+            missing.append(f"{command['id']}（{detail}）")
+            evidence.extend(_source_evidence(snapshot, host, command["id"]))
+    if exempt:
+        evidence.extend(_source_evidence(snapshot, host, "running_config"))
+    if definition["id"] == "route_leak_collection_complete":
+        from .route_leak_collection import BASE_IDS, MAX_DETAILS, table_commands
+        from .route_leak_bgp import BgpEvidenceError, command_scope
+        from ..schema import DocumentValidationError
+
+        documents = snapshot["hosts"][host].get("profiles", {}).get("route-leak", {}).get("bgp", {})
+        required_details = set()
+        selected_base = BASE_IDS & {
+            c["id"] for c in _required_commands(effective, snapshot["hosts"][host].get("platform", "nxos"))
+        }
+        for identifier in sorted(selected_base):
+            if optional_unicast_absence(snapshot["hosts"][host], identifier):
+                continue
+            document = documents.get(identifier)
+            if not document:
+                missing.append(f"{identifier}（補足収集の母集団が未確認）")
+                continue
+            try:
+                required_details.update(table_commands(document, "ipv6" if "ipv6" in identifier else "ipv4"))
+            except (BgpEvidenceError, DocumentValidationError):
+                missing.append(f"{identifier}（補足収集の scope が不正）")
+        if len(required_details) > MAX_DETAILS:
+            missing.append("BGP 詳細が 10,000 件の上限を超えています。")
+        else:
+            for command in sorted(required_details):
+                identifier = command_scope(command)["identifier"]
+                source = sources.get(identifier, {})
+                if source.get("status") != "success" or source.get("parse_status") != "parsed" or identifier not in documents:
+                    missing.append(f"{identifier}（BGP 詳細の未収集・収集失敗・解析失敗）")
+                    evidence.extend(_source_evidence(snapshot, host, identifier))
     if missing:
         return _unknown(
             definition,
             host,
-            "Required command data is unavailable: " + ", ".join(missing),
-            [],
+            "Required command data is unavailable: " + ", ".join(missing[:100])
+            + (f" / 全 {len(missing)} 件（先頭 100 件を表示。全根拠は sources を確認）" if len(missing) > 100 else "")
+            + (" / 対象外: " + "; ".join(exempt) if exempt else ""),
+            evidence,
             resource="collection",
         )
     return _check(
@@ -376,8 +437,9 @@ def _evaluate_collection(
         host=host,
         result="PASS",
         classification="normal",
-        message="All required command outputs were parsed",
-        evidence=[],
+        message="All required command outputs were parsed"
+        + (" / 対象外: " + "; ".join(exempt) if exempt else ""),
+        evidence=evidence,
         resource="collection",
     )
 
@@ -515,9 +577,7 @@ def _evaluate_lldp_evidence_completeness(
         if _link_item_is_in_health_scope(item, eligible_hosts)
     ]
     claims = [
-        item
-        for item in claims
-        if _link_item_is_in_health_scope(item, eligible_hosts)
+        item for item in claims if _link_item_is_in_health_scope(item, eligible_hosts)
     ]
     unknown_diagnostics = [
         item
@@ -528,14 +588,11 @@ def _evaluate_lldp_evidence_completeness(
     incomplete_claims = [
         item for item in claims if item.get("reason") != "peer-not-in-inventory"
     ]
-    one_way_lldp = [
-        item for item in diagnostics if item.get("code") == "ONE_WAY_LLDP"
-    ]
+    one_way_lldp = [item for item in diagnostics if item.get("code") == "ONE_WAY_LLDP"]
     details = {
         "normalized_host": normalized_host,
         "diagnostic_ids": [
-            item["diagnostic_id"]
-            for item in (*unknown_diagnostics, *one_way_lldp)
+            item["diagnostic_id"] for item in (*unknown_diagnostics, *one_way_lldp)
         ],
         "diagnostics": [*unknown_diagnostics, *one_way_lldp],
         "unevaluated_claims": incomplete_claims,
@@ -560,9 +617,7 @@ def _evaluate_lldp_evidence_completeness(
             host=host,
             result=result,
             classification=(
-                "pre_existing"
-                if snapshot["phase"] == "before"
-                else "unexpected_change"
+                "pre_existing" if snapshot["phase"] == "before" else "unexpected_change"
             ),
             message=f"{len(one_way_lldp)} one-way LLDP diagnostic(s) were observed",
             evidence=evidence,
@@ -606,20 +661,24 @@ def _evaluate_lldp_description_consistency(
         if isinstance(scope, Mapping)
         else None
     )
-    eligible_links = [] if link_evidence is None else [
-        item
-        for item in link_evidence.get("confirmed_links", [])
-        if item.get("evidence") == "bidirectional-lldp"
-        and normalized_host
-        in {str(item.get("src_node", "")), str(item.get("dst_node", ""))}
-        and (
-            eligible_hosts is None
-            or {
-                str(item.get("src_node", "")),
-                str(item.get("dst_node", "")),
-            }.issubset(eligible_hosts)
-        )
-    ]
+    eligible_links = (
+        []
+        if link_evidence is None
+        else [
+            item
+            for item in link_evidence.get("confirmed_links", [])
+            if item.get("evidence") == "bidirectional-lldp"
+            and normalized_host
+            in {str(item.get("src_node", "")), str(item.get("dst_node", ""))}
+            and (
+                eligible_hosts is None
+                or {
+                    str(item.get("src_node", "")),
+                    str(item.get("dst_node", "")),
+                }.issubset(eligible_hosts)
+            )
+        ]
+    )
     eligible_keys = {_record_endpoint_key(item) for item in eligible_links}
     mismatches = [
         item
@@ -654,9 +713,7 @@ def _evaluate_lldp_description_consistency(
             host=host,
             result=result,
             classification=(
-                "pre_existing"
-                if snapshot["phase"] == "before"
-                else "unexpected_change"
+                "pre_existing" if snapshot["phase"] == "before" else "unexpected_change"
             ),
             message=(
                 f"{len(mismatches)} LLDP/description inconsistency "
@@ -691,7 +748,7 @@ def _evaluate_system(
         return _unknown(
             definition,
             host,
-            "NX-OS system identity is unavailable",
+            "System identity is unavailable",
             evidence,
             resource="system",
         )
@@ -701,7 +758,9 @@ def _evaluate_system(
         host=host,
         result="PASS",
         classification="normal",
-        message=(f"NX-OS {system['version']} model {system['model']} was identified"),
+        message=(
+            f"{system.get('platform', 'unknown').upper()} {system['version']} model {system['model']} was identified"
+        ),
         evidence=evidence,
         resource="system",
         after=system,
@@ -721,7 +780,7 @@ def _evaluate_hostname_identity(
         return _unknown(
             definition,
             host,
-            "NX-OS reported hostname is unavailable",
+            "Reported hostname is unavailable",
             evidence,
             resource="system/hostname",
         )
@@ -760,7 +819,11 @@ def _evaluate_cpu(
             resource="system/cpu",
         )
     policy = effective["spec"].get("thresholds", {}).get("cpu", {})
-    metric = policy.get("metric", "one_minute_percent")
+    metric = (
+        "instant_percent"
+        if snapshot["hosts"][host].get("platform") == "eos"
+        else policy.get("metric", "one_minute_percent")
+    )
     threshold = float(policy.get("warn_percent", 80))
     value = cpu.get(metric)
     if value is None:
@@ -810,7 +873,13 @@ def _evaluate_memory(
     effective: Mapping[str, Any],
 ) -> dict[str, Any]:
     memory = snapshot["hosts"][host]["common"].get("resources", {}).get("memory")
-    evidence = _source_evidence(snapshot, host, "system_resources")
+    evidence = _source_evidence(
+        snapshot,
+        host,
+        "show_version"
+        if snapshot["hosts"][host].get("platform") == "eos"
+        else "system_resources",
+    )
     if not memory or memory.get("used_percent") is None:
         return _unknown(
             definition,
@@ -873,9 +942,7 @@ def _evaluate_environment(
         )
     result = "PASS" if environment.get("healthy") else "FAIL"
     alarm_lines = [
-        str(line).strip()
-        for line in environment.get("alarms", [])
-        if str(line).strip()
+        str(line).strip() for line in environment.get("alarms", []) if str(line).strip()
     ]
     failure_message = "Environment alarm was detected"
     if alarm_lines:
@@ -887,9 +954,7 @@ def _evaluate_environment(
         result=result,
         classification="normal" if result == "PASS" else "target_not_ready",
         message=(
-            "Environment sensors are healthy"
-            if result == "PASS"
-            else failure_message
+            "Environment sensors are healthy" if result == "PASS" else failure_message
         ),
         evidence=evidence,
         resource="system/environment",
@@ -922,23 +987,54 @@ def _evaluate_clock(snapshot, host, definition, effective):
         )
     if value is None:
         if _optional_uncollected(snapshot, host, ("clock",)):
-            return _unknown(definition, host, "Device clock was not collected", [], resource="system/clock")
-        return _unknown(definition, host, "Device clock is unavailable", evidence, resource="system/clock")
+            return _unknown(
+                definition,
+                host,
+                "Device clock was not collected",
+                [],
+                resource="system/clock",
+            )
+        return _unknown(
+            definition,
+            host,
+            "Device clock is unavailable",
+            evidence,
+            resource="system/clock",
+        )
     try:
         device_time = datetime.fromisoformat(value["timestamp"])
         collected_at = (
-            snapshot["hosts"][host].get("sources", {}).get("clock", {}).get("collected_at")
+            snapshot["hosts"][host]
+            .get("sources", {})
+            .get("clock", {})
+            .get("collected_at")
             or snapshot["created_at"]
         )
         collected_time = datetime.fromisoformat(collected_at)
         offset = abs((device_time - collected_time).total_seconds())
     except (KeyError, ValueError, TypeError):
-        return _unknown(definition, host, "Device clock timestamp is invalid", evidence, resource="system/clock")
+        return _unknown(
+            definition,
+            host,
+            "Device clock timestamp is invalid",
+            evidence,
+            resource="system/clock",
+        )
     policy = effective["spec"].get("thresholds", {}).get("clock", {})
     warn = float(policy.get("warn_offset_seconds", 60))
     fail = float(policy.get("fail_offset_seconds", 300))
     result = "FAIL" if offset > fail else "WARN" if offset > warn else "PASS"
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="pre_existing" if result != "PASS" else "normal", message=f"Device clock offset is {offset:g} seconds (warn: {warn:g}, fail: {fail:g})", evidence=evidence, resource="system/clock", after={**value, "offset_seconds": offset})
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="pre_existing" if result != "PASS" else "normal",
+        message=f"Device clock offset is {offset:g} seconds (warn: {warn:g}, fail: {fail:g})",
+        evidence=evidence,
+        resource="system/clock",
+        after={**value, "offset_seconds": offset},
+    )
 
 
 def _evaluate_ntp(snapshot, host, definition, effective):
@@ -1030,7 +1126,13 @@ def _evaluate_interfaces(snapshot, host, definition, _effective):
             resource="interfaces",
         )
     if value is None:
-        return _unknown(definition, host, "Interface status is unavailable", evidence, resource="interfaces")
+        return _unknown(
+            definition,
+            host,
+            "Interface status is unavailable",
+            evidence,
+            resource="interfaces",
+        )
     view = interface_state_view(snapshot["hosts"][host])
     interfaces = view["interfaces"]
     detail_evidence = _source_evidence(snapshot, host, "interface_detail")
@@ -1038,12 +1140,14 @@ def _evaluate_interfaces(snapshot, host, definition, _effective):
         for name, state_source in view["interface_state_sources"].items():
             evidence.append({**detail_evidence[0], "interface": name, **state_source})
     unknown = sorted(
-        name for name, item in interfaces.items()
+        name
+        for name, item in interfaces.items()
         if item.get("admin_state") not in {"up", "down"}
         or item.get("operational_state") not in {"up", "down"}
     )
     down = sorted(
-        name for name, item in interfaces.items()
+        name
+        for name, item in interfaces.items()
         if item.get("admin_state") == "up" and item.get("operational_state") == "down"
     )
     if down:
@@ -1058,11 +1162,18 @@ def _evaluate_interfaces(snapshot, host, definition, _effective):
     if down and unknown:
         message += "; administrative state is unknown: " + ", ".join(unknown)
     if view["interface_state_conflicts"]:
-        message += "; conflicting interface evidence: " + ", ".join(sorted(view["interface_state_conflicts"]))
+        message += "; conflicting interface evidence: " + ", ".join(
+            sorted(view["interface_state_conflicts"])
+        )
     return _check(
-        check_id=definition["id"], profile=definition["profile"], host=host,
-        result=result, classification=classification, message=message,
-        evidence=evidence, resource="interfaces",
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification=classification,
+        message=message,
+        evidence=evidence,
+        resource="interfaces",
         after={
             **view,
             "admin_up_oper_down": down,
@@ -1076,11 +1187,33 @@ def _evaluate_interface_errors(snapshot, host, definition, effective):
     evidence = _source_evidence(snapshot, host, "interface_errors")
     if value is None:
         if _optional_uncollected(snapshot, host, ("interface_errors",)):
-            return _unknown(definition, host, "Interface error counters were not collected", [], resource="interfaces/errors")
-        return _unknown(definition, host, "Interface error counters are unavailable", evidence, resource="interfaces/errors")
+            return _unknown(
+                definition,
+                host,
+                "Interface error counters were not collected",
+                [],
+                resource="interfaces/errors",
+            )
+        return _unknown(
+            definition,
+            host,
+            "Interface error counters are unavailable",
+            evidence,
+            resource="interfaces/errors",
+        )
     total = sum(sum(counters.values()) for counters in value.values())
     result = "WARN" if total else "PASS"
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="pre_existing" if total else "normal", message=f"Interface error counter total is {total}", evidence=evidence, resource="interfaces/errors", after=value)
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="pre_existing" if total else "normal",
+        message=f"Interface error counter total is {total}",
+        evidence=evidence,
+        resource="interfaces/errors",
+        after=value,
+    )
 
 
 def _interface_identity(name: str) -> str:
@@ -1099,9 +1232,7 @@ def _evaluate_interface_utilization(snapshot, host, definition, effective):
     utilization = host_record["common"].get("interface_utilization")
     evidence = _source_evidence(snapshot, host, "interface_counters_table")
     if utilization is None:
-        if _optional_uncollected(
-            snapshot, host, ("interface_counters_table",)
-        ):
+        if _optional_uncollected(snapshot, host, ("interface_counters_table",)):
             return _unknown(
                 definition,
                 host,
@@ -1130,8 +1261,8 @@ def _evaluate_interface_utilization(snapshot, host, definition, effective):
             [*evidence, *_source_evidence(snapshot, host, "interface_status")],
             resource="interfaces/utilization",
         )
-    thresholds = effective.get("spec", {}).get("thresholds", {}).get(
-        "interface_utilization", {}
+    thresholds = (
+        effective.get("spec", {}).get("thresholds", {}).get("interface_utilization", {})
     )
     info_percent = float(thresholds.get("info_percent", 50))
     warn_percent = float(thresholds.get("warn_percent", 70))
@@ -1188,8 +1319,7 @@ def _evaluate_interface_utilization(snapshot, host, definition, effective):
         result, display_severity = "PASS", None
     direction = (
         "input"
-        if float(peak_value["input_percent"])
-        >= float(peak_value["output_percent"])
+        if float(peak_value["input_percent"]) >= float(peak_value["output_percent"])
         else "output"
     )
     return _check(
@@ -1224,10 +1354,32 @@ def _evaluate_port_channels(snapshot, host, definition, _effective):
     evidence = _source_evidence(snapshot, host, "port_channel_summary")
     if value is None:
         if _optional_uncollected(snapshot, host, ("port_channel_summary",)):
-            return _unknown(definition, host, "Port-channel status was not collected", [], resource="port-channels")
-        return _unknown(definition, host, "Port-channel status is unavailable", evidence, resource="port-channels")
+            return _unknown(
+                definition,
+                host,
+                "Port-channel status was not collected",
+                [],
+                resource="port-channels",
+            )
+        return _unknown(
+            definition,
+            host,
+            "Port-channel status is unavailable",
+            evidence,
+            resource="port-channels",
+        )
     if not value.get("applicable", True):
-        return _check(check_id=definition["id"], profile=definition["profile"], host=host, result="NOT_APPLICABLE", classification="normal", message="Port-channel is not configured", evidence=evidence, resource="port-channels", after=value)
+        return _check(
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
+            message="Port-channel is not configured",
+            evidence=evidence,
+            resource="port-channels",
+            after=value,
+        )
     unhealthy = sorted(
         name
         for name, channel in value.get("channels", {}).items()
@@ -1238,8 +1390,22 @@ def _evaluate_port_channels(snapshot, host, definition, _effective):
         )
     )
     result = "FAIL" if unhealthy else "PASS"
-    message = "Port-channels and members are bundled" if not unhealthy else "Unhealthy port-channels: " + ", ".join(unhealthy)
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="target_not_ready" if unhealthy else "normal", message=message, evidence=evidence, resource="port-channels", after=value)
+    message = (
+        "Port-channels and members are bundled"
+        if not unhealthy
+        else "Unhealthy port-channels: " + ", ".join(unhealthy)
+    )
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="target_not_ready" if unhealthy else "normal",
+        message=message,
+        evidence=evidence,
+        resource="port-channels",
+        after=value,
+    )
 
 
 def _evaluate_reload(
@@ -1352,15 +1518,32 @@ def _evaluate_route_count(
     )
 
 
+def _ospf_observation(snapshot, host):
+    from .ospf_applicability import optional_ospf_absence
+
+    record = snapshot["hosts"][host]
+    value = record["common"].get("routing_neighbors", {}).get("ospf")
+    evidence = _source_evidence(snapshot, host, "ospf_neighbors")
+    if value is None and (reason := optional_ospf_absence(record)):
+        value = {"applicable": False, "processes": {}, "reason": reason}
+        evidence += _source_evidence(snapshot, host, "running_config")
+    return value, evidence
+
+
 def _evaluate_ospf(
     snapshot: Mapping[str, Any],
     host: str,
     definition: Mapping[str, Any],
     _effective_profile: Mapping[str, Any],
 ) -> dict[str, Any]:
-    ospf = snapshot["hosts"][host]["common"].get("routing_neighbors", {}).get("ospf")
-    evidence = _source_evidence(snapshot, host, "ospf_neighbors")
+    ospf, evidence = _ospf_observation(snapshot, host)
     if ospf is None:
+        if "ospf_neighbors" in snapshot["hosts"][host]["sources"]:
+            return _unknown(
+                definition, host,
+                "OSPF state could not be parsed; review the neighbor output and running Config",
+                evidence, resource="routing/ospf",
+            )
         return _check(
             check_id=definition["id"],
             profile=definition["profile"],
@@ -1378,7 +1561,7 @@ def _evaluate_ospf(
             host=host,
             result="NOT_APPLICABLE",
             classification="normal",
-            message="OSPF is not configured",
+            message=ospf.get("reason", "OSPF is not configured"),
             evidence=evidence,
             resource="routing/ospf",
         )
@@ -1418,9 +1601,7 @@ def _bgp_ipv4_unhealthy(value: Mapping[str, Any]) -> list[str]:
 def _configured_bgp_neighbors(
     snapshot: Mapping[str, Any], host: str, afi: str
 ) -> tuple[list[dict[str, Any]], bool, bool]:
-    config = snapshot["hosts"][host]["common"].get(
-        "routing_neighbor_config"
-    )
+    config = snapshot["hosts"][host]["common"].get("routing_neighbor_config")
     if not isinstance(config, Mapping):
         return [], False, False
     expected_af = f"{afi}-unicast"
@@ -1466,8 +1647,8 @@ def _evaluate_bgp_ipv4(
 ) -> dict[str, Any]:
     bgp = snapshot["hosts"][host]["common"].get("routing_neighbors", {}).get("bgp_ipv4")
     evidence = _source_evidence(snapshot, host, "bgp_ipv4_summary")
-    configured_neighbors, config_available, config_unresolved = _configured_bgp_neighbors(
-        snapshot, host, "ipv4"
+    configured_neighbors, config_available, config_unresolved = (
+        _configured_bgp_neighbors(snapshot, host, "ipv4")
     )
     if bgp is None:
         if config_available and (configured_neighbors or config_unresolved):
@@ -1622,9 +1803,11 @@ def _evaluate_bgp_dynamic_neighbors(snapshot, host, definition, _effective):
         afi = "ipv4" if network.version == 4 else "ipv6"
         source_id = f"bgp_{afi}_summary"
         summary_source = snapshot["hosts"][host]["sources"].get(source_id)
-        summary = snapshot["hosts"][host]["common"].get(
-            "routing_neighbors", {}
-        ).get(f"bgp_{afi}")
+        summary = (
+            snapshot["hosts"][host]["common"]
+            .get("routing_neighbors", {})
+            .get(f"bgp_{afi}")
+        )
         range_result = "PASS"
         matched: list[str] = []
         established: list[str] = []
@@ -1666,12 +1849,8 @@ def _evaluate_bgp_dynamic_neighbors(snapshot, host, definition, _effective):
         evidence.extend(_source_evidence(snapshot, host, source_id))
     result = max(results, key=lambda value: RESULT_ORDER[value])
     empty_ranges = [item["range"] for item in ranges if item["result"] == "WARN"]
-    unhealthy_ranges = [
-        item["range"] for item in ranges if item["result"] == "FAIL"
-    ]
-    unknown_ranges = [
-        item["range"] for item in ranges if item["result"] == "UNKNOWN"
-    ]
+    unhealthy_ranges = [item["range"] for item in ranges if item["result"] == "FAIL"]
+    unknown_ranges = [item["range"] for item in ranges if item["result"] == "UNKNOWN"]
     if unhealthy_ranges:
         message = "Dynamic BGP ranges have non-established neighbors: " + ", ".join(
             unhealthy_ranges
@@ -1888,44 +2067,100 @@ def _evaluate_evpn_bgp(
 
 
 def _evaluate_nve_peers(snapshot, host, definition, _effective):
-    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "nve_peers"
-    )
+    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("nve_peers")
     evidence = _source_evidence(snapshot, host, "nve_peers")
     if value is None:
-        return _unknown(definition, host, "NVE peer state is unavailable", evidence, resource="nve/peers")
+        return _unknown(
+            definition,
+            host,
+            "NVE peer state is unavailable",
+            evidence,
+            resource="nve/peers",
+        )
     if not value.get("applicable", True):
-        return _check(check_id=definition["id"], profile=definition["profile"], host=host, result="NOT_APPLICABLE", classification="normal", message="NVE is not configured", evidence=evidence, resource="nve/peers")
+        return _check(
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
+            message="NVE is not configured",
+            evidence=evidence,
+            resource="nve/peers",
+        )
     unhealthy = sorted(
         address
         for address, peer in value.get("peers", {}).items()
         if str(peer.get("state", "")).lower() != "up"
     )
     result = "FAIL" if unhealthy else "PASS"
-    message = "All observed NVE peers are up" if not unhealthy else "Unhealthy NVE peers: " + ", ".join(unhealthy)
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="normal" if result == "PASS" else "target_not_ready", message=message, evidence=evidence, resource="nve/peers", after=value)
+    message = (
+        "All observed NVE peers are up"
+        if not unhealthy
+        else "Unhealthy NVE peers: " + ", ".join(unhealthy)
+    )
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="normal" if result == "PASS" else "target_not_ready",
+        message=message,
+        evidence=evidence,
+        resource="nve/peers",
+        after=value,
+    )
 
 
 def _evaluate_nve_vnis(snapshot, host, definition, _effective):
-    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "nve_vnis"
-    )
+    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("nve_vnis")
     evidence = _source_evidence(snapshot, host, "nve_vni")
     if value is None:
-        return _unknown(definition, host, "NVE VNI state is unavailable", evidence, resource="nve/vnis")
+        return _unknown(
+            definition,
+            host,
+            "NVE VNI state is unavailable",
+            evidence,
+            resource="nve/vnis",
+        )
     if not value.get("applicable", True):
-        return _check(check_id=definition["id"], profile=definition["profile"], host=host, result="NOT_APPLICABLE", classification="normal", message="NVE is not configured", evidence=evidence, resource="nve/vnis")
+        return _check(
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
+            message="NVE is not configured",
+            evidence=evidence,
+            resource="nve/vnis",
+        )
     unhealthy = sorted(
         vni
         for vni, item in value.get("vnis", {}).items()
         if str(item.get("state", "")).lower() != "up"
     )
     result = "FAIL" if unhealthy else "PASS"
-    message = "All observed NVE VNIs are up" if not unhealthy else "Unhealthy NVE VNIs: " + ", ".join(unhealthy)
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="normal" if result == "PASS" else "target_not_ready", message=message, evidence=evidence, resource="nve/vnis", after=value)
+    message = (
+        "All observed NVE VNIs are up"
+        if not unhealthy
+        else "Unhealthy NVE VNIs: " + ", ".join(unhealthy)
+    )
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="normal" if result == "PASS" else "target_not_ready",
+        message=message,
+        evidence=evidence,
+        resource="nve/vnis",
+        after=value,
+    )
 
 
-def _overlay_operational_scope(config: Mapping[str, Any]) -> tuple[set[str], set[str], set[str]]:
+def _overlay_operational_scope(
+    config: Mapping[str, Any],
+) -> tuple[set[str], set[str], set[str]]:
     """Derive device-local VLAN, VRF, and SVI expectations from running config."""
     vlans = {
         str(vlan)
@@ -1962,19 +2197,45 @@ def _evaluate_overlay_resource_state(
         *_source_evidence(snapshot, host, command_id),
     ]
     if config is None:
-        return _unknown(definition, host, "Overlay running-config evidence is unavailable", evidence, resource=f"overlay/{kind}")
-    expected = dict(zip(("vlan", "vrf", "svi"), _overlay_operational_scope(config)))[kind]
+        return _unknown(
+            definition,
+            host,
+            "Overlay running-config evidence is unavailable",
+            evidence,
+            resource=f"overlay/{kind}",
+        )
+    expected = dict(zip(("vlan", "vrf", "svi"), _overlay_operational_scope(config)))[
+        kind
+    ]
     if not expected:
-        return _check(check_id=definition["id"], profile=definition["profile"], host=host, result="NOT_APPLICABLE", classification="normal", message=f"No overlay {kind.upper()} is configured", evidence=evidence, resource=f"overlay/{kind}")
+        return _check(
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
+            message=f"No overlay {kind.upper()} is configured",
+            evidence=evidence,
+            resource=f"overlay/{kind}",
+        )
 
     field = {"vlan": "vlans", "vrf": "vrfs", "svi": "svis"}[kind]
     value = profile.get(field)
     if value is None:
-        return _unknown(definition, host, f"{kind.upper()} operational state is unavailable", evidence, resource=f"overlay/{kind}")
+        return _unknown(
+            definition,
+            host,
+            f"{kind.upper()} operational state is unavailable",
+            evidence,
+            resource=f"overlay/{kind}",
+        )
     member = "interfaces" if kind == "svi" else field
     observed = value.get(member, {})
     failures: list[str] = []
-    for name in sorted(expected, key=lambda item: (not item.isdigit(), int(item) if item.isdigit() else item)):
+    for name in sorted(
+        expected,
+        key=lambda item: (not item.isdigit(), int(item) if item.isdigit() else item),
+    ):
         key = f"Vlan{name}" if kind == "svi" else name
         item = observed.get(key if kind == "svi" else name)
         if item is None:
@@ -2000,33 +2261,74 @@ def _evaluate_overlay_resource_state(
         if not failures
         else f"Unhealthy overlay {label}(s): " + ", ".join(failures)
     )
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="normal" if result == "PASS" else "target_not_ready", message=message, evidence=evidence, resource=f"overlay/{kind}", after={"expected": sorted(expected), "failures": failures})
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="normal" if result == "PASS" else "target_not_ready",
+        message=message,
+        evidence=evidence,
+        resource=f"overlay/{kind}",
+        after={"expected": sorted(expected), "failures": failures},
+    )
 
 
 def _evaluate_vlan_operational(snapshot, host, definition, _effective):
-    return _evaluate_overlay_resource_state(snapshot, host, definition, kind="vlan", command_id="vlan_brief")
+    return _evaluate_overlay_resource_state(
+        snapshot, host, definition, kind="vlan", command_id="vlan_brief"
+    )
 
 
 def _evaluate_vrf_operational(snapshot, host, definition, _effective):
-    return _evaluate_overlay_resource_state(snapshot, host, definition, kind="vrf", command_id="vrf")
+    return _evaluate_overlay_resource_state(
+        snapshot, host, definition, kind="vrf", command_id="vrf"
+    )
 
 
 def _evaluate_svi_operational(snapshot, host, definition, _effective):
-    return _evaluate_overlay_resource_state(snapshot, host, definition, kind="svi", command_id="interface_brief")
+    return _evaluate_overlay_resource_state(
+        snapshot, host, definition, kind="svi", command_id="interface_brief"
+    )
 
 
 def _evaluate_evpn_routes(snapshot, host, definition, _effective):
-    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "evpn_routes"
+    value = (
+        snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("evpn_routes")
     )
     evidence = _source_evidence(snapshot, host, "bgp_l2vpn_evpn")
     if value is None:
-        return _unknown(definition, host, "EVPN route state is unavailable", evidence, resource="bgp/evpn/routes")
+        return _unknown(
+            definition,
+            host,
+            "EVPN route state is unavailable",
+            evidence,
+            resource="bgp/evpn/routes",
+        )
     if not value.get("applicable", True):
-        return _check(check_id=definition["id"], profile=definition["profile"], host=host, result="NOT_APPLICABLE", classification="normal", message="EVPN BGP is not configured", evidence=evidence, resource="bgp/evpn/routes")
+        return _check(
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
+            message="EVPN BGP is not configured",
+            evidence=evidence,
+            resource="bgp/evpn/routes",
+        )
     count = int(value.get("route_count", 0))
     result = "PASS" if count else "WARN"
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="normal" if result == "PASS" else "pre_existing", message=f"Observed EVPN route count is {count}", evidence=evidence, resource="bgp/evpn/routes", after=value)
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="normal" if result == "PASS" else "pre_existing",
+        message=f"Observed EVPN route count is {count}",
+        evidence=evidence,
+        resource="bgp/evpn/routes",
+        after=value,
+    )
 
 
 def _prefix_list_decision(
@@ -2127,11 +2429,10 @@ def _type5_expectations(
                             expected.append(item)
                         elif any(decision is None for decision in decisions):
                             unknown.append(item)
-    unique = {
-        (item["vrf"], item["family"], item["prefix"]): item for item in expected
-    }
+    unique = {(item["vrf"], item["family"], item["prefix"]): item for item in expected}
     unknown_unique = {
-        (item["vrf"], item["family"], item["prefix"]): item for item in unknown
+        (item["vrf"], item["family"], item["prefix"]): item
+        for item in unknown
         if (item["vrf"], item["family"], item["prefix"]) not in unique
     }
     return list(unique.values()), list(unknown_unique.values())
@@ -2186,8 +2487,8 @@ def _has_type5(
     if route_indexes is not None:
         routes_by_prefix = route_indexes["evpn"].get(host)
         return None if routes_by_prefix is None else prefix in routes_by_prefix
-    routes = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "evpn_routes"
+    routes = (
+        snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("evpn_routes")
     )
     if routes is None or not routes.get("applicable", True):
         return None
@@ -2200,8 +2501,8 @@ def _has_type5(
 def _type5_origin_scope(
     snapshot: Mapping[str, Any], host: str
 ) -> tuple[list[str], set[str]] | None:
-    origin_nve = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "nve_interface"
+    origin_nve = (
+        snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("nve_interface")
     )
     if not origin_nve or not origin_nve.get("applicable", True):
         return None
@@ -2245,8 +2546,8 @@ def _has_origin_type5(
             )
             for route in matching
         )
-    routes = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "evpn_routes"
+    routes = (
+        snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("evpn_routes")
     )
     if routes is None or not routes.get("applicable", True):
         return None
@@ -2279,8 +2580,8 @@ def _has_vrf_route(
         if families is None or family not in families:
             return None
         return (vrf, prefix) in families[family]
-    value = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "vrf_routes"
+    value = (
+        snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("vrf_routes")
     )
     if value is None:
         return None
@@ -2291,14 +2592,11 @@ def _has_vrf_route(
         "routes", family_value if isinstance(family_value, list) else []
     )
     return any(
-        route.get("vrf") == vrf and route.get("prefix") == prefix
-        for route in routes
+        route.get("vrf") == vrf and route.get("prefix") == prefix for route in routes
     )
 
 
-def _evpn_route_targets(
-    vrf_config: Mapping[str, Any], *, direction: str
-) -> set[str]:
+def _evpn_route_targets(vrf_config: Mapping[str, Any], *, direction: str) -> set[str]:
     targets: set[str] = set()
     for af in vrf_config.get("address_families", {}).values():
         for command in af.get("commands", []):
@@ -2340,32 +2638,45 @@ def _evaluate_type5_prefix_propagation(
     ]
     if config is None:
         return _unknown(
-            definition, host, "Overlay configuration is unavailable", evidence,
+            definition,
+            host,
+            "Overlay configuration is unavailable",
+            evidence,
             resource="bgp/evpn/type-5",
         )
     expected, unresolved = _type5_expectations(config)
     if not expected:
         if unresolved:
             return _check(
-                check_id=definition["id"], profile=definition["profile"], host=host,
-                result="UNKNOWN", classification="collection_error",
+                check_id=definition["id"],
+                profile=definition["profile"],
+                host=host,
+                result="UNKNOWN",
+                classification="collection_error",
                 message="Type-5 advertisement policy could not be resolved safely",
-                evidence=evidence, resource="bgp/evpn/type-5",
+                evidence=evidence,
+                resource="bgp/evpn/type-5",
                 after={"unresolved_prefixes": unresolved},
             )
         return _check(
-            check_id=definition["id"], profile=definition["profile"], host=host,
-            result="NOT_APPLICABLE", classification="normal",
+            check_id=definition["id"],
+            profile=definition["profile"],
+            host=host,
+            result="NOT_APPLICABLE",
+            classification="normal",
             message="No connected prefix is configured for Type-5 advertisement",
-            evidence=evidence, resource="bgp/evpn/type-5",
+            evidence=evidence,
+            resource="bgp/evpn/type-5",
         )
 
     role_devices = (
         resolved_roles.get("spec", {}).get("devices", {})
-        if resolved_roles is not None else {}
+        if resolved_roles is not None
+        else {}
     )
     rr_hosts = sorted(
-        candidate for candidate, role in role_devices.items()
+        candidate
+        for candidate, role in role_devices.items()
         if "evpn-route-reflector" in role.get("functions", {})
     )
     origin_scope = _type5_origin_scope(snapshot, host)
@@ -2379,9 +2690,9 @@ def _evaluate_type5_prefix_propagation(
             role = role_devices.get(candidate, {})
             if role and role.get("topology_role") not in {"leaf", "border-gateway"}:
                 continue
-            candidate_config = candidate_data["profiles"].get(
-                "nxos-overlay", {}
-            ).get("config", {})
+            candidate_config = (
+                candidate_data["profiles"].get("nxos-overlay", {}).get("config", {})
+            )
             candidate_vrf = candidate_config.get("vrfs", {}).get(item["vrf"], {})
             origin_vrf = config.get("vrfs", {}).get(item["vrf"], {})
             imports, _selection_basis = _imports_type5(origin_vrf, candidate_vrf)
@@ -2404,9 +2715,7 @@ def _evaluate_type5_prefix_propagation(
         }
         receiver_state = {
             receiver: {
-                "type5": _has_type5(
-                    snapshot, receiver, item["prefix"], route_indexes
-                ),
+                "type5": _has_type5(snapshot, receiver, item["prefix"], route_indexes),
                 "vrf_route": _has_vrf_route(
                     snapshot,
                     receiver,
@@ -2421,24 +2730,30 @@ def _evaluate_type5_prefix_propagation(
             state["type5"] is not None and state["vrf_route"] is not None
             for state in receiver_state.values()
         )
-        findings.append({
-            **item,
-            "origin_type5": origin_present,
-            "origin_devices": origin_members,
-            "origin_next_hops": sorted(origin_next_hops),
-            "route_reflectors": rr_state,
-            "receivers": receiver_state,
-            "receiver_coverage": f"{covered_receivers}/{len(receivers)}",
-        })
-
-    unknown_state = bool(unresolved) or not rr_hosts or any(
-        finding["origin_type5"] is None
-        or any(value is None for value in finding["route_reflectors"].values())
-        or any(
-            state["type5"] is None or state["vrf_route"] is None
-            for state in finding["receivers"].values()
+        findings.append(
+            {
+                **item,
+                "origin_type5": origin_present,
+                "origin_devices": origin_members,
+                "origin_next_hops": sorted(origin_next_hops),
+                "route_reflectors": rr_state,
+                "receivers": receiver_state,
+                "receiver_coverage": f"{covered_receivers}/{len(receivers)}",
+            }
         )
-        for finding in findings
+
+    unknown_state = (
+        bool(unresolved)
+        or not rr_hosts
+        or any(
+            finding["origin_type5"] is None
+            or any(value is None for value in finding["route_reflectors"].values())
+            or any(
+                state["type5"] is None or state["vrf_route"] is None
+                for state in finding["receivers"].values()
+            )
+            for finding in findings
+        )
     )
     failed = any(
         finding["origin_type5"] is False
@@ -2454,58 +2769,91 @@ def _evaluate_type5_prefix_propagation(
     unknowns: list[dict[str, Any]] = []
     for finding in findings:
         context = {"vrf": finding["vrf"], "prefix": finding["prefix"]}
-        if finding["origin_type5"] is False:
-            failures.append({
-                **context,
-                "stage": "ORIGIN",
-                "devices": finding["origin_devices"],
-                "reason": "expected origin path is missing",
-            })
-        elif finding["origin_type5"] is None:
+        if not rr_hosts:
             unknowns.append({
-                **context, "stage": "ORIGIN", "devices": finding["origin_devices"],
-                "reason": "origin evidence is unavailable",
+                **context,
+                "stage": "EVPN_RR",
+                "devices": [],
+                "reason": "関連 EVPN RR の観測対象がありません。role/function と観測範囲を確認し、RR を含めて Before から収集してください。",
             })
+        if finding["origin_type5"] is False:
+            failures.append(
+                {
+                    **context,
+                    "stage": "ORIGIN",
+                    "devices": finding["origin_devices"],
+                    "reason": "expected origin path is missing",
+                }
+            )
+        elif finding["origin_type5"] is None:
+            unknowns.append(
+                {
+                    **context,
+                    "stage": "ORIGIN",
+                    "devices": finding["origin_devices"],
+                    "reason": "origin evidence is unavailable",
+                }
+            )
         failed_rr = sorted(
-            device for device, state in finding["route_reflectors"].items()
+            device
+            for device, state in finding["route_reflectors"].items()
             if state is False
         )
         unknown_rr = sorted(
-            device for device, state in finding["route_reflectors"].items()
+            device
+            for device, state in finding["route_reflectors"].items()
             if state is None
         )
         if failed_rr:
-            failures.append({
-                **context, "stage": "EVPN_RR", "devices": failed_rr,
-                "reason": "Type-5 route is missing",
-            })
+            failures.append(
+                {
+                    **context,
+                    "stage": "EVPN_RR",
+                    "devices": failed_rr,
+                    "reason": "Type-5 route is missing",
+                }
+            )
         if unknown_rr:
-            unknowns.append({
-                **context, "stage": "EVPN_RR", "devices": unknown_rr,
-                "reason": "route evidence is unavailable",
-            })
+            unknowns.append(
+                {
+                    **context,
+                    "stage": "EVPN_RR",
+                    "devices": unknown_rr,
+                    "reason": "route evidence is unavailable",
+                }
+            )
         for field, stage, reason in (
             ("type5", "RECEIVER_TYPE5", "Type-5 route is missing"),
             ("vrf_route", "RECEIVER_VRF_ROUTE", "VRF route is missing"),
         ):
             failed_devices = sorted(
-                device for device, state in finding["receivers"].items()
+                device
+                for device, state in finding["receivers"].items()
                 if state[field] is False
             )
             unknown_devices = sorted(
-                device for device, state in finding["receivers"].items()
+                device
+                for device, state in finding["receivers"].items()
                 if state[field] is None
             )
             if failed_devices:
-                failures.append({
-                    **context, "stage": stage, "devices": failed_devices,
-                    "reason": reason,
-                })
+                failures.append(
+                    {
+                        **context,
+                        "stage": stage,
+                        "devices": failed_devices,
+                        "reason": reason,
+                    }
+                )
             if unknown_devices:
-                unknowns.append({
-                    **context, "stage": stage, "devices": unknown_devices,
-                    "reason": "evidence is unavailable",
-                })
+                unknowns.append(
+                    {
+                        **context,
+                        "stage": stage,
+                        "devices": unknown_devices,
+                        "reason": "evidence is unavailable",
+                    }
+                )
 
     total_receivers = sum(len(finding["receivers"]) for finding in findings)
     covered_receivers = sum(
@@ -2554,12 +2902,20 @@ def _evaluate_type5_prefix_propagation(
             f"prefix(es) passed; {receiver_text}"
         )
     return _check(
-        check_id=definition["id"], profile=definition["profile"], host=host,
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
         result=result,
-        classification=("normal" if result == "PASS" else
-                        "target_not_ready" if result == "FAIL" else "collection_error"),
+        classification=(
+            "normal"
+            if result == "PASS"
+            else "target_not_ready"
+            if result == "FAIL"
+            else "collection_error"
+        ),
         message=message,
-        evidence=evidence, resource="bgp/evpn/type-5",
+        evidence=evidence,
+        resource="bgp/evpn/type-5",
         after={
             "mode": "full",
             "failures": failures,
@@ -2570,7 +2926,9 @@ def _evaluate_type5_prefix_propagation(
     )
 
 
-def _configured_function(config: Mapping[str, Any] | None, function_name: str) -> bool | None:
+def _configured_function(
+    config: Mapping[str, Any] | None, function_name: str
+) -> bool | None:
     if config is None:
         return None
     if function_name == "vtep":
@@ -2655,11 +3013,17 @@ def _evaluate_function_expectation(
         profile=definition["profile"],
         host=host,
         result=result,
-        classification="normal" if result in {"PASS", "NOT_APPLICABLE"} else "target_not_ready",
+        classification="normal"
+        if result in {"PASS", "NOT_APPLICABLE"}
+        else "target_not_ready",
         message=f"{function_name} is {'configured' if configured else 'not configured'} (expectation: {expectation})",
         evidence=evidence,
         resource=f"functions/{function_name}",
-        after={"expectation": expectation, "configured": configured, "source": function["source"]},
+        after={
+            "expectation": expectation,
+            "configured": configured,
+            "source": function["source"],
+        },
     )
 
 
@@ -2670,6 +3034,7 @@ SINGLE_EVALUATORS: dict[
         dict[str, Any],
     ],
 ] = {
+    "eos_observation": evaluate_eos_observation,
     "collection_complete": _evaluate_collection,
     "system_identity": _evaluate_system,
     "hostname_identity": _evaluate_hostname_identity,
@@ -2753,10 +3118,15 @@ def _overlay_check_applies(
         return True
     evaluator = str(definition["evaluator"])
     functions = resolved_roles["spec"]["devices"][host]["functions"]
-    config = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get(
-        "config"
-    )
-    if evaluator in {"nve_interface_health", "nve_peer_health", "nve_vni_health", "vlan_operational_health", "vrf_operational_health", "svi_operational_health"}:
+    config = snapshot["hosts"][host]["profiles"].get("nxos-overlay", {}).get("config")
+    if evaluator in {
+        "nve_interface_health",
+        "nve_peer_health",
+        "nve_vni_health",
+        "vlan_operational_health",
+        "vrf_operational_health",
+        "svi_operational_health",
+    }:
         return "vtep" in functions or _configured_function(config, "vtep") is True
     if evaluator in {
         "evpn_bgp_health",
@@ -2838,7 +3208,9 @@ def evaluate_snapshot(
     effective = _validate_inputs(snapshot, resolved_profiles)
     from .route_diff import assess_routes, route_check
 
-    route_assessment = assess_routes(snapshot, snapshot, effective, (route_bundle, route_bundle), single=True)
+    route_assessment = assess_routes(
+        snapshot, snapshot, effective, (route_bundle, route_bundle), single=True
+    )
     type5_route_indexes = (
         _build_type5_route_indexes(snapshot)
         if any(
@@ -2880,8 +3252,7 @@ def evaluate_snapshot(
                     )
                     if not execute:
                         if not any(
-                            item["host"] == host
-                            and item["profile"] == profile_name
+                            item["host"] == host and item["profile"] == profile_name
                             for item in unexecuted_hosts
                         ):
                             unexecuted_hosts.append(
@@ -2973,9 +3344,7 @@ def evaluate_snapshot(
                 resolved_roles, host
             )
             if execute:
-                for function_name, function in sorted(
-                    role_data["functions"].items()
-                ):
+                for function_name, function in sorted(role_data["functions"].items()):
                     checks.append(
                         _evaluate_function_expectation(
                             snapshot, host, function_name, function
@@ -3262,22 +3631,50 @@ def _compare_interfaces(before, after, host, definition, effective):
     old_check = _evaluate_interfaces(before, host, definition, effective)
     check["evidence"] = old_check["evidence"] + check["evidence"]
     if "after" not in check or "after" not in old_check:
-        check.update(result="UNKNOWN", classification="collection_error", message="Interface comparison requires parsed status in both phases")
+        check.update(
+            result="UNKNOWN",
+            classification="collection_error",
+            message="Interface comparison requires parsed status in both phases",
+        )
         return check
     old_view, new_view = old_check["after"], check["after"]
     before_value, after_value = old_view["interfaces"], new_view["interfaces"]
-    before_up = {name for name, item in before_value.items() if item.get("operational_state") == "up"}
-    after_up = {name for name, item in after_value.items() if item.get("operational_state") == "up"}
+    before_up = {
+        name
+        for name, item in before_value.items()
+        if item.get("operational_state") == "up"
+    }
+    after_up = {
+        name
+        for name, item in after_value.items()
+        if item.get("operational_state") == "up"
+    }
     uncertain = {
-        name for view in (before_value, after_value) for name, item in view.items()
+        name
+        for view in (before_value, after_value)
+        for name, item in view.items()
         if item.get("operational_state") not in {"up", "down"}
     }
     lost = sorted(before_up - after_up - uncertain)
     check["before"] = before_value
     if lost:
-        check.update(result="FAIL", classification="regression", message="Interface regression: " + ", ".join(lost) + "; " + check["message"])
-    elif (uncertain or old_view["interface_state_conflicts"]) and check["result"] != "FAIL":
-        check.update(result="UNKNOWN", classification="collection_error", message="Interface comparison has conflicting or unknown state; " + check["message"])
+        check.update(
+            result="FAIL",
+            classification="regression",
+            message="Interface regression: "
+            + ", ".join(lost)
+            + "; "
+            + check["message"],
+        )
+    elif (uncertain or old_view["interface_state_conflicts"]) and check[
+        "result"
+    ] != "FAIL":
+        check.update(
+            result="UNKNOWN",
+            classification="collection_error",
+            message="Interface comparison has conflicting or unknown state; "
+            + check["message"],
+        )
     return check
 
 
@@ -3328,7 +3725,7 @@ def _compare_interface_errors(before, after, host, definition, effective):
     if old is None or new is None:
         return _evaluate_interface_errors(after, host, definition, effective)
     deltas: dict[str, dict[str, int]] = {}
-    reset = False
+    decreases = []
     new_counter = False
     for interface, counters in new.items():
         for name, value in counters.items():
@@ -3339,13 +3736,26 @@ def _compare_interface_errors(before, after, host, definition, effective):
                     new_counter = True
                 continue
             if value < previous:
-                reset = True
+                decreases.append((interface, name, previous, value))
             elif value > previous:
                 deltas.setdefault(interface, {})[name] = value - previous
     evidence = [*_combined_evidence(before, after, host, "interface_errors")]
-    if reset:
-        return _unknown(definition, host, "Interface error counter decreased without a proven reset", evidence, resource="interfaces/errors")
-    maximum = max((value for counters in deltas.values() for value in counters.values()), default=0)
+    if decreases:
+        examples = ", ".join(
+            f"{interface} {name} {previous} -> {value}"
+            for interface, name, previous, value in sorted(decreases)[:3]
+        )
+        return _unknown(
+            definition,
+            host,
+            f"Interface error counter decreased without a proven reset ({len(decreases)}): {examples}",
+            evidence,
+            resource="interfaces/errors",
+        )
+    maximum = max(
+        (value for counters in deltas.values() for value in counters.values()),
+        default=0,
+    )
     policy = effective["spec"].get("thresholds", {}).get("interface_errors", {})
     warn = int(policy.get("warn_delta", 1))
     fail = int(policy.get("fail_delta", 100))
@@ -3358,7 +3768,18 @@ def _compare_interface_errors(before, after, host, definition, effective):
         if maximum >= warn
         else "PASS"
     )
-    return _check(check_id=definition["id"], profile=definition["profile"], host=host, result=result, classification="regression" if result != "PASS" else "normal", message=f"Maximum interface error counter delta is {maximum} (warn: {warn}, fail: {fail})", evidence=evidence, resource="interfaces/errors", before=old, after={"counters": new, "deltas": deltas})
+    return _check(
+        check_id=definition["id"],
+        profile=definition["profile"],
+        host=host,
+        result=result,
+        classification="regression" if result != "PASS" else "normal",
+        message=f"Maximum interface error counter delta is {maximum} (warn: {warn}, fail: {fail})",
+        evidence=evidence,
+        resource="interfaces/errors",
+        before=old,
+        after={"counters": new, "deltas": deltas},
+    )
 
 
 def _compare_port_channels(before, after, host, definition, effective):
@@ -3373,11 +3794,20 @@ def _compare_port_channels(before, after, host, definition, effective):
         new_channel = new.get("channels", {}).get(name, {})
         if channel.get("up") and not new_channel.get("up"):
             lost.append(name)
-        lost.extend(f"{name}/{member}" for member in sorted(old_members - set(new_channel.get("bundled_members", []))))
+        lost.extend(
+            f"{name}/{member}"
+            for member in sorted(
+                old_members - set(new_channel.get("bundled_members", []))
+            )
+        )
     check = deepcopy(check)
     check["before"] = old
     if lost:
-        check.update(result="FAIL", classification="regression", message="Port-channel regression: " + ", ".join(lost))
+        check.update(
+            result="FAIL",
+            classification="regression",
+            message="Port-channel regression: " + ", ".join(lost),
+        )
     return check
 
 
@@ -3528,21 +3958,23 @@ def _compare_ospf(
     host: str,
     definition: Mapping[str, Any],
 ) -> dict[str, Any]:
-    before_value = (
-        before["hosts"][host]["common"].get("routing_neighbors", {}).get("ospf")
+    before_value, before_evidence = _ospf_observation(before, host)
+    after_value, after_evidence = _ospf_observation(after, host)
+    evidence = before_evidence + after_evidence
+    unobserved = before_value is None and after_value is None and not evidence
+    unconfigured = (
+        before_value is not None and after_value is not None
+        and before_value.get("applicable") is False
+        and after_value.get("applicable") is False
     )
-    after_value = (
-        after["hosts"][host]["common"].get("routing_neighbors", {}).get("ospf")
-    )
-    evidence = _combined_evidence(before, after, host, "ospf_neighbors")
-    if before_value is None and after_value is None:
+    if unobserved or unconfigured:
         return _check(
             check_id=definition["id"],
             profile=definition["profile"],
             host=host,
             result="NOT_APPLICABLE",
             classification="normal",
-            message="OSPF was not observed",
+            message="OSPF is not configured in before and after" if unconfigured else "OSPF was not observed",
             evidence=evidence,
             resource="routing/ospf",
         )
@@ -3821,14 +4253,10 @@ def _compare_evpn(
     )
     if before_bgp is None or after_bgp is None:
         before_config = (
-            before["hosts"][host]["profiles"]
-            .get("nxos-overlay", {})
-            .get("config", {})
+            before["hosts"][host]["profiles"].get("nxos-overlay", {}).get("config", {})
         )
         after_config = (
-            after["hosts"][host]["profiles"]
-            .get("nxos-overlay", {})
-            .get("config", {})
+            after["hosts"][host]["profiles"].get("nxos-overlay", {}).get("config", {})
         )
         if (
             before_config.get("evpn_bgp_configured") is False
@@ -3904,6 +4332,58 @@ def _compare_evpn(
     )
 
 
+def compare_check_observation(before_check, check, *, dynamic=False):
+    """Shared trend classification, including disappeared dynamic ranges."""
+    check = deepcopy(check)
+    check["before"] = before_check.get("after")
+    if (
+        RESULT_ORDER[check["result"]]
+        > RESULT_ORDER[before_check["result"]]
+    ):
+        check["classification"] = "regression"
+    elif (
+        RESULT_ORDER[check["result"]]
+        < RESULT_ORDER[before_check["result"]]
+    ):
+        check["classification"] = "improvement"
+    elif check["result"] in {"WARN", "FAIL", "UNKNOWN"}:
+        check["classification"] = "pre_existing"
+    if dynamic:
+        before_ranges = {
+            (
+                item.get("local_as"),
+                item.get("vrf"),
+                item.get("range"),
+            ): item
+            for item in (before_check.get("after") or {}).get(
+                "ranges", []
+            )
+        }
+        lost_ranges = []
+        for item in (check.get("after") or {}).get("ranges", []):
+            key = (
+                item.get("local_as"),
+                item.get("vrf"),
+                item.get("range"),
+            )
+            before_item = before_ranges.get(key, {})
+            if before_item.get(
+                "established_neighbors"
+            ) and not item.get("matched_neighbors"):
+                lost_ranges.append(str(item.get("range")))
+        if lost_ranges:
+            check.update(
+                result="FAIL",
+                classification="regression",
+                message=(
+                    "Dynamic BGP range regression; all observed "
+                    "neighbors disappeared: "
+                    + ", ".join(sorted(lost_ranges))
+                ),
+            )
+    return check
+
+
 def compare_snapshots(
     before: Mapping[str, Any],
     after: Mapping[str, Any],
@@ -3932,9 +4412,7 @@ def compare_snapshots(
             "normalizer_version"
         ):
             raise HealthEvaluationError("before/after link normalizer version mismatch")
-        if before_links.get("builder_version") != after_links.get(
-            "builder_version"
-        ):
+        if before_links.get("builder_version") != after_links.get("builder_version"):
             raise HealthEvaluationError("before/after link builder version mismatch")
         if before_links.get("policy_hashes") != after_links.get("policy_hashes"):
             raise HealthEvaluationError("before/after link policy hash mismatch")
@@ -4044,17 +4522,22 @@ def compare_snapshots(
                     definition["id"] = "border_evpn_bgp_health"
             if evaluator_name == "system_identity":
                 check = _compare_system(before, after, host, definition)
+            elif evaluator_name == "eos_observation":
+                from .eos import compare as compare_eos
+
+                check = compare_eos(before, after, host, definition, effective)
             elif evaluator_name == "hostname_identity":
                 before_check = _evaluate_hostname_identity(
                     before, host, definition, effective
                 )
-                check = _evaluate_hostname_identity(
-                    after, host, definition, effective
+                check = _evaluate_hostname_identity(after, host, definition, effective)
+                check["before"] = before_check.get(
+                    "after",
+                    {
+                        "result": before_check["result"],
+                        "message": before_check["message"],
+                    },
                 )
-                check["before"] = before_check.get("after", {
-                    "result": before_check["result"],
-                    "message": before_check["message"],
-                })
                 if before_check["result"] == "PASS" and check["result"] != "PASS":
                     check["classification"] = "regression"
                 elif before_check["result"] != "PASS" and check["result"] == "PASS":
@@ -4085,13 +4568,11 @@ def compare_snapshots(
                         "message": before_check["message"],
                     },
                 )
-                if RESULT_ORDER[check["result"]] > RESULT_ORDER[
-                    before_check["result"]
-                ]:
+                if RESULT_ORDER[check["result"]] > RESULT_ORDER[before_check["result"]]:
                     check["classification"] = "regression"
-                elif RESULT_ORDER[check["result"]] < RESULT_ORDER[
-                    before_check["result"]
-                ]:
+                elif (
+                    RESULT_ORDER[check["result"]] < RESULT_ORDER[before_check["result"]]
+                ):
                     check["classification"] = "improvement"
                 elif check["result"] in {"WARN", "FAIL", "UNKNOWN"}:
                     check["classification"] = "pre_existing"
@@ -4106,9 +4587,13 @@ def compare_snapshots(
             elif evaluator_name == "ntp_health":
                 check = _compare_ntp(before, after, host, definition, effective)
             elif evaluator_name == "interface_error_health":
-                check = _compare_interface_errors(before, after, host, definition, effective)
+                check = _compare_interface_errors(
+                    before, after, host, definition, effective
+                )
             elif evaluator_name == "port_channel_health":
-                check = _compare_port_channels(before, after, host, definition, effective)
+                check = _compare_port_channels(
+                    before, after, host, definition, effective
+                )
             elif evaluator_name == "route_diff":
                 check = route_check(route_assessment, host, definition)
             elif evaluator_name == "ipv4_route_count":
@@ -4137,10 +4622,16 @@ def compare_snapshots(
             elif evaluator_name in {"nve_peer_health", "nve_vni_health"}:
                 evaluator = SINGLE_EVALUATORS[evaluator_name]
                 check = evaluator(after, host, definition, effective)
-                field = "nve_peers" if evaluator_name == "nve_peer_health" else "nve_vnis"
+                field = (
+                    "nve_peers" if evaluator_name == "nve_peer_health" else "nve_vnis"
+                )
                 member = "peers" if evaluator_name == "nve_peer_health" else "vnis"
-                before_value = before["hosts"][host]["profiles"].get("nxos-overlay", {}).get(field)
-                after_value = after["hosts"][host]["profiles"].get("nxos-overlay", {}).get(field)
+                before_value = (
+                    before["hosts"][host]["profiles"].get("nxos-overlay", {}).get(field)
+                )
+                after_value = (
+                    after["hosts"][host]["profiles"].get("nxos-overlay", {}).get(field)
+                )
                 if before_value is not None and after_value is not None:
                     before_up = {
                         key
@@ -4162,14 +4653,27 @@ def compare_snapshots(
                         )
             elif evaluator_name == "evpn_route_health":
                 check = _evaluate_evpn_routes(after, host, definition, effective)
-                before_value = before["hosts"][host]["profiles"].get("nxos-overlay", {}).get("evpn_routes")
-                after_value = after["hosts"][host]["profiles"].get("nxos-overlay", {}).get("evpn_routes")
+                before_value = (
+                    before["hosts"][host]["profiles"]
+                    .get("nxos-overlay", {})
+                    .get("evpn_routes")
+                )
+                after_value = (
+                    after["hosts"][host]["profiles"]
+                    .get("nxos-overlay", {})
+                    .get("evpn_routes")
+                )
                 if before_value is not None and after_value is not None:
-                    lost = sorted(set(before_value.get("route_keys", [])) - set(after_value.get("route_keys", [])))
+                    lost = sorted(
+                        set(before_value.get("route_keys", []))
+                        - set(after_value.get("route_keys", []))
+                    )
                     check["before"] = before_value
                     if lost:
                         check.update(
-                            result="FAIL" if not after_value.get("route_count") else "WARN",
+                            result="FAIL"
+                            if not after_value.get("route_count")
+                            else "WARN",
                             classification="regression",
                             message=f"EVPN route regression: {len(lost)} route(s) lost",
                         )
@@ -4188,10 +4692,13 @@ def compare_snapshots(
                     resolved_roles,
                     before_type5_route_indexes,
                 )
-                check["before"] = before_check.get("after", {
-                    "result": before_check["result"],
-                    "message": before_check["message"],
-                })
+                check["before"] = before_check.get(
+                    "after",
+                    {
+                        "result": before_check["result"],
+                        "message": before_check["message"],
+                    },
+                )
                 if before_check["result"] == "PASS" and check["result"] != "PASS":
                     check["classification"] = "regression"
             elif evaluator_name in {
@@ -4202,10 +4709,13 @@ def compare_snapshots(
                 evaluator = SINGLE_EVALUATORS[evaluator_name]
                 before_check = evaluator(before, host, definition, effective)
                 check = evaluator(after, host, definition, effective)
-                check["before"] = before_check.get("after", {
-                    "result": before_check["result"],
-                    "message": before_check["message"],
-                })
+                check["before"] = before_check.get(
+                    "after",
+                    {
+                        "result": before_check["result"],
+                        "message": before_check["message"],
+                    },
+                )
                 if before_check["result"] == "PASS" and check["result"] != "PASS":
                     check["classification"] = "regression"
             else:
@@ -4240,52 +4750,9 @@ def compare_snapshots(
                             definition,
                             effective,
                         )
-                        check = deepcopy(check)
-                        check["before"] = before_check.get("after")
-                        if RESULT_ORDER[check["result"]] > RESULT_ORDER[
-                            before_check["result"]
-                        ]:
-                            check["classification"] = "regression"
-                        elif RESULT_ORDER[check["result"]] < RESULT_ORDER[
-                            before_check["result"]
-                        ]:
-                            check["classification"] = "improvement"
-                        elif check["result"] in {"WARN", "FAIL", "UNKNOWN"}:
-                            check["classification"] = "pre_existing"
-                        if evaluator_name == "bgp_dynamic_neighbor_health":
-                            before_ranges = {
-                                (
-                                    item.get("local_as"),
-                                    item.get("vrf"),
-                                    item.get("range"),
-                                ): item
-                                for item in (before_check.get("after") or {}).get(
-                                    "ranges", []
-                                )
-                            }
-                            lost_ranges = []
-                            for item in (check.get("after") or {}).get("ranges", []):
-                                key = (
-                                    item.get("local_as"),
-                                    item.get("vrf"),
-                                    item.get("range"),
-                                )
-                                before_item = before_ranges.get(key, {})
-                                if (
-                                    before_item.get("established_neighbors")
-                                    and not item.get("matched_neighbors")
-                                ):
-                                    lost_ranges.append(str(item.get("range")))
-                            if lost_ranges:
-                                check.update(
-                                    result="FAIL",
-                                    classification="regression",
-                                    message=(
-                                        "Dynamic BGP range regression; all observed "
-                                        "neighbors disappeared: "
-                                        + ", ".join(sorted(lost_ranges))
-                                    ),
-                                )
+                        check = compare_check_observation(
+                            before_check, check, dynamic=evaluator_name == "bgp_dynamic_neighbor_health"
+                        )
             checks.append(check)
         if (
             resolved_roles is not None
@@ -4300,9 +4767,19 @@ def compare_snapshots(
                     check = _evaluate_function_expectation(
                         after, host, function_name, function
                     )
-                    before_config = before["hosts"][host]["profiles"].get("nxos-overlay", {}).get("config")
-                    after_config = after["hosts"][host]["profiles"].get("nxos-overlay", {}).get("config")
-                    before_configured = _configured_function(before_config, function_name)
+                    before_config = (
+                        before["hosts"][host]["profiles"]
+                        .get("nxos-overlay", {})
+                        .get("config")
+                    )
+                    after_config = (
+                        after["hosts"][host]["profiles"]
+                        .get("nxos-overlay", {})
+                        .get("config")
+                    )
+                    before_configured = _configured_function(
+                        before_config, function_name
+                    )
                     after_configured = _configured_function(after_config, function_name)
                     check["before"] = {
                         "expectation": function["expectation"],

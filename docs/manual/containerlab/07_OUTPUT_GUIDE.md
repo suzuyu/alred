@@ -1,4 +1,38 @@
-# Output Guide
+# Containerlab の成果物ガイド
+
+## 機器台帳と結線表を作る
+
+Leaf と Spine をケーブル 1 本で接続する例です。新しい作業ディレクトリで、次の 2 ファイルを作ります。実機やコンテナに接続せずに試せます。
+
+まず、機器台帳 `hosts.txt` に管理 IP、機器名、OS を 1 台につき 1 行で記入します。
+
+```bash
+cat > hosts.txt <<'EOF'
+192.0.2.10 site-leaf01 # nxos
+192.0.2.11 site-spine01 # nxos
+EOF
+```
+
+次に、結線表 `cables.csv` に「どの機器のどのポートと、どの機器のどのポートをつなぐか」をケーブル 1 本につき 1 行で記入します。機器名は台帳と同じ表記にします。次の例は、Leaf の `Eth1/1` と Spine の `Eth1/1` を結ぶ配線です。
+
+```bash
+cat > cables.csv <<'EOF'
+src_node,src_if,dst_node,dst_if,enabled,description
+site-leaf01,Eth1/1,site-spine01,Eth1/1,true,uplink
+EOF
+```
+
+`src_node,src_if` はケーブルの片端、`dst_node,dst_if` はもう片端の機器名とポート名です。`enabled` が `true` の行を構成に含めます。`description` には接続の用途を記入できます。
+
+## 台帳と結線表からトポロジーを生成する
+
+[入力ファイルの作成](#機器台帳と結線表を作る)を終えたら、`hosts.txt` と `cables.csv` を置いたディレクトリで次を実行します。
+
+```bash
+alred init-clab --hosts hosts.txt --cables cables.csv --name demo
+```
+
+`output/init_clab_validation.md` で `errors: 0`、`output/topology.clab.yaml` でノード 2 台とリンク 1 本を確認してください。この YAML を使って[物理構成図を生成](../topology/04_OUTPUT_AND_TROUBLESHOOTING.md#結線表から物理構成図を生成する)できます。以下の表には、別途 LLDP の収集や Config の変換を行った場合の成果物も含みます。
 
 ## 1. 主な成果物
 

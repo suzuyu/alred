@@ -26,6 +26,8 @@ from .sections import prepare_sections, discovered_hosts
 from .discovery import directory_mapping
 from .report import write_route_report
 from .snapshot import build_snapshot, identity
+from .terminal import normalize_prefixed_terminal
+from ..transcript_prefix import MODES, VERSION, TranscriptPrefixError, transform
 
 
 class RouteCLIError(Exception):
@@ -100,11 +102,14 @@ def add_parser(subparsers):
     parser.add_argument('--after-label', default='after', help='After display label')
     parser.add_argument('--output-dir', default='./route_diff', help='Final report directory (default: ./route_diff); never overwrite a nonempty directory')
     parser.add_argument('--no-progress', action='store_true', help='Suppress progress on stderr')
+    for prefix in ('', 'before-', 'after-'):
+        parser.add_argument('--' + prefix + 'transcript-timestamp-prefix', choices=MODES,
+                            help='Explicit transcript prefix removal; side option overrides common option')
     parser.set_defaults(func=run)
     return parser
 
 
-def resolve_inputs(args, control):
+def resolve_inputs(args, control, evidence=None):
     control.checkpoint('resolve', 0, None, unit='sources')
     if any(not re.fullmatch(r'[A-Za-z0-9_.-]+', v) for v in args.vrf or []):
         raise RouteInputError('/vrf', 'VRF filters must be nonempty exact NX-OS names')
@@ -123,12 +128,28 @@ def resolve_inputs(args, control):
             cache[path] = physical[key]
         return cache[path]
 
-    def prepare(path):
+    def mode(side):
+        specific = getattr(args, side + '_transcript_timestamp_prefix', None)
+        return specific if specific is not None else getattr(args, 'transcript_timestamp_prefix', None) or 'none'
+
+    def prepare(path, side):
         path = Path(path).resolve()
         raw = capture(path)
-        key = id(raw)
+        key = (id(raw), mode(side), VERSION)
         if key not in prepared_cache:
-            prepared_cache[key] = prepare_sections(raw, control=control)
+            if mode(side) != 'none' and evidence is not None:
+                original = evidence / 'input-original' / side
+                original.mkdir(parents=True, exist_ok=True)
+                (original / (hashlib.sha256(str(path).encode()).hexdigest() + '.log')).write_bytes(raw)
+            input_id = side + '-' + hashlib.sha256(str(path).encode()).hexdigest()[:20]
+            try:
+                terminal = normalize_prefixed_terminal(raw, mode(side), control=control, input_id=input_id)
+            except TranscriptPrefixError as error:
+                if evidence is not None:
+                    _dump(evidence / 'transcript-error.json', dict(input_id=input_id, code=error.code,
+                          line=error.line, reason=error.reason, mode=mode(side), preprocessor_version=VERSION))
+                raise
+            prepared_cache[key] = prepare_sections(raw, control=control, terminal=terminal)
         return prepared_cache[key]
 
     directory_input = False
@@ -166,8 +187,8 @@ def resolve_inputs(args, control):
         host = args.host
         if args.input_format == 'nxos-transcript':
             detected = set()
-            for filename in (args.before, args.after):
-                per_source = discovered_hosts(prepare(filename))
+            for side, filename in (("before", args.before), ("after", args.after)):
+                per_source = discovered_hosts(prepare(filename, side))
                 if host is None and len(per_source) != 1:
                     raise RouteInputError('/host', 'cannot resolve one host from each transcript; specify --host or a source map')
                 detected.update(per_source)
@@ -190,6 +211,8 @@ def resolve_inputs(args, control):
     for host in mapping['spec']['hosts']:
         for side in ('before', 'after'):
             for source in host[side]:
+                if source['input_format'] != 'nxos-transcript' and mode(side) != 'none':
+                    raise RouteInputError('/arguments', 'timestamp prefix requires nxos-transcript')
                 path = (base / source['path']).resolve()
                 raw = capture(path)
                 try:
@@ -204,7 +227,7 @@ def resolve_inputs(args, control):
                 source_id = 'source-' + canonical_sha256(dict(host=host['host'], path=str(path), spec=source))[7:27]
                 requests.append(dict(side=side, device=host['host'], source_id=source_id, path=str(path),
                                      options={k: v for k, v in source.items() if k != 'path'}, raw=raw,
-                                     _prepared=prepare(path) if source['input_format'] == 'nxos-transcript' else None))
+                                     _prepared=prepare(path, side) if source['input_format'] == 'nxos-transcript' else None))
     policy = None
     if args.policy:
         captured['policy.yaml'] = capture(args.policy)
@@ -316,7 +339,6 @@ def execute(args, *, control=None):
     published = False
     try:
         initial_target = _empty_target(target)
-        requests, policy, review, captured = resolve_inputs(args, control)
         target.parent.mkdir(parents=True, exist_ok=True)
         lock = target.parent / ('.route-diff-lock-' + hashlib.sha256(target.name.encode()).hexdigest()[:24])
         try:
@@ -329,12 +351,26 @@ def execute(args, *, control=None):
         stage = Path(tempfile.mkdtemp(prefix='.route-diff-stage-', dir=target.parent))
         evidence = stage / 'evidence'
         evidence.mkdir()
+        requests, policy, review, captured = resolve_inputs(args, control, evidence)
         for name, raw in captured.items():
             (evidence / name).write_bytes(raw)
         for request in requests:
             directory = evidence / 'raw' / request['side']
             directory.mkdir(parents=True, exist_ok=True)
             (directory / (request['source_id'] + '.log')).write_bytes(request['raw'])
+        transformations = []
+        for request in requests:
+            prepared = request['_prepared']
+            prefix = prepared.terminal.transcript_prefix if prepared else None
+            if prefix is not None:
+                directory = evidence / 'preprocessed' / request['side']
+                directory.mkdir(parents=True, exist_ok=True)
+                (directory / (request['source_id'] + '.log')).write_bytes(transform(request['raw'], prefix['mode']).data)
+                transformations.append(dict(side=request['side'], source_id=request['source_id'], **prefix))
+                request['transcript_prefix'] = dict(mode=prefix['mode'], preprocessor_version=VERSION,
+                    preprocessed_path=f"evidence/preprocessed/{request['side']}/{request['source_id']}.log")
+        if transformations:
+            _dump(evidence / 'transcript-transformations.json', dict(schema_version=1, sources=transformations))
         resolved = dict(schema_version=1, kind='RouteDiffInput', af=args.af, vrfs=args.vrf,
                         labels=dict(before=args.before_label, after=args.after_label),
                         sources=[dict({k: v for k, v in r.items() if k not in ('raw', '_prepared')}, sha256='sha256:' + hashlib.sha256(r['raw']).hexdigest(),
@@ -400,6 +436,8 @@ def execute(args, *, control=None):
 
 
 def run(args):
+    if 'leading-bracket' in [getattr(args, key, None) for key in ('transcript_timestamp_prefix', 'before_transcript_timestamp_prefix', 'after_transcript_timestamp_prefix')]:
+        print('WARNING: leading-bracket removes arbitrary bracket content, including device output; originals are retained.', file=sys.stderr)
     cancelled = False
     def interrupt(signum, frame):
         nonlocal cancelled
@@ -417,7 +455,7 @@ def run(args):
     except RouteProcessingCancelled:
         print('COLLECTION_CANCELLED: route comparison interrupted', file=sys.stderr)
         return 130
-    except (RouteInputError, DocumentValidationError) as error:
+    except (RouteInputError, DocumentValidationError, TranscriptPrefixError) as error:
         print(f'VALIDATION_ERROR: {error}', file=sys.stderr)
         return 2
     except UnsupportedSchemaError as error:

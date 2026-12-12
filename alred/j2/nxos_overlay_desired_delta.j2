@@ -1,0 +1,6 @@
+! alred desired-state Config review; not an approved execution plan
+configure terminal
+{% for command in commands %}
+{{ command }}
+{% endfor %}
+end

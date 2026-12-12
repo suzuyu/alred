@@ -1,0 +1,76 @@
+name: Security
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 23 * * 5' # 毎週土曜 08:00（JST）
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile:
+          - uv.lock
+          - frontend/package-lock.json
+          - requirements.txt:packaging/linux/requirements-build.lock
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash scripts/install_security_tool.sh osv-scanner "$RUNNER_TEMP/tools"
+      - name: Audit locked dependencies
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: '"$RUNNER_TEMP/tools/osv-scanner" scan source --no-resolve -L "$LOCKFILE"'
+
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: bash scripts/install_security_tool.sh gitleaks "$RUNNER_TEMP/tools"
+      - name: Check history, including the checked-out revision
+        run: '"$RUNNER_TEMP/tools/gitleaks" git --redact=100 --log-opts="HEAD --branches --tags --remotes=origin" .'
+
+  python-security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install the locked Ruff version
+        run: |
+          version=$(python3 -c 'import tomllib; print(next(p["version"] for p in tomllib.load(open("uv.lock", "rb"))["package"] if p["name"] == "ruff"))')
+          python3 -m venv "$RUNNER_TEMP/ruff-env"
+          "$RUNNER_TEMP/ruff-env/bin/pip" install --disable-pip-version-check --only-binary=:all: --no-deps "ruff==$version"
+      - name: Check unsafe execution, cryptography and transport settings
+        run: python3 .github/check_security.py "$RUNNER_TEMP/ruff-env/bin/ruff"
+
+  published-binary:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: bash scripts/install_security_tool.sh osv-scanner "$RUNNER_TEMP/tools"
+      - name: Recheck the standard Linux binary in the public Latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=alred-linux-x86_64-glibc217
+          gh release download --repo suzuyu/alred --pattern "$name" --pattern "$name.cdx.json" --dir "$RUNNER_TEMP/latest"
+          PATH="$RUNNER_TEMP/tools:$PATH" python3 scripts/audit_release.py "$RUNNER_TEMP/latest/$name"

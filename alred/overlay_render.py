@@ -252,6 +252,8 @@ def _validate_svi(svi: Mapping[str, Any], vni: int) -> dict[str, Any]:
                 )
     result["mtu"] = result.get("mtu", 9216)
     if ipv6:
+        if result["mtu"] < 1280:
+            raise OverlayRenderError(f"L2VNI {vni} IPv6 SVI MTU must be at least 1280")
         link_local = result.get("ipv6_link_local", "fe80::1")
         try:
             address = ip_address(link_local)
@@ -439,7 +441,20 @@ def render_changeset(
             )
 
         actions: list[dict[str, Any]] = []
+        planned_vrfs = {item["vrf"] for item in desired["l3vnis"]}
         for l2 in desired["l2vnis"]:
+            vrf = l2.get("vrf")
+            if l2.get("svi") and vrf and vrf not in planned_vrfs:
+                existing = current.get("vrfs", {}).get(vrf)
+                if existing is None:
+                    raise OverlayRenderError(
+                        f"{host}: 既存 VRF {vrf} を before Config で確認できません。"
+                        "VRF 名・収集結果を確認するか、新規 VRF・L3VNI 作成を選択してください。"
+                    )
+                if l2.get("l3vni") is not None and existing.get("l3vni") != l2["l3vni"]:
+                    raise OverlayRenderError(
+                        f"{host}: VRF {vrf} の既存 L3VNI が指定した参照と一致しません。"
+                    )
             existing_vlan = current["vlans"].get(str(l2["vlan"]))
             existing_vni_vlans = [
                 vlan

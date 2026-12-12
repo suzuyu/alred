@@ -10,9 +10,7 @@ check ID ごとの目的・判定条件は [Overlay Profile Guide](./profiles/nx
 L3VNI 50002、新しいL2VNI 10020を追加します。VLANは機器ごとに異なり、
 `leaf01`では20、`leaf02`では120を使用する想定です。設定投入はalred外の手動作業または
 別システムで行います。
-alred自身でVNI設定を生成・投入する場合は
-[Overlay ChangeSet作成ガイド](./07_OVERLAY_CHANGESET_GUIDE.md)で入力を準備し、
-[alredによるVNI設定投入](./08_ALRED_OVERLAY_CHANGE_APPLY.md)を使用してください。
+alred で VNI 設定を変更する場合は [WebUI での計画・承認・投入](../common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する)を参照してください。
 
 ## 1. profileを併用する理由
 
@@ -125,12 +123,7 @@ operations/live/2026/08/02/HC-20260802T140000-p1234-a1b2c3/health/before/
 `vni_gateway_map.*` は既存 command 互換の SVI 中心一覧である。用途と制約は
 [VNI Map Guide](09_VNI_MAP_GUIDE.md)を参照する。
 
-beforeのChecklist・VNI map例:
-
-- [before-checklist.md](./examples/nxos-overlay/before-checklist.md)
-- [before-overlay-state.yaml](./examples/nxos-overlay/before-overlay-state.yaml)
-- [before-vni-map.md](./examples/nxos-overlay/before-vni-map.md)
-- [before-vni-map.csv](./examples/nxos-overlay/before-vni-map.csv)
+Before の `checklist.md` と VNI map で、既存 VNI の状態と各機器の VLAN を確認します。
 
 例では既存L2VNI 10010とL3VNI 50001が両LeafでUpです。VLANが10と110で異なるため
 `DEVICE_VARIANT`ですが、これは意図した機器差分であり異常ではありません。
@@ -219,12 +212,7 @@ Snapshot  : operations/live/2026/08/02/HC-20260802T140000-p1234-a1b2c3/health/af
 Checklist : operations/live/2026/08/02/HC-20260802T140000-p1234-a1b2c3/health/after/checklist.md
 ```
 
-afterのChecklist・VNI map例:
-
-- [after-checklist.md](./examples/nxos-overlay/after-checklist.md)
-- [after-overlay-state.yaml](./examples/nxos-overlay/after-overlay-state.yaml)
-- [after-vni-map.md](./examples/nxos-overlay/after-vni-map.md)
-- [after-vni-map.csv](./examples/nxos-overlay/after-vni-map.csv)
+After の `checklist.md` と VNI map で、追加した VNI と既存の VNI の両方を確認します。
 
 新しいL2VNI 10020が両LeafでUpとなり、既存L2VNI 10010とL3VNI 50001も維持されていることを
 確認します。
@@ -242,11 +230,7 @@ operations/live/2026/08/02/HC-20260802T140000-p1234-a1b2c3/health/report/
 └── vni-map-diff.csv
 ```
 
-人が最初に確認する差分例:
-
-- [vni-map-diff.json](./examples/nxos-overlay/vni-map-diff.json)
-- [vni-map-diff.md](./examples/nxos-overlay/vni-map-diff.md)
-- [vni-map-diff.csv](./examples/nxos-overlay/vni-map-diff.csv)
+まず `vni-map-diff.md` で、対象機器と変更項目が計画どおりか確認します。
 
 `vni-map-diff.json`はfield単位の全変更とbefore/after evidenceを保持する機械処理用の正本です。
 MarkdownとCSVはその派生表現です。各形式ともVNIの昇順で、同じVNIの変更が連続します。
@@ -309,8 +293,6 @@ alred health-check snapshot \
 外部ログには、baselineとOverlay profileが必要とするコマンド区間を含めます。hostnameまたは
 コマンド区間を一意に特定できない場合、その証跡は`UNKNOWN`として扱われます。
 
-## 11. サンプルファイル
+別の構成で試す場合は、[6 台の共通サンプル](../containerlab/examples/single-site-fabric/README.md)で L2VNI 10100 の追加に伴う差分を再生成できます。
 
-サンプル一式の前提と対応関係は
-[examples/nxos-overlay/README.md](./examples/nxos-overlay/README.md)を参照してください。
-これらは匿名化された説明用成果物で、実行時の値、件数、path、hashは環境に応じて変わります。
+<!-- end-public-manual -->

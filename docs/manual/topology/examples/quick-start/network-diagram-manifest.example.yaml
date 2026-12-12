@@ -66,8 +66,8 @@ spec:
     - path: docs/manual/topology/examples/quick-start/topology_overlay_service.example.md
       sha256: sha256:e8a07237b37e79d2c33bf17e43e0313fdec370398a58aef6a5be1c7e8685e451
     - path: docs/manual/topology/examples/quick-start/overlay-service-model.example.yaml
-      sha256: sha256:e9ea924bcb9c183c7fc237e11d1f0329f3d5d19204c10a582930e26acbee50f3
+      sha256: sha256:2c6b65524938f800a7f379c08a1cea5a2edf47ad63535e0f987a512d34dd263b
     - path: docs/manual/topology/examples/quick-start/overlay-service-links.example.csv
       sha256: sha256:3ce7e39e685fe65864a9b248a4d31e29bbfacad856be699ba372836f8ea38310
     - path: docs/manual/topology/examples/quick-start/topology-graph-all.example.drawio
-      sha256: sha256:e6fde4df32eba7fcb1b72539799c7f2a30c208ce3476bcc906b33d5b192a3946
+      sha256: sha256:f6b9094d09af897427c365b9765944e0f83a58e77cade835ee07e868c2d5955a

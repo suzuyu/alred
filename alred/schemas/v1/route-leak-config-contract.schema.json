@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RouteLeakConfigContract",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "version", "candidate_hash", "devices", "result", "health", "executable", "hash"],
+  "properties": {
+    "kind": {"const": "RouteLeakConfigContract"},
+    "version": {"enum": ["route-leak-transition-1", "route-leak-transition-2"]},
+    "candidate_hash": {"$ref": "#/$defs/hash"},
+    "hash": {"$ref": "#/$defs/hash"},
+    "health": {"const": "NOT_EVALUATED"},
+    "executable": {"const": false},
+    "result": {"enum": ["PASS", "UNKNOWN"]},
+    "devices": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "type": "object", "additionalProperties": false,
+            "required": ["result", "reason"],
+            "properties": {"result": {"const": "UNKNOWN"}, "reason": {"type": "string", "minLength": 1}}
+          },
+          {
+            "type": "object", "additionalProperties": false,
+            "required": ["result", "before_sha256", "forward_sha256", "rollback_sha256", "before", "after", "sections"],
+            "properties": {
+              "result": {"const": "PASS"},
+              "before_sha256": {"$ref": "#/$defs/digest"},
+              "forward_sha256": {"$ref": "#/$defs/digest"},
+              "rollback_sha256": {"$ref": "#/$defs/digest"},
+              "before": {"$ref": "#/$defs/projection"},
+              "after": {"$ref": "#/$defs/projection"},
+              "sections": {
+                "type": "object", "propertyNames": {"$ref": "#/$defs/digest"},
+                "additionalProperties": {"type": "string", "minLength": 1}
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "projection": {
+      "type": "object", "minProperties": 1,
+      "propertyNames": {"$ref": "#/$defs/digest"},
+      "additionalProperties": {"$ref": "#/$defs/hash"}
+    }
+  }
+}

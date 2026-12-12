@@ -657,7 +657,7 @@
           ],
           "properties": {
             "adapter_version": {
-              "const": "1.1"
+              "enum": ["1.1", "1.2"]
             },
             "status": {
               "const": "success"
@@ -699,6 +699,105 @@
           "type": "array",
           "items": {
             "type": "object"
+          }
+        },
+        "transcript_prefix": {
+          "type": "object",
+          "required": [
+            "schema_version",
+            "preprocessor_version",
+            "mode",
+            "original_sha256",
+            "preprocessed_sha256",
+            "removed",
+            "mapping"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "schema_version": {
+              "const": 1
+            },
+            "preprocessor_version": {
+              "const": "1.0"
+            },
+            "mode": {
+              "enum": [
+                "teraterm-default",
+                "leading-bracket"
+              ]
+            },
+            "original_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "preprocessed_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "removed": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "line",
+                  "raw_start_byte",
+                  "raw_end_byte"
+                ],
+                "properties": {
+                  "line": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "raw_start_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "raw_end_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "minItems": 1
+            },
+            "mapping": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "line",
+                  "raw_start_byte",
+                  "raw_end_byte",
+                  "preprocessed_start_byte",
+                  "preprocessed_end_byte"
+                ],
+                "properties": {
+                  "line": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "raw_start_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "raw_end_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "preprocessed_start_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "preprocessed_end_byte": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              },
+              "minItems": 1
+            }
           }
         }
       },

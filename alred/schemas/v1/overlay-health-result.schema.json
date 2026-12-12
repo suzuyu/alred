@@ -53,6 +53,7 @@
         "resource": {"type": "string", "minLength": 1},
         "result": {"$ref": "#/$defs/check_result"},
         "message": {"type": "string"},
+        "retryable": {"type": "boolean"},
         "evidence": {"type": "array", "items": {"type": "object"}}
       }
     }

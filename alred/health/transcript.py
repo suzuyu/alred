@@ -17,6 +17,7 @@ from .manifest import (
     discover_input_files,
 )
 from ..schema import API_VERSION, validate_document
+from ..transcript_prefix import retain_inputs
 
 
 TRANSCRIPT_IMPORTER_VERSION = "1.1"
@@ -266,6 +267,8 @@ def import_nxos_transcripts(
     hosts_path: str | Path | None = None,
     duplicate_policy: str = "safe-latest",
     file_order: str = "reject",
+    timestamp_prefix: str = "none",
+    transcript_directory: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Import high-confidence prompt/command segments without guessing."""
     if duplicate_policy not in {"reject", "safe-latest"}:
@@ -277,6 +280,11 @@ def import_nxos_transcripts(
             f"unsupported transcript file order: {file_order}"
         )
     files = discover_input_files(inputs, suffixes={".log", ".txt"})
+    retained = {}
+    if timestamp_prefix != "none":
+        if transcript_directory is None:
+            raise TranscriptImportError("timestamp preprocessing requires a transcript directory")
+        retained = {record["source"]: record for record in retain_inputs(files, transcript_directory, timestamp_prefix)}
     aliases, match_reasons = load_inventory_aliases(hosts_path)
     host_data: dict[str, dict[str, Any]] = {}
     unresolved: list[dict[str, Any]] = []
@@ -284,14 +292,22 @@ def import_nxos_transcripts(
     input_records: list[dict[str, Any]] = []
 
     for path in files:
-        digest = _sha256(path)
-        mtime_ns = path.stat().st_mtime_ns
+        retained_record = retained.get(str(path))
+        digest = retained_record["original_sha256"].removeprefix("sha256:") if retained_record else _sha256(path)
+        mtime_ns = retained_record["mtime_ns"] if retained_record else path.stat().st_mtime_ns
         filename_phase, filename_timestamp = _filename_order_metadata(path)
-        input_records.append(
-            {"path": str(path), "sha256": digest, "mtime_ns": mtime_ns}
-        )
+        input_record = {"path": str(path), "sha256": digest, "mtime_ns": mtime_ns}
+        if retained:
+            record = retained[str(path)]
+            input_record["sha256"] = record["original_sha256"].removeprefix("sha256:")
+            input_record["mtime_ns"] = mtime_ns = record["mtime_ns"]
+            input_record["transformation_manifest"] = str(Path(transcript_directory) / "transformation-manifest.json")
+            input_record["input_id"] = record["input_id"]
+            path = Path(record["preprocessed"])
+            digest = _sha256(path)
+        input_records.append(input_record)
         lines = _clean_transcript(
-            path.read_text(encoding="utf-8", errors="replace")
+            path.read_text(encoding="utf-8-sig" if retained else "utf-8", errors="replace")
         ).splitlines()
         detected: list[tuple[int, re.Match[str]]] = []
         for index, line in enumerate(lines):

@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional
 
 from .constants import (
@@ -367,6 +368,13 @@ def render_mermaid_graph_lines(
 
     def render_node_line(node: str) -> str:
         host_info = normalized_inventory_map.get(node, {})
+        if host_info.get('_boundary_reference'):
+            label=host_info['_boundary_reference']['label']
+            from html import escape
+            label=escape(label).replace('|','&#124;').replace('\n','<br>')
+            shape='{{' if host_info['_boundary_reference']['kind']=='cloud' else '['
+            close='}}' if shape=='{{' else ']'
+            return f'  {mermaid_safe_node_id(node)}{shape}"{label}"{close}'
         device_type = str(host_info.get("device_type", "unknown"))
         address_value = ""
         address_label = "mgmt"
@@ -884,7 +892,17 @@ def render_graphviz_dot_lines(
     return lines
 
 
-def render_drawio_xml_lines(
+@dataclass(frozen=True)
+class TopologyLayout:
+    """Shared, pre-XML placement. Cell IDs are local to this layout, not device IDs."""
+
+    title: str
+    cells: tuple[Dict[str, Any], ...]
+    nodes: Dict[str, str]
+    interfaces: Dict[tuple[str, str], str]
+
+
+def build_topology_layout(
     rendered_links: List[Dict[str, Any]],
     roles: Dict[str, Any],
     normalized_inventory_map: Dict[str, Dict[str, Any]],
@@ -910,9 +928,9 @@ def render_drawio_xml_lines(
     group_by_site: bool = False,
     align_role_nodes_with_direction: bool = False,
     page_notice: str = "",
-) -> List[str]:
+) -> TopologyLayout:
     """
-    Render draw.io XML lines.
+    Build the shared topology placement before XML serialization.
 
     Args:
         rendered_links: Confirmed rendered links.
@@ -943,7 +961,7 @@ def render_drawio_xml_lines(
         page_notice: Optional warning text rendered at the top of the page.
 
     Returns:
-        draw.io XML lines.
+        Shared cells and host/interface identity mappings.
     """
     del add_comments
 
@@ -1054,6 +1072,9 @@ def render_drawio_xml_lines(
 
     def build_node_value(node: str) -> str:
         host_info = normalized_inventory_map.get(node, {})
+        if host_info.get('_boundary_reference'):
+            from html import escape
+            return escape(host_info['_boundary_reference']['label']).replace('\n','<br>')
         device_type = str(host_info.get("device_type", "unknown"))
         lines = [node]
         if node_address_lines_map and node in node_address_lines_map:
@@ -1081,6 +1102,7 @@ def render_drawio_xml_lines(
         return str(next_id)
 
     def add_node(node: str, x: int, y: int, parent_id: str = "1") -> None:
+        reference=normalized_inventory_map.get(node,{}).get('_boundary_reference')
         if node_interfaces_map.get(node):
             node_id = alloc_id()
             node_id_map[node] = node_id
@@ -1122,6 +1144,7 @@ def render_drawio_xml_lines(
                     "y": y,
                     "width": footprint_width,
                     "height": footprint_height,
+                    **({'reference':reference} if reference else {}),
                 }
             )
             label_id = alloc_id()
@@ -1156,12 +1179,13 @@ def render_drawio_xml_lines(
                 "kind": "vertex",
                 "id": node_id,
                 "value": build_node_value(node),
-                "style": DRAWIO_STYLE_NODE,
+                "style": DRAWIO_STYLE_NODE + ('shape=cloud;' if reference and reference['kind']=='cloud' else ''),
                 "parent": parent_id,
                 "x": x,
                 "y": y,
                 "width": node_width,
                 "height": get_node_content_height(node),
+                **({'reference':reference} if reference else {}),
             }
         )
 
@@ -2308,6 +2332,17 @@ def render_drawio_xml_lines(
             }
         )
 
+    return TopologyLayout(title, tuple(cell_specs), node_id_map, nic_id_map)
+
+
+def render_drawio_xml_lines(*args: Any, **kwargs: Any) -> List[str]:
+    """Compatibility entry point using the shared placement and XML serializer."""
+    return serialize_drawio_layout(build_topology_layout(*args, **kwargs))
+
+
+def serialize_drawio_layout(layout: TopologyLayout) -> List[str]:
+    """Serialize an already resolved layout without changing its placement."""
+    title, cell_specs = layout.title, layout.cells
     mxfile = ET.Element(
         "mxfile",
         {

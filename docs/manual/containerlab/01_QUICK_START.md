@@ -4,6 +4,10 @@
 実環境を基にせず、`hosts.txt` と cable CSV から新しい lab を設計する場合は
 [結線表から新規 Lab を生成](03_TABLE_DRIVEN_LAB.md)を使用する。
 
+手元に Evidence Package がない場合も、[4 台の設定変換](examples/quick-start/README.md)と
+[6 台の Overlay 変更と構成図](examples/single-site-fabric/README.md)をオフラインで試せます。
+この 2 つの例では、以下のラボ起動や Config 投入は不要です。
+
 ## 1. Evidence Package を準備
 
 商用環境側で、正常公開済みの `operations/` を基に `digital-twin` Evidence Package を作成する。
@@ -118,7 +122,4 @@ credential の変更、connectivity risk、再実行、`VERIFIED_WITH_DIFF`、�
 sample は架空の 4 node 構成であり、secret を含まない。変換前後を同じ hostname の file で比較でき、
 production endpoint の除去・置換と、interface／description／Underlay address の維持を確認できる。
 
-Spine 2 台、Leaf 4 台、Network Function 2 台に server／Kind node を加えた 22 node／40 link の
-実用規模例は [Single-site Fabric Sample](examples/single-site-fabric/README.md) を参照する。
-`adc-*` の site 命名規則、address plan、Secret Mask、Lab config 変換、Containerlab の runtime 依存 file、
-`clab-apply-config` までの対応を確認できる。
+<!-- end-public-manual -->

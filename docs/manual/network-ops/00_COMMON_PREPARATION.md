@@ -225,8 +225,6 @@ alred health-check before \
 - 基本的なbefore / after: [Quick Start](./01_QUICK_START.md)
 - 入力方式、logging範囲、rollback: [Health Check Operations](./02_HEALTH_CHECK_OPERATIONS.md)
 - 独自profile: [Profile Guide](./03_PROFILE_GUIDE.md)
-- alred内でVNI設定投入:
-  [Overlay ChangeSet作成ガイド](./07_OVERLAY_CHANGESET_GUIDE.md) →
-  [alredによるVNI設定投入](./08_ALRED_OVERLAY_CHANGE_APPLY.md)
+- VNI 設定を変更する場合は [WebUI での計画・承認・投入](../common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する)を参照してください。
 - EVPN/VXLANとVNI map: [NX-OS Overlay Health Check](./06_NXOS_OVERLAY_HEALTH_CHECK.md)
 - 問題の切り分け: [Troubleshooting](./05_TROUBLESHOOTING.md)
