@@ -1,0 +1,43 @@
+api_version: alred/v1
+kind: HealthCheckProfile
+metadata:
+  name: nxos-route-leak
+  version: "1.3"
+  description: NX-OS route-leak base evidence collection and RIB comparison; relation and forwarding checks are separate
+spec:
+  platforms: [nxos]
+  collectors:
+    nxos:
+      commands:
+        - id: modules
+          command: show module
+          required: false
+        - id: running_config
+          command: show running-config
+          required: true
+        - id: route_ipv4_all_vrfs
+          command: show ip route vrf all
+          required: true
+        - id: route_ipv6_all_vrfs
+          command: show ipv6 route vrf all
+          required: true
+        - id: bgp_ipv4_all_vrfs
+          command: show bgp vrf all ipv4 unicast
+          required: true
+        - id: bgp_ipv6_all_vrfs
+          command: show bgp vrf all ipv6 unicast
+          required: true
+  checks:
+    - id: route_leak_collection_complete
+      evaluator: collection_complete
+      severity: fail
+    - id: route_leak_route_diff
+      evaluator: route_diff
+      severity: fail
+  route_diff:
+    families: [ipv4, ipv6]
+    vrfs: []
+  convergence:
+    interval_seconds: 15
+    timeout_seconds: 300
+    consecutive_passes: 2

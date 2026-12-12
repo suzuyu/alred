@@ -4,12 +4,7 @@
 running-config を変更しますが、change ID、approval、automatic rollback、after Health Check は作成しません。
 投入前後の Health Check と明示的な保存を含む標準手順は
 [Direct Config Push Quick Start](./12_DIRECT_CONFIG_PUSH_QUICK_START.md)を参照してください。
-監査可能な変更管理が必要な場合は
-[alred Overlay Change Apply](./08_ALRED_OVERLAY_CHANGE_APPLY.md)を使用してください。
-
-正式な安全仕様は
-[Direct Config Push and Save Design](../../design/network-ops/DIRECT_CONFIG_PUSH_AND_SAVE_DESIGN.md#33-nx-os-接続保護-filter)
-を正本とします。
+承認と作業記録が必要な Overlay 変更には [WebUI での計画・承認・投入](../common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する)を使用してください。
 
 ## 1. 入力 file を準備
 

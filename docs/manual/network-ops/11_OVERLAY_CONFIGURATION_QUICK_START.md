@@ -1,25 +1,25 @@
 # Overlay Configuration Quick Start
 
+> 本章には実機の設定を変更・保存する操作が含まれます。例の値は架空です。機器に接続せずに試す場合は [単一サイトのオフライン手順](../containerlab/examples/single-site-fabric/README.md)を使用してください。
+
 この章では、宣言済み `OverlayChangeSet` から NX-OS の Overlay（VNI／VRF／SVI）設定を生成し、
 plan、approval、apply、after 検証、save までを 1 つの Operation で管理するモデルケースを示します。
 
-本手順は設定を変更します。最初に lab で実行し、対象 model、NX-OS release、role、Capability が
-`APPLY_VERIFIED` であることを確認してください。詳細仕様は
-[Overlay Change Management Design](../../design/network-ops/OVERLAY_CHANGE_MANAGEMENT_DESIGN.md)を参照します。
+本手順は設定を変更します。最初に lab で実行し、対象機器の model、NX-OS release、role と Capability を確認してください。未検証の組み合わせを明示承認できる条件は [投入の前提条件](./08_ALRED_OVERLAY_CHANGE_APPLY.md#2-前提条件)に記載しています。
 
 ## 1. モデルケース
 
-同梱 sample は、Single-site Fabric の 2 組の vPC Leaf pair に、既存 VRF `tenant1-vpc1`／
+同梱 sample は、Single-site Fabric の 2 組の vPC Leaf pair に、既存 VRF `tenant-blue`／
 L3VNI 19001 を利用する L2VNI 10100 と Gateway SVI を追加します。pair 1 は VLAN 100、pair 2 は
 VLAN 10 です。実環境では sample の hostname、VNI、VLAN、VRF、IP address、BGP 関連値を
 そのまま使用しないでください。sample の before／after Health Check と config の関係は
-[Overlay ChangeSet sample](./examples/overlay-changeset/README.md)で確認できます。
+[Overlay ChangeSet sample](./examples/overlay-changeset/offline/README.md)で確認できます。
 
 ```bash
 mkdir -p changes/CHG-2026-00123
-cp docs/manual/network-ops/examples/overlay-changeset/desired-changes.yaml \
+cp docs/manual/network-ops/examples/overlay-changeset/offline/desired-changes.yaml \
   changes/CHG-2026-00123/desired-changes.yaml
-cp docs/manual/network-ops/examples/overlay-changeset/device-groups.fabric.yaml \
+cp docs/manual/network-ops/examples/overlay-changeset/offline/device-groups.fabric.yaml \
   changes/CHG-2026-00123/device-groups.fabric.yaml
 ```
 
@@ -175,4 +175,4 @@ rollback の実行方法は、同文書の
 
 - ChangeSet schema と sample: [Overlay ChangeSet Guide](./07_OVERLAY_CHANGESET_GUIDE.md)
 - Overlay 収集と VNI map: [NX-OS Overlay Health Check](./06_NXOS_OVERLAY_HEALTH_CHECK.md)
-- 対応範囲: [NX-OS Capability and Fixture Matrix](../../design/network-ops/NXOS_CAPABILITY_AND_FIXTURE_MATRIX.md)
+- [対象機器と承認の前提条件](08_ALRED_OVERLAY_CHANGE_APPLY.md#2-前提条件)

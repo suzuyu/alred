@@ -8,7 +8,7 @@
 
 Direct Config Push は running-config を変更しますが、Managed Overlay Operation の ChangeSet、plan、approval、
 automatic rollback を作成しません。監査可能な Overlay 変更では
-[Overlay Configuration Quick Start](./11_OVERLAY_CONFIGURATION_QUICK_START.md)を使用してください。
+[WebUI での計画・承認・投入](../common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する)を使用してください。
 
 ## 1. 対象と config を準備
 
@@ -122,6 +122,4 @@ alred push-config \
 | `--force` | `push-config-dir` の接続保護 filter を解除する。代替接続と復旧手段がある場合だけ使用する |
 
 接続保護 filter、投入前表示、`--force` の詳細は
-[push-config-dir Guide](./10_PUSH_CONFIG_DIR.md)、正式仕様は
-[Direct Config Push and Save Design](../../design/network-ops/DIRECT_CONFIG_PUSH_AND_SAVE_DESIGN.md)を
-参照してください。
+[push-config-dir Guide](./10_PUSH_CONFIG_DIR.md) を参照してください。

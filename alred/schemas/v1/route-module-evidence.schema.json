@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "modules"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "modules": {"type": "array", "minItems": 1, "maxItems": 255, "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["module", "ports", "type", "model", "status", "line", "version", "hardware", "slot", "diagnostic"],
+      "properties": {
+        "module": {"type": "integer", "minimum": 1, "maximum": 255},
+        "ports": {"type": "integer", "minimum": 0, "maximum": 4096},
+        "line": {"type": "integer", "minimum": 1},
+        "type": {"type": "string", "minLength": 1},
+        "model": {"type": "string", "minLength": 1},
+        "status": {"type": "string", "minLength": 1},
+        "version": {"type": "string", "minLength": 1},
+        "hardware": {"type": "string", "minLength": 1},
+        "slot": {"type": "string", "minLength": 1},
+        "diagnostic": {"type": "string", "minLength": 1}
+      }
+    }}
+  }
+}

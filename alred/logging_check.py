@@ -438,6 +438,8 @@ def render_check_logging_report(
     for item in sorted(results, key=lambda x: x.hostname):
         if item.matched_records > 0:
             lines.append(f"{item.hostname} : Check Matched {item.matched_records}")
+        elif item.skipped or item.warnings or not item.total_records:
+            lines.append(f"{item.hostname} : UNKNOWN (input or parsing requires review)")
         else:
             lines.append(f"{item.hostname} : OK")
 
@@ -496,3 +498,16 @@ def render_check_logging_report(
         lines.append("No parse warnings.")
 
     return lines
+
+
+def reference_time(value=None):
+    """Resolve an explicit analysis clock without changing collection timestamps."""
+    if value is None:
+        return datetime.now().astimezone()
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError) as exc:
+        raise ValueError("--reference-time requires a timezone-aware ISO8601 timestamp") from exc
+    if result.tzinfo is None or result.utcoffset() is None:
+        raise ValueError("--reference-time requires a timezone-aware ISO8601 timestamp")
+    return result

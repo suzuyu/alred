@@ -1,0 +1,9 @@
+session_id,left_node,left_address,right_node,right_address,relationship,state,resolution_status,rr_node,client_node
+evpn-0654d1cc848e8ca6,site1-leaf01,10.255.0.21,site1-spine01,10.255.0.11,rr-client,configured,confirmed,site1-spine01,site1-leaf01
+evpn-f3bcca715ae72a67,site1-leaf01,10.255.0.21,site1-spine02,10.255.0.12,rr-client,configured,confirmed,site1-spine02,site1-leaf01
+evpn-c5d8ca72de85aee7,site1-leaf02,10.255.0.22,site1-spine01,10.255.0.11,rr-client,configured,confirmed,site1-spine01,site1-leaf02
+evpn-e23dda1e4465c60d,site1-leaf02,10.255.0.22,site1-spine02,10.255.0.12,rr-client,configured,confirmed,site1-spine02,site1-leaf02
+evpn-5f45d7e6c9f0e53a,site1-leaf03,10.255.0.23,site1-spine01,10.255.0.11,rr-client,configured,confirmed,site1-spine01,site1-leaf03
+evpn-791def780ee4d637,site1-leaf03,10.255.0.23,site1-spine02,10.255.0.12,rr-client,configured,confirmed,site1-spine02,site1-leaf03
+evpn-65ab0e884c4bb4d8,site1-leaf04,10.255.0.24,site1-spine01,10.255.0.11,rr-client,configured,confirmed,site1-spine01,site1-leaf04
+evpn-ded3bce9dd82a332,site1-leaf04,10.255.0.24,site1-spine02,10.255.0.12,rr-client,configured,confirmed,site1-spine02,site1-leaf04

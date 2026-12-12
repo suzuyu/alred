@@ -165,7 +165,46 @@ alred health-check snapshot \
 - profileの作成: [Profile Guide](./03_PROFILE_GUIDE.md)
 - 出力と判定: [Output Guide](./04_OUTPUT_GUIDE.md)
 - EVPN/VXLAN作業: [NX-OS Overlay Health Check](./06_NXOS_OVERLAY_HEALTH_CHECK.md)
-- alred で VNI 設定投入:
-  [Overlay Configuration Quick Start](./11_OVERLAY_CONFIGURATION_QUICK_START.md)
+- VNI 設定の変更は [WebUI での計画・承認・投入](../common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する)を参照してください。
 - 既存 config の直接投入:
   [Direct Config Push Quick Start](./12_DIRECT_CONFIG_PUSH_QUICK_START.md)
+
+## 外部ログに端末のタイムスタンプが付いている場合
+
+Tera Term の標準形式 `[2026-09-24 12:00:00.123] ` を除去して解析する例:
+
+```bash
+alred health-check before \
+  --purpose inspection \
+  --input ./transcripts/before \
+  --input-format nxos-transcript \
+  --transcript-timestamp-prefix teraterm-default \
+  --operations-root ./operations
+```
+
+`health-check snapshot` でも同じ option を使用できる。`before` で選択した方式は
+同じ change ID の `after`／`rollback` に継承される。異なる方式の明示指定は拒否する。
+省略時は `none` で、既存ログの本文を変更しない。
+
+独自書式の行頭角括弧は `leading-bracket` を明示する。各非空行の先頭 1 組と直後の半角スペース
+1 個だけを除去するため、機器本文の `[INFO]` 等も削除され得る。入力を確認して選択する。
+不正な UTF-8、方式の混在、除去対象がないファイルは停止する。別方式へ自動変更しない。
+
+attempt の `transcripts/original/` に原本、`transcripts/preprocessed/` に解析元、
+`transcripts/transformation-manifest.json` に対応を保持する。前処理に成功しても Health の正常判定を
+保証しない。解析に必要なコマンドが不足していれば既存の `UNKNOWN` 等を確認する。
+これらは機密情報を除去したログではない。Web のアップロード画面への接続は未実装。
+
+## Lab の qualification と SSH 踏み台
+
+`overlay-change qualify／qualify-rollback／qualify-save-baseline` は、before で保存した
+SSH 踏み台の定義・route・Project・実行元を継承します。踏み台を使った場合は
+`qualify-approve` で context を含めて承認し、各操作で機器と踏み台の認証を別々に入力します。
+例えば今回だけ入力の踏み台には `--bastion-username operator --ask-bastion-pass` を追加します。
+定義やホスト鍵、承認 context の変更時は接続を停止します。経路を変更したり、直接接続へ
+切り替えて継続することはできません。
+
+各操作の通知は `qualification/<mode>/attempts/<attempt-id>/events.json` に保存します。
+中断しても受信済みの結果を保持し、送信確認がない場合は UNKNOWN として手動復旧を行います。
+最大 2 台・serial=1・自動 retry なし・自動 rollback なし、検証後だけの baseline 保存を維持します。
+これは保守向け CLI です。自動試験の成功だけで実機の Capability を昇格しません。

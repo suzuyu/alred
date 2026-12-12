@@ -290,10 +290,10 @@ def build_evpn_control_plane_model(
             _common, profiles = parse_nxos_command("bgp_l2vpn_evpn_summary", text)
             operational_by_observer[hostname] = profiles["nxos-overlay"]["evpn_bgp"]
         except (KeyError, ParserError) as exc:
-            raise EVPNDiagramError(
-                "EVPN operational evidence could not be parsed: "
-                f"{hostname}:bgp_l2vpn_evpn_summary: {exc}"
-            ) from exc
+            diagnostics.append(_diagnostic(
+                "EVPN_OPERATIONAL_EVIDENCE_INCOMPLETE", node=hostname,
+                command_id="bgp_l2vpn_evpn_summary", reason=str(exc),
+            ))
 
     session_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
 
@@ -518,7 +518,7 @@ def build_evpn_control_plane_model(
     )
     if not has_evidence:
         status = "insufficient-evidence"
-    elif unresolved or any(
+    elif unresolved or any(d['code'] == 'EVPN_OPERATIONAL_EVIDENCE_INCOMPLETE' for d in diagnostics) or any(
         session["resolution_status"] == "conflict" for session in sessions
     ):
         status = "partial"

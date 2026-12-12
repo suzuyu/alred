@@ -113,6 +113,29 @@ def resolve_device_groups(
     )
 
 
+def resolve_group_document(document, known_hosts=None):
+    """Validate a saved UI group document before bounded hierarchy expansion."""
+    validate_document(document, kind="OverlayDeviceGroups")
+    definitions = document["spec"]["device_groups"]
+    pending = [(name, 0) for name in definitions]
+    budget = 10000
+    while pending:
+        name, depth = pending.pop()
+        if name not in definitions:
+            raise DeviceGroupError("unknown child device group")
+        value = definitions[name]
+        budget -= 1 + len(value.get("devices", []))
+        if budget < 0 or depth >= MAX_GROUP_DEPTH:
+            raise DeviceGroupError("device group expansion budget exceeded")
+        pending.extend((child, depth + 1) for child in value.get("groups", []))
+    result = resolve_device_groups(definitions)
+    if known_hosts is not None and any(
+        set(group["devices"]) - set(known_hosts) for group in result.groups.values()
+    ):
+        raise DeviceGroupError("device group contains unknown inventory hosts")
+    return result
+
+
 def resolve_resource_targets(
     resource: Mapping[str, Any],
     resolution: DeviceGroupResolution,

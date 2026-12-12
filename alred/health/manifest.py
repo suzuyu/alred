@@ -4,15 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime
 import hashlib
+import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Mapping
+
+import yaml
 
 from .commands import command_id, normalize_command
 from ..schema import API_VERSION, validate_document
 
 
-COLLECT_ADAPTER_VERSION = "1.1"
+COLLECT_ADAPTER_VERSION = "1.2"
 _COMMAND_HEADER = re.compile(r"^### COMMAND:\s*(?P<command>.+?)\s*$")
 _PROMPT_COMMAND = re.compile(
     r"^(?P<host>[A-Za-z0-9_.-]+)"
@@ -125,6 +128,12 @@ def _parse_collect_sections(path: Path) -> list[dict[str, Any]]:
                 "declared command and prompt command differ: "
                 f"{declared_command!r} != {actual_command!r}"
             )
+        lab_identifier = None
+        if metadata.get("collection_id"):
+            from ..lab_route_rt_evidence import artifact_id
+            lab_identifier = artifact_id(path, actual_command)
+        if lab_identifier and actual_command != declared_command:
+            status, error = "failed", "supplemental command envelope mismatch"
         collected_at = metadata.get("collected_at")
         if not collected_at:
             status = "failed"
@@ -134,7 +143,7 @@ def _parse_collect_sections(path: Path) -> list[dict[str, Any]]:
                 "host": host,
                 "command": actual_command,
                 "normalized_command": normalized_actual,
-                "command_id": command_id(actual_command),
+                "command_id": lab_identifier or command_id(actual_command),
                 "status": status,
                 "collected_at": collected_at,
                 "file": str(path),
@@ -398,11 +407,15 @@ def build_collect_manifest(
             canonical_hosts=canonical_lldp_hosts,
         )
     )
+    canonical_config_hosts = {
+        section["host"] for section in sections
+        if section["command_id"] == "running_config"
+    }
     sections.extend(
-        _running_config_entries(
+        entry for entry in _running_config_entries(
             files,
             started_at.isoformat(timespec="seconds"),
-        )
+        ) if entry["host"] not in canonical_config_hosts
     )
     if not sections:
         raise CollectionAdapterError(
@@ -420,3 +433,127 @@ def build_collect_manifest(
         host_addresses=host_addresses,
         host_platforms=host_platforms,
     )
+
+
+def _legacy_managed_source(snapshot, path, host, key, source, record):
+    """Verify both copies in the fixed WebUI Before layout without editing either."""
+    path = Path(path)
+    if (
+        snapshot.get("phase") != "before"
+        or len(path.parents) < 11
+        or not path.is_absolute()
+        or ".." in path.parts
+        or any(p.is_symlink() for p in (path, *path.parents))
+    ):
+        return False
+    operation, job = path.parents[2], path.parents[8]
+    relative = path.relative_to(job)
+    if (
+        not re.fullmatch(
+            r"operations/live/[0-9]{4}/[0-9]{2}/[0-9]{2}/[^/]+/health/before/snapshot\.json",
+            relative.as_posix(),
+        )
+        or operation.name != snapshot["change_id"]
+        or not re.fullmatch(r"[a-f0-9]{32}", job.name)
+        or job.parent.name != "managed"
+        or job.parent.parent.name != "operations"
+    ):
+        return False
+    seed = job / "private-inputs/before-seed"
+    seed_snapshot = seed / relative
+    seed_manifest = seed_snapshot.with_name("collection-manifest.yaml")
+    actual = Path(source["file"])
+    try:
+        raw_name = actual.relative_to(path.parent)
+    except ValueError:
+        return False
+    parts = raw_name.parts
+    if (
+        len(parts) != 6
+        or parts[0] != "attempts"
+        or parts[2:5] != ("raw", host, "commands")
+        or ".." in parts
+        or str(job.parent.parent.parent / relative.parent / raw_name) != record["file"]
+    ):
+        return False
+    seed_raw = seed_snapshot.parent / raw_name
+    manifest = path.with_name("collection-manifest.yaml")
+    for file, limit in (
+        (seed_snapshot, 64),
+        (seed_manifest, 32),
+        (manifest, 32),
+        (actual, 64),
+        (seed_raw, 64),
+    ):
+        if (
+            any(p.is_symlink() for p in (file, *file.parents))
+            or not file.is_file()
+            or file.stat().st_size > limit * 1024**2
+        ):
+            return False
+    original = json.loads(seed_snapshot.read_bytes())
+    digest = source["sha256"].removeprefix("sha256:")
+    return (
+        all(original[k] == snapshot[k] for k in ("change_id", "phase", "collection_id"))
+        and original["hosts"][host]["sources"][key] == dict(source, file=record["file"])
+        and _sha256(seed_manifest) == _sha256(manifest)
+        and _sha256(actual) == digest == _sha256(seed_raw)
+    )
+
+
+def generation_hashes(
+    snapshot, path, commands, *, empty_unicast=False, managed_before=False
+):
+    """Match each enveloped source to the per-host manifest in this collection."""
+
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    manifest_file = Path(path).parent / "collection-manifest.yaml"
+    require(
+        not manifest_file.is_symlink() and manifest_file.stat().st_size <= 32 * 1024**2,
+        "収集 manifest が不正です。",
+    )
+    try:
+        manifest = yaml.safe_load(manifest_file.read_bytes())
+    except yaml.YAMLError as exc:
+        raise ValueError("収集 manifest の形式が不正です。") from exc
+    meta = manifest["metadata"]
+    require(
+        all(meta[k] == snapshot[k] for k in ("collection_id", "change_id", "phase")),
+        "収集 manifest と Snapshot の世代が異なります。",
+    )
+    start, end = (
+        datetime.fromisoformat(meta[k]) for k in ("started_at", "completed_at")
+    )
+    result = {}
+    for host, ids in commands.items():
+        sources = snapshot["hosts"][host]["sources"]
+        records = manifest["spec"]["hosts"][host]["commands"]
+        hashes = {}
+        for key in ids:
+            source, record = sources[key], records[key]
+            require(
+                source["status"] == "success"
+                and source["confidence"] == "high"
+                and not source.get("partial_records")
+                and (source.get("parse_status") == "parsed" or (
+                    empty_unicast and key in {"bgp_ipv4_all_vrfs", "bgp_ipv6_all_vrfs"}
+                    and source.get("parse_status") == "unknown" and source.get("output_empty") is True
+                ))
+                and all(
+                    source[k] == record[k]
+                    for k in ("command", "sha256", "collected_at", "status")
+                )
+                and (source["file"] == record["file"] or (managed_before and
+                     _legacy_managed_source(snapshot, path, host, key, source, record)))
+                and all(source.get(k) == record.get(k) for k in (
+                    "start_line", "end_line", "output_start_line", "output_end_line"
+                ))
+                and start <= datetime.fromisoformat(source["collected_at"]) <= end,
+                f"{host} の {key} が今回の収集と一致しません。",
+            )
+            hashes[key] = source["sha256"]
+        result[host] = hashes
+    return result

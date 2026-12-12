@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 import gzip
@@ -14,6 +15,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 from typing import Any, Mapping
@@ -484,11 +486,12 @@ def load_collection_command_inputs(
 
 
 class _Pseudonyms:
-    def __init__(self, hostnames: list[str]):
+    def __init__(self, hostnames: list[str], *, reference_hostnames=None):
         self.hosts = {
             hostname: f"node-{index:03d}"
             for index, hostname in enumerate(sorted(set(hostnames)), start=1)
         }
+        self.identities = dict(self.hosts, **(reference_hostnames or {}))
         self.addresses: dict[str, str] = {}
 
     def address(self, value: str) -> str:
@@ -502,16 +505,12 @@ class _Pseudonyms:
 
     def text(self, content: str) -> str:
         output: list[str] = []
-        hostname_patterns = sorted(self.hosts, key=len, reverse=True)
+        targets = {h.casefold(): value for h, value in self.identities.items()}
+        alternatives = "|".join(re.escape(h) for h in sorted(self.identities, key=len, reverse=True))
+        pattern = re.compile(rf"(?<![A-Za-z0-9_.-])(?:{alternatives})(?![A-Za-z0-9_.-])", re.IGNORECASE) if alternatives else None
         for line in content.splitlines():
-            transformed = line
-            for hostname in hostname_patterns:
-                transformed = re.sub(
-                    rf"(?<![A-Za-z0-9_.-]){re.escape(hostname)}(?![A-Za-z0-9_.-])",
-                    self.hosts[hostname],
-                    transformed,
-                    flags=re.IGNORECASE,
-                )
+            # One pass: an emitted alias must not be mistaken for an original PE.
+            transformed = pattern.sub(lambda m: targets[m.group(0).casefold()], line) if pattern else line
             transformed = _IPV4_RE.sub(
                 lambda match: self.address(match.group(1)) + (match.group(2) or ""),
                 transformed,
@@ -523,7 +522,7 @@ class _Pseudonyms:
 def _sanitize_document(value: Any, pseudonyms: _Pseudonyms) -> Any:
     if isinstance(value, str):
         transformed = value
-        for source, target in pseudonyms.hosts.items():
+        for source, target in pseudonyms.identities.items():
             if transformed.casefold() == source.casefold():
                 return target
         if _IPV4_RE.fullmatch(transformed):
@@ -538,7 +537,7 @@ def _sanitize_document(value: Any, pseudonyms: _Pseudonyms) -> Any:
         for key, item in value.items():
             if str(key).lower() in {"password", "secret", "token", "credential", "credentials"}:
                 continue
-            target_key = pseudonyms.hosts.get(str(key), str(key))
+            target_key = pseudonyms.identities.get(str(key), str(key))
             result[target_key] = _sanitize_document(item, pseudonyms)
         return result
     return value
@@ -599,7 +598,8 @@ def _scan_package_members(
     }
     findings: list[SecretFinding] = []
     scanned = 0
-    for name, content in sorted(files.items()):
+    for name in sorted(files):
+        content = files[name]
         if name in {
             "alred-evidence/package-manifest.yaml",
             "alred-evidence/checksums.sha256",
@@ -657,27 +657,50 @@ def _enforce_scan_result(
         )
 
 
-def _deterministic_archive(path: Path, files: Mapping[str, bytes]) -> None:
-    temporary = path.with_name(f".{path.name}.tmp")
+def _deterministic_archive(path: Path, files: Mapping[str, bytes], *, check=lambda: None) -> None:
+    from .evidence_spool import EvidenceSpool
+
+    class CheckedReader:
+        def __init__(self, stream):
+            self.stream = stream
+            self.pending = 1024**2
+
+        def read(self, size=-1):
+            if self.pending >= 1024**2:
+                check()
+                self.pending = 0
+            data = self.stream.read(size)
+            self.pending += len(data)
+            return data
+
+    fd, temporary_name = tempfile.mkstemp(prefix=".evidence-archive-", dir=path.parent)
+    temporary = Path(temporary_name)
     try:
-        with temporary.open("wb") as raw:
+        with os.fdopen(fd, "wb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as compressed:
                 with tarfile.open(fileobj=compressed, mode="w") as archive:
-                    for name, content in sorted(files.items()):
+                    for name in sorted(files):
+                        check()
                         if not _safe_member_name(name):
                             raise EvidencePackageError(f"EVIDENCE_UNSAFE_ARCHIVE: {name}")
+                        source = files.paths[name].open("rb") if isinstance(files, EvidenceSpool) else io.BytesIO(files[name])
                         info = tarfile.TarInfo(name)
-                        info.size = len(content)
+                        info.size = files.paths[name].stat().st_size if isinstance(files, EvidenceSpool) else source.getbuffer().nbytes
                         info.mtime = 0
                         info.uid = info.gid = 0
                         info.uname = info.gname = ""
                         info.mode = 0o600
-                        archive.addfile(info, io.BytesIO(content))
-        os.replace(temporary, path)
-        path.chmod(0o600)
+                        with source:
+                            archive.addfile(info, CheckedReader(source))
+            raw.flush()
+            os.fsync(raw.fileno())
+        check()
+        try:
+            os.link(temporary, path)
+        except FileExistsError as exc:
+            raise EvidencePackageError(f"evidence package already exists: {path}") from exc
     finally:
-        if temporary.exists():
-            temporary.unlink()
+        temporary.unlink(missing_ok=True)
 
 
 def _validate_package_manifest(document: Any) -> bool:
@@ -747,6 +770,37 @@ def create_evidence_package(
     config_content: str = "sanitized",
     acknowledge_sensitive_config: bool = False,
     created_at: datetime,
+    dci_boundaries: dict | None = None,
+    check=lambda: None,
+) -> dict[str, Any]:
+    """Create a package with private disk-backed intermediate members."""
+    from .evidence_spool import EvidenceSpool
+    output = Path(output_dir)
+    scratch_parent = output.absolute()
+    while not scratch_parent.is_dir():
+        scratch_parent = scratch_parent.parent
+    with tempfile.TemporaryDirectory(prefix=".evidence-stage-", dir=scratch_parent) as scratch:
+        return _create_evidence_package(
+            collection_manifest=collection_manifest, raw_root=raw_root, profile=profile,
+            output_dir=output_dir, disclosure_preset=disclosure_preset,
+            config_content=config_content, acknowledge_sensitive_config=acknowledge_sensitive_config,
+            created_at=created_at, dci_boundaries=dci_boundaries,
+            files=EvidenceSpool(scratch, check=check), check=check)
+
+
+def _create_evidence_package(
+    *,
+    collection_manifest: str | Path,
+    raw_root: str | Path,
+    profile: str,
+    output_dir: str | Path,
+    disclosure_preset: str | None = None,
+    config_content: str = "sanitized",
+    acknowledge_sensitive_config: bool = False,
+    created_at: datetime,
+    dci_boundaries: dict | None = None,
+    check=lambda: None,
+    files,
 ) -> dict[str, Any]:
     """Create the initial legacy-collection portable package implementation."""
     if profile not in {"digital-twin", "ai-analysis"}:
@@ -782,21 +836,31 @@ def create_evidence_package(
     validate_document(source_manifest, kind="CollectionManifest")
     raw_path = Path(raw_root)
     hosts = source_manifest["spec"]["hosts"]
-    pseudonyms = _Pseudonyms(list(hosts))
     preserve_identity = resolved_disclosure_preset == "protected-preserve"
+    references = {}
+    if dci_boundaries is not None:
+        from .dci_portable import validate as validate_boundaries, reference_aliases
+        from .project import ProjectError
+        try:
+            validate_boundaries(dci_boundaries, hosts)
+            if not preserve_identity:
+                references = reference_aliases(dci_boundaries)
+        except ProjectError as exc:
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: invalid portable DCI boundary") from exc
+    pseudonyms = _Pseudonyms(list(hosts), reference_hostnames=references)
     exposed_names = (
         {hostname: hostname for hostname in hosts}
         if preserve_identity
         else pseudonyms.hosts
     )
-    files: dict[str, bytes] = {}
     entries: list[dict[str, Any]] = []
-    exported_commands: dict[str, dict[str, bytes]] = {}
+    exported_commands: dict[str, dict[str, str]] = {}
     resolved_manifest = deepcopy(source_manifest)
     resolved_manifest["spec"]["hosts"] = {}
     required_by_host = {"running_config"} if profile == "digital-twin" else set()
 
     for hostname in sorted(hosts):
+        check()
         host_record = hosts[hostname]
         exposed_hostname = exposed_names[hostname]
         resolved_host = (
@@ -807,6 +871,7 @@ def create_evidence_package(
         resolved_host["commands"] = {}
         successful_ids: set[str] = set()
         for command_id, command in sorted(host_record.get("commands", {}).items()):
+            check()
             if command.get("status") != "success":
                 continue
             source = _resolve_source_file(raw_path, str(command["file"]))
@@ -883,7 +948,7 @@ def create_evidence_package(
                 f"{exposed_hostname}/{command_id}.txt"
             )
             files[destination] = exported
-            exported_commands.setdefault(exposed_hostname, {})[command_id] = exported
+            exported_commands.setdefault(exposed_hostname, {})[command_id] = destination
             resolved_command = (
                 _protected_document(command)
                 if preserve_identity
@@ -992,7 +1057,9 @@ def create_evidence_package(
     lldp_records: list[dict[str, str]] = []
     description_records: list[dict[str, str]] = []
     description_ambiguities: list[dict[str, Any]] = []
-    for hostname, command_outputs in sorted(exported_commands.items()):
+    for hostname, references in sorted(exported_commands.items()):
+        command_outputs = {command: files[key] for command, key in references.items()
+                           if command in {"running_config", "lldp_neighbors_detail"}}
         device_type = str(inventory_map.get(hostname, {}).get("device_type", "nxos"))
         if "lldp_neighbors_detail" in command_outputs:
             lldp_records.extend(
@@ -1065,6 +1132,18 @@ def create_evidence_package(
         "canonical/links_candidates.csv": "canonical_links_candidates",
         "canonical/link-diagnostics.yaml": "canonical_link_diagnostics",
     }
+    if dci_boundaries is not None:
+        from .dci_portable import validate as validate_boundaries, pseudonymize
+        from .project import ProjectError
+        try:
+            validate_boundaries(dci_boundaries, hosts)
+            boundary = dci_boundaries if preserve_identity else pseudonymize(dci_boundaries, exposed_names)
+        except ProjectError as exc:
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: invalid portable DCI boundary") from exc
+        files["alred-evidence/canonical/dci-boundaries.json"] = json.dumps(
+            boundary, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+        resource_ids["canonical/dci-boundaries.json"] = "canonical_dci_boundaries"
     semantic_hashes = {
         "canonical/links_confirmed.csv": canonical_confirmed_links_sha256(
             confirmed_links
@@ -1146,8 +1225,8 @@ def create_evidence_package(
         package_manifest, sort_keys=False, allow_unicode=True
     ).encode()
     checksums = "".join(
-        f"{_sha256_bytes(content)}  {name.removeprefix('alred-evidence/')}\n"
-        for name, content in sorted(files.items())
+        f"{_sha256_bytes(files[name])}  {name.removeprefix('alred-evidence/')}\n"
+        for name in sorted(files)
     )
     files["alred-evidence/checksums.sha256"] = checksums.encode()
     output = Path(output_dir)
@@ -1156,8 +1235,9 @@ def create_evidence_package(
     archive = output / f"{package_id}{archive_suffix}"
     if archive.exists():
         raise EvidencePackageError(f"evidence package already exists: {archive}")
-    _deterministic_archive(archive, files)
-    archive_sha256 = _sha256_bytes(archive.read_bytes())
+    _deterministic_archive(archive, files, check=check)
+    with archive.open("rb") as stream:
+        archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     checksum = output / f"{package_id}.sha256"
     atomic_write_bytes(output, checksum, f"{archive_sha256}  {archive.name}\n".encode())
     return {
@@ -1172,21 +1252,36 @@ def create_evidence_package(
     }
 
 
-def _read_archive(path: str | Path) -> tuple[dict[str, bytes], dict[str, Any]]:
+def _read_archive(path: str | Path, *, files=None, limits=None):
     archive_path = Path(path)
-    files: dict[str, bytes] = {}
+    files = {} if files is None else files
+    total = 0
     try:
-        with tarfile.open(archive_path, "r:gz") as archive:
-            for member in archive.getmembers():
+        with tarfile.open(archive_path, "r|gz") as archive:
+            for member in archive:
                 if not member.isfile() or not _safe_member_name(member.name) or member.name in files:
                     raise EvidencePackageError(f"EVIDENCE_UNSAFE_ARCHIVE: {member.name}")
+                if limits and (len(PurePosixPath(member.name).parts) > limits.get('depth', 1000000)):
+                    raise EvidencePackageError('EVIDENCE_ARCHIVE_LIMIT: path depth exceeds configured limit')
+                if member.name == "alred-evidence/canonical/dci-boundaries.json":
+                    from .dci_portable import MAX_BYTES
+                    if member.size > MAX_BYTES:
+                        raise EvidencePackageError("EVIDENCE_ARCHIVE_LIMIT: DCI resource exceeds 4 MiB")
+                total += member.size
+                if limits and total > max(1, archive_path.stat().st_size) * limits.get('ratio', 2**63-1):
+                    raise EvidencePackageError('EVIDENCE_ARCHIVE_LIMIT: expansion ratio exceeds configured limit')
+                if limits and (member.size > limits["member_bytes"] or total > limits["total_bytes"] or len(files) >= limits["members"]):
+                    raise EvidencePackageError("EVIDENCE_ARCHIVE_LIMIT: decompressed package exceeds configured limits")
                 stream = archive.extractfile(member)
                 if stream is None:
                     raise EvidencePackageError(f"EVIDENCE_INTEGRITY_FAILED: {member.name}")
-                files[member.name] = stream.read()
+                if hasattr(files, "store_stream"):
+                    files.store_stream(member.name, stream, member.size)
+                else:
+                    files[member.name] = stream.read()
     except EvidencePackageError:
         raise
-    except (OSError, tarfile.TarError) as exc:
+    except (OSError, tarfile.TarError, ValueError) as exc:
         raise EvidencePackageError(
             f"EVIDENCE_INTEGRITY_FAILED: cannot read archive: {archive_path}"
         ) from exc
@@ -1195,8 +1290,9 @@ def _read_archive(path: str | Path) -> tuple[dict[str, bytes], dict[str, Any]]:
     if manifest_name not in files or checksum_name not in files:
         raise EvidencePackageError("EVIDENCE_INCOMPLETE: package manifest or checksums missing")
     try:
-        manifest = yaml.safe_load(files[manifest_name].decode("utf-8", errors="strict")) or {}
-    except (UnicodeDecodeError, yaml.YAMLError) as exc:
+        from .evidence_yaml import load_manifest
+        manifest = load_manifest(files[manifest_name])
+    except (UnicodeDecodeError, yaml.YAMLError, ValueError, RecursionError) as exc:
         raise EvidencePackageError(
             "EVIDENCE_INTEGRITY_FAILED: invalid package manifest encoding or YAML"
         ) from exc
@@ -1210,8 +1306,8 @@ def _read_archive(path: str | Path) -> tuple[dict[str, bytes], dict[str, Any]]:
         ) from exc
     for line in checksum_lines:
         digest, separator, relative = line.partition("  ")
-        if not separator:
-            raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: invalid checksum line")
+        if (not separator or not re.fullmatch(r"[0-9a-f]{64}", digest) or not _safe_member_name(f"alred-evidence/{relative}") or f"alred-evidence/{relative}" in expected):
+            raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: invalid or duplicate checksum line")
         expected[f"alred-evidence/{relative}"] = digest
     checked_names = set(files) - {checksum_name}
     if set(expected) != checked_names:
@@ -1253,8 +1349,39 @@ def _read_archive(path: str | Path) -> tuple[dict[str, bytes], dict[str, Any]]:
             raise EvidencePackageError(
                 f"EVIDENCE_INTEGRITY_FAILED: resource hash mismatch: {relative}"
             )
+    _validate_dci_resource(files, manifest)
     return files, manifest
 
+
+def _validate_dci_resource(files, manifest):
+    """Validate the optional structure before verified import publication."""
+    from .dci_portable import decode, MAX_BYTES
+    from .project import ProjectError
+    from .evidence_yaml import load_manifest
+    resources = [r for r in manifest["spec"].get("resources", [])
+                 if r["resource_id"] == "canonical_dci_boundaries"]
+    if not resources:
+        return
+    if len(resources) != 1 or resources[0]["path"] != "canonical/dci-boundaries.json":
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: duplicate or invalid DCI resource")
+    try:
+        inventory_bytes = files["alred-evidence/inventory/hosts.resolved.yaml"]
+        if len(inventory_bytes) > MAX_BYTES:
+            raise ValueError("Oversized DCI participant inventory")
+        inventory = load_manifest(inventory_bytes)
+        hosts = inventory["all"]["hosts"]
+        if not isinstance(hosts, dict) or any(not isinstance(h, str) for h in hosts):
+            raise ValueError("Invalid DCI participant inventory")
+        decode(files["alred-evidence/canonical/dci-boundaries.json"], hosts)
+    except (KeyError, ValueError, UnicodeError, yaml.YAMLError, RecursionError, ProjectError) as exc:
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: invalid DCI boundary structure") from exc
+
+
+@contextmanager
+def _spooled_archive(bundle, *, limits=None, check=lambda: None, scratch_dir=None):
+    from .evidence_spool import EvidenceSpool
+    with tempfile.TemporaryDirectory(prefix="alred-evidence-read-", dir=scratch_dir) as root:
+        yield _read_archive(bundle, files=EvidenceSpool(root, check=check), limits=limits)
 
 def _verify_declared_secret_scan(
     files: Mapping[str, bytes],
@@ -1286,15 +1413,56 @@ def _verify_declared_secret_scan(
     return declared_scan, True, True
 
 
-def verify_evidence_package(
+@contextmanager
+def _pinned_archive(bundle, *, limits=None, check=lambda: None, scratch_dir=None):
+    """Private immutable compressed input shared by hash verification and import."""
+    source = Path(bundle)
+    with tempfile.TemporaryDirectory(prefix="alred-evidence-source-", dir=scratch_dir) as root:
+        pinned = Path(root) / source.name
+        try:
+            with source.open('rb') as incoming, pinned.open('xb') as outgoing:
+                pinned.chmod(0o600)
+                before = os.fstat(incoming.fileno())
+                if not stat.S_ISREG(before.st_mode):
+                    raise EvidencePackageError('EVIDENCE_INVALID_SOURCE: archive must be a regular file')
+                total = 0
+                while block := incoming.read(1024**2):
+                    check()
+                    total += len(block)
+                    if limits and total > limits.get('archive_bytes', 2**63-1):
+                        raise EvidencePackageError('EVIDENCE_ARCHIVE_LIMIT: compressed input exceeds configured limits')
+                    outgoing.write(block)
+                after = os.fstat(incoming.fileno())
+                if total != before.st_size or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                    raise EvidencePackageError('EVIDENCE_INTEGRITY_FAILED: source changed while pinning')
+        except OSError as exc:
+            raise EvidencePackageError('EVIDENCE_INVALID_SOURCE: cannot pin archive') from exc
+        yield pinned
+
+
+def verify_evidence_package(bundle: str | Path, *, checksum_file=None, limits=None, check=lambda: None, scratch_dir=None) -> dict[str, Any]:
+    with _pinned_archive(bundle, limits=limits, check=check, scratch_dir=scratch_dir) as pinned:
+        return _verify_pinned_evidence_package(pinned, checksum_file=checksum_file, limits=limits, checksum_source=Path(bundle), check=check, scratch_dir=scratch_dir)
+
+
+def _verify_pinned_evidence_package(
     bundle: str | Path,
     *,
     checksum_file: str | Path | None = None,
+    limits: Mapping[str, int] | None = None,
+    checksum_source: Path | None = None,
+    check=lambda: None,
+    scratch_dir=None,
 ) -> dict[str, Any]:
     """Verify an inferred or explicit external hash and every member checksum."""
     archive = Path(bundle)
     try:
-        archive_sha256 = _sha256_bytes(archive.read_bytes())
+        with archive.open("rb") as stream:
+            digest = hashlib.sha256()
+            while block := stream.read(1024**2):
+                check()
+                digest.update(block)
+            archive_sha256 = digest.hexdigest()
     except OSError as exc:
         raise EvidencePackageError(
             f"EVIDENCE_INVALID_SOURCE: cannot read archive: {archive}"
@@ -1305,10 +1473,11 @@ def verify_evidence_package(
         resolved_checksum = Path(checksum_file)
         checksum_selection = "explicit"
     else:
-        archive_name = archive.name
+        original = checksum_source or archive
+        archive_name = original.name
         for suffix in (".sensitive.tar.gz", ".tar.gz"):
             if archive_name.endswith(suffix):
-                candidate = archive.with_name(
+                candidate = original.with_name(
                     f"{archive_name.removesuffix(suffix)}.sha256"
                 )
                 if candidate.exists():
@@ -1333,54 +1502,54 @@ def verify_evidence_package(
         if archive_sha256 != expected:
             raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: archive checksum mismatch")
         external_verified = True
-    files, manifest = _read_archive(archive)
-    declared_scan, scan_declared, catalog_match = _verify_declared_secret_scan(
-        files, manifest
-    )
-    return {
-        "verified": True,
-        "external_checksum_verified": external_verified,
-        "external_checksum_selection": checksum_selection,
-        "external_checksum_file": (
-            str(resolved_checksum) if resolved_checksum is not None else None
-        ),
-        "archive_sha256": archive_sha256,
-        "package_id": manifest["metadata"]["package_id"],
-        "created_at": manifest["metadata"]["created_at"],
-        "profile": manifest["spec"]["profile"],
-        "members": len(files),
-        "secret_scan_status": declared_scan["status"],
-        "secret_scan_high_confidence": declared_scan["high_confidence"],
-        "secret_scan_low_confidence": declared_scan["low_confidence"],
-        "secret_scan_declared": scan_declared,
-        "secret_scan_catalog_match": catalog_match,
-        "secret_scan_catalog_sha256": CATALOG_SHA256,
-        "secret_scan_catalog_version": CATALOG_VERSION,
-    }
+    with _spooled_archive(archive, limits=limits, check=check, scratch_dir=scratch_dir) as (files, manifest):
+        declared_scan, scan_declared, catalog_match = _verify_declared_secret_scan(
+            files, manifest
+        )
+        return {
+            "verified": True,
+            "external_checksum_verified": external_verified,
+            "external_checksum_selection": checksum_selection,
+            "external_checksum_file": (
+                str(resolved_checksum) if resolved_checksum is not None else None
+            ),
+            "archive_sha256": archive_sha256,
+            "package_id": manifest["metadata"]["package_id"],
+            "created_at": manifest["metadata"]["created_at"],
+            "profile": manifest["spec"]["profile"],
+            "members": len(files),
+            "secret_scan_status": declared_scan["status"],
+            "secret_scan_high_confidence": declared_scan["high_confidence"],
+            "secret_scan_low_confidence": declared_scan["low_confidence"],
+            "secret_scan_declared": scan_declared,
+            "secret_scan_catalog_match": catalog_match,
+            "secret_scan_catalog_sha256": CATALOG_SHA256,
+            "secret_scan_catalog_version": CATALOG_VERSION,
+        }
 
 
-def inspect_evidence_package(bundle: str | Path) -> dict[str, Any]:
+def inspect_evidence_package(bundle: str | Path, *, limits=None, check=lambda: None, scratch_dir=None) -> dict[str, Any]:
     """Return trusted metadata only after internal integrity verification."""
-    files, manifest = _read_archive(bundle)
-    declared_scan, scan_declared, catalog_match = _verify_declared_secret_scan(
-        files, manifest
-    )
-    return {
-        "package_id": manifest["metadata"]["package_id"],
-        "created_at": manifest["metadata"]["created_at"],
-        "profile": manifest["spec"]["profile"],
-        "config_content": manifest["spec"]["config_content"],
-        "contains_verbatim_config": manifest["spec"]["contains_verbatim_config"],
-        "members": len(files),
-        "secret_scan_status": declared_scan["status"],
-        "secret_scan_high_confidence": declared_scan["high_confidence"],
-        "secret_scan_low_confidence": declared_scan["low_confidence"],
-        "secret_scan_declared": scan_declared,
-        "secret_scan_catalog_match": catalog_match,
-        "secret_scan_catalog_sha256": CATALOG_SHA256,
-        "secret_scan_catalog_version": CATALOG_VERSION,
-        "analysis_limitations": manifest["spec"].get("analysis_limitations", []),
-    }
+    with _spooled_archive(bundle, limits=limits, check=check, scratch_dir=scratch_dir) as (files, manifest):
+        declared_scan, scan_declared, catalog_match = _verify_declared_secret_scan(
+            files, manifest
+        )
+        return {
+            "package_id": manifest["metadata"]["package_id"],
+            "created_at": manifest["metadata"]["created_at"],
+            "profile": manifest["spec"]["profile"],
+            "config_content": manifest["spec"]["config_content"],
+            "contains_verbatim_config": manifest["spec"]["contains_verbatim_config"],
+            "members": len(files),
+            "secret_scan_status": declared_scan["status"],
+            "secret_scan_high_confidence": declared_scan["high_confidence"],
+            "secret_scan_low_confidence": declared_scan["low_confidence"],
+            "secret_scan_declared": scan_declared,
+            "secret_scan_catalog_match": catalog_match,
+            "secret_scan_catalog_sha256": CATALOG_SHA256,
+            "secret_scan_catalog_version": CATALOG_VERSION,
+            "analysis_limitations": manifest["spec"].get("analysis_limitations", []),
+        }
 
 
 def _evidence_archive_package_id(path: Path) -> tuple[str, bool] | None:
@@ -1590,10 +1759,20 @@ def import_evidence_package(
     checksum_file: str | Path | None = None,
     acknowledge_sensitive_config: bool = False,
     imported_at: datetime,
+    limits: Mapping[str, int] | None = None,
+    check=lambda: None,
+    scratch_dir=None,
 ) -> dict[str, Any]:
     """Verify, safely materialize regular files, then atomically publish."""
-    verification = verify_evidence_package(bundle, checksum_file=checksum_file)
-    files, manifest = _read_archive(bundle)
+    with _pinned_archive(bundle, limits=limits, check=check, scratch_dir=scratch_dir) as pinned:
+        verification = _verify_pinned_evidence_package(pinned, checksum_file=checksum_file, limits=limits, checksum_source=Path(bundle), check=check, scratch_dir=scratch_dir)
+        with _spooled_archive(pinned, limits=limits, check=check, scratch_dir=scratch_dir) as (files, manifest):
+            return _import_verified_files(files, manifest, verification, output_dir=output_dir,
+                acknowledge_sensitive_config=acknowledge_sensitive_config, imported_at=imported_at, check=check)
+
+
+def _import_verified_files(files, manifest, verification, *, output_dir,
+                           acknowledge_sensitive_config, imported_at, check=lambda: None):
     if (
         manifest.get("spec", {}).get("contains_verbatim_config") is True
         and not acknowledge_sensitive_config
@@ -1610,13 +1789,18 @@ def import_evidence_package(
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=output))
     try:
         staging.chmod(0o700)
-        for name, content in files.items():
+        for name in files:
             relative = PurePosixPath(name).relative_to("alred-evidence")
             destination = staging.joinpath(*relative.parts)
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.parent.chmod(0o700)
-            destination.write_bytes(content)
-            destination.chmod(0o600)
+            parent = staging
+            for part in relative.parent.parts:
+                parent = parent / part
+                parent.mkdir(mode=0o700, exist_ok=True)
+            if hasattr(files, 'copy_file'):
+                files.copy_file(name, destination)
+            else:
+                destination.write_bytes(files[name])
+                destination.chmod(0o600)
         record = {
             "api_version": API_VERSION,
             "kind": "EvidenceImportRecord",
@@ -1647,6 +1831,7 @@ def import_evidence_package(
             yaml.safe_dump(record, sort_keys=False, allow_unicode=True), encoding="utf-8"
         )
         (staging / "import-record.yaml").chmod(0o600)
+        check()
         os.replace(staging, target)
         atomic_update_relative_directory_symlink(
             output,
@@ -2042,6 +2227,61 @@ def resolve_imported_digital_twin(
     return inventory_path, resolved, manifest
 
 
+def resolve_imported_collection_source(
+    import_dir: str | Path,
+    *,
+    acknowledge_sensitive_config: bool = False,
+) -> tuple[EvidenceCollectionSource, dict[str, str]]:
+    """Use the verified packaged Collection Manifest without a Web/Project DB."""
+    root = _resolve_import_directory_path(import_dir)
+    inspected = _inspect_imported_evidence_directory(root)
+    inventory_path, _, package = resolve_imported_digital_twin(
+        root,
+        acknowledge_sensitive_config=acknowledge_sensitive_config,
+    )
+    collection = yaml.safe_load(
+        (root / "collection-manifest.yaml").read_text(encoding="utf-8")
+    )
+    validate_document(collection, kind="CollectionManifest")
+    inventory = yaml.safe_load(inventory_path.read_text(encoding="utf-8"))
+    hosts = collection["spec"]["hosts"]
+    if set(hosts) != set(inventory["all"]["hosts"]):
+        raise EvidencePackageError(
+            "EVIDENCE_INCOMPLETE: collection and inventory device sets differ"
+        )
+    entries = {}
+    for entry in package["spec"]["files"]:
+        key = (entry.get("device"), entry.get("command_id"))
+        if key in entries:
+            raise EvidencePackageError(
+                "EVIDENCE_INCOMPLETE: duplicate packaged command"
+            )
+        entries[key] = entry
+    selected = set()
+    for host, record in hosts.items():
+        for command_id, command in record.get("commands", {}).items():
+            if command.get("status") != "success":
+                continue
+            key = host, command_id
+            entry = entries.get(key)
+            if (
+                not entry
+                or command.get("file") != entry["path"]
+                or str(command.get("sha256", "")).removeprefix("sha256:")
+                != entry["export_sha256"]
+                or any(field in command for field in _SOURCE_RANGE_FIELDS)
+            ):
+                raise EvidencePackageError(
+                    "EVIDENCE_INTEGRITY_FAILED: packaged command provenance differs"
+                )
+            selected.add(key)
+    if selected != set(entries):
+        raise EvidencePackageError("EVIDENCE_INCOMPLETE: packaged command sets differ")
+    return EvidenceCollectionSource(
+        root / "collection-manifest.yaml", root, "evidence-package"
+    ), {host: f"package:{inspected['package_id']}:{host}" for host in hosts}
+
+
 def resolve_imported_command_paths(
     import_dir: str | Path,
     command_ids: set[str],
@@ -2143,3 +2383,52 @@ def resolve_imported_evidence_links(
         resource_path("canonical_links_candidates"),
         manifest,
     )
+
+
+def resolve_imported_dci_boundaries(
+    import_dir: str | Path, *, acknowledge_sensitive_config=False, required=False
+):
+    """Read an optional verified boundary resource, without the source Project."""
+    import os
+    import stat
+    from .dci_portable import MAX_BYTES, decode
+    from .project import ProjectError
+
+    root = _resolve_import_directory_path(import_dir)
+    source, identities = resolve_imported_collection_source(
+        root, acknowledge_sensitive_config=acknowledge_sensitive_config
+    )
+    manifest = yaml.safe_load((root / "package-manifest.yaml").read_text())
+    resources = [r for r in manifest["spec"].get("resources", [])
+                 if r["resource_id"] == "canonical_dci_boundaries"]
+    if not resources:
+        if required:
+            raise EvidencePackageError(
+                "EVIDENCE_INCOMPLETE: Package に DCI 境界がありません。"
+                "--include-dci-boundaries で作成し直すか、描画時の option を外してください。"
+            )
+        return None
+    if len(resources) != 1 or resources[0]["path"] != "canonical/dci-boundaries.json":
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: duplicate or invalid DCI resource")
+    path = root / resources[0]["path"]
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: unsafe DCI resource")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            before = os.fstat(stream.fileno())
+            if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES:
+                raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: oversized DCI resource")
+            raw = stream.read(MAX_BYTES + 1)
+            after = os.fstat(stream.fileno())
+    except OSError as exc:
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: DCI resource became unavailable") from exc
+    if (len(raw) > MAX_BYTES or _sha256_bytes(raw) != resources[0]["sha256"]
+            or (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+               (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: DCI resource changed")
+    try:
+        document = decode(raw, identities)
+    except (ValueError, UnicodeError, RecursionError, ProjectError) as exc:
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: invalid DCI boundary structure") from exc
+    return document, path

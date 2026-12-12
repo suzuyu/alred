@@ -17,7 +17,10 @@
   ],
   "properties": {
     "schema_version": {
-      "const": 1
+      "enum": [
+        1,
+        2
+      ]
     },
     "approval_id": {
       "type": "string",
@@ -36,22 +39,76 @@
       "format": "date-time"
     },
     "approval_method": {
-      "const": "interactive"
+      "enum": [
+        "interactive",
+        "web_reauthenticated",
+        "preparation_verified"
+      ]
     },
     "approver": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["os_user", "hostname"],
-      "properties": {
-        "os_user": {
-          "type": "string",
-          "minLength": 1
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "os_user",
+            "hostname"
+          ],
+          "properties": {
+            "os_user": {
+              "type": "string",
+              "minLength": 1
+            },
+            "hostname": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         },
-        "hostname": {
-          "type": "string",
-          "minLength": 1
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "user_id",
+            "username",
+            "project_id",
+            "scope_id",
+            "request_id"
+          ],
+          "properties": {
+            "user_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            "username": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            "project_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            "scope_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            },
+            "request_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+            }
+          }
         }
-      }
+      ]
     },
     "artifacts": {
       "type": "object",
@@ -60,12 +117,19 @@
         "type": "string",
         "pattern": "^sha256:[0-9a-f]{64}$"
       },
-      "required": ["execution_plan", "rollback_plan"]
+      "required": [
+        "execution_plan",
+        "rollback_plan"
+      ]
     },
     "constraints": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["max_devices", "save_on_success", "rollback_policy"],
+      "required": [
+        "max_devices",
+        "save_on_success",
+        "rollback_policy"
+      ],
       "properties": {
         "max_devices": {
           "type": "integer",
@@ -79,6 +143,212 @@
           "const": "manual"
         }
       }
+    },
+    "preparation_verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "advance_approval",
+        "comparison_sha256",
+        "verified_at",
+        "artifacts"
+      ],
+      "properties": {
+        "advance_approval": {
+          "type": "object"
+        },
+        "comparison_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "verified_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "artifacts": {
+          "type": "object",
+          "minProperties": 2,
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "required": [
+            "execution_plan",
+            "rollback_plan"
+          ]
+        },
+        "warning_acceptance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "schema_version",
+            "category",
+            "execution_plan",
+            "approval_id",
+            "accepted_at",
+            "actor",
+            "username",
+            "reason",
+            "policy_sha256"
+          ],
+          "properties": {
+            "schema_version": {
+              "const": 1
+            },
+            "category": {
+              "const": "capability_unverified"
+            },
+            "execution_plan": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "approval_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "accepted_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "actor": {
+              "type": "string",
+              "minLength": 1
+            },
+            "username": {
+              "type": "string",
+              "minLength": 1
+            },
+            "reason": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500
+            },
+            "policy_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "capability_acknowledgement": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "purpose": {
+      "const": "rollback_only"
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "approval_method": {
+            "enum": [
+              "interactive"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "approver": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "os_user",
+              "hostname"
+            ],
+            "properties": {
+              "os_user": {
+                "type": "string",
+                "minLength": 1
+              },
+              "hostname": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "if": {
+          "properties": {
+            "approval_method": {
+              "const": "web_reauthenticated"
+            }
+          }
+        },
+        "then": {
+          "properties": {
+            "approver": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "user_id",
+                "username",
+                "project_id",
+                "scope_id",
+                "request_id"
+              ],
+              "properties": {
+                "user_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                "username": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                "project_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                "scope_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                },
+                "request_id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "approval_method": {
+            "const": "preparation_verified"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "preparation_verification"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "preparation_verification"
+          ]
+        }
+      }
+    }
+  ]
 }

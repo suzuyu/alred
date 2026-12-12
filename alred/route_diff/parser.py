@@ -12,7 +12,7 @@ from .terminal import SourceLine, TerminalText, normalize_terminal
 from .sections import (PROMPT, SECTION_ADAPTER_VERSION, acquisition_evidence, interval, prepare_sections)
 from .control import ProcessingControl
 
-ROUTE_PARSER_VERSION = "1.2"
+ROUTE_PARSER_VERSION = "1.3"
 NORMALIZER_VERSION = "1.1"
 HEADING = re.compile(r'^(IP Route|IPv6 Routing) Table for VRF ["\']([^"\']+)["\']\s*$')
 PREFIX = re.compile(r"^(\S+/\d+),\s*ubest/mbest:\s*(\d+)/(\d+)(.*)$")
@@ -219,7 +219,7 @@ def _parse_section(lines: list[SourceLine], *, source_id: str, device: str,
         proof = acquisition.get('acquisition_evidence', {})
         if (not scope['routes'] and not scope['explicit_empty'] and not scope['diagnostics']
                 and verification == 'verified' and required <= {v['text'] for v in legends}
-                and proof.get('completion_kind') in ('next_prompt', 'next_collect_header')):
+                and proof.get('completion_kind') in ('next_prompt', 'next_collect_header', 'manifest_record')):
             scope['empty_basis'] = 'closed_section'
             scope['empty_evidence'] = dict(heading=dict(scope['evidence'], end_line=scope['evidence']['start_line'],
                 end_byte=next(line.end_byte for line in lines if line.number == scope['evidence']['start_line'])),
@@ -235,7 +235,8 @@ def _parse_section(lines: list[SourceLine], *, source_id: str, device: str,
 def parse_route_source(raw: bytes, *, source_id: str, device: str, input_format: str = "nxos-transcript",
                        command_id: str | None = None, vrf: str | None = None, completeness: str | None = None,
                        start_line: int | None = None, end_line: int | None = None,
-                       control: ProcessingControl | None = None, prepared=None) -> ParsedRouteSource:
+                       control: ProcessingControl | None = None, prepared=None,
+                       collector_manifest_sha256=None) -> ParsedRouteSource:
     """Parse one explicit host source without device access or file mutation.
 
     The caller owns immutable raw storage. This result retains raw bytes in terminal.raw.
@@ -245,6 +246,11 @@ def parse_route_source(raw: bytes, *, source_id: str, device: str, input_format:
         raise RouteInputError("/source", "source id and an explicit device identity are required")
     if input_format not in ("nxos-transcript", "nxos-route-text"):
         raise RouteInputError("/input_format", "unsupported route input format")
+    if collector_manifest_sha256 is not None and (
+        input_format != "nxos-transcript"
+        or not re.fullmatch(r"sha256:[a-f0-9]{64}", collector_manifest_sha256)
+    ):
+        raise RouteInputError("/source", "invalid collector completion proof")
     selection = command_scope(command_id, vrf) if command_id is not None else None
     if command_id is None and vrf is not None:
         raise RouteInputError("/vrf", "vrf requires a specific VRF command id")
@@ -323,6 +329,10 @@ def parse_route_source(raw: bytes, *, source_id: str, device: str, input_format:
                 issues.append(dict(code='COLLECTION_FAILED', message='collector status/error/output format is not successful text',
                                    **terminal.lines[section.start-1].evidence(source_id)))
             acquisition = dict(selected, evidence=terminal.lines[section.prompt-1].evidence(source_id), acquisition_evidence=proof)
+            if collector_manifest_sha256 and proof['completion_kind'] == 'eof_unverified' and not issues:
+                if container_format != 'alred-collect' or end < section.end:
+                    raise RouteInputError('/source', 'collector completion requires a complete successful block')
+                proof.update(completion_kind='manifest_record', manifest_record_sha256=collector_manifest_sha256)
             verified = proof['completion_kind'] != 'eof_unverified' and not issues
             sections.append((acquisition, list(terminal.lines[section.prompt:min(section.end, end)]),
                              'verified' if verified else 'unknown'))

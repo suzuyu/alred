@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RollbackRouteObservationAcceptance",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "change_id", "confirmation", "binding", "actor", "reason", "accepted_at"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "kind": {"const": "RollbackRouteObservationAcceptance"},
+    "change_id": {"type": "string", "minLength": 1},
+    "confirmation": {"$ref": "#/$defs/hash"},
+    "actor": {"type": "string", "minLength": 1},
+    "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+    "accepted_at": {"type": "string", "format": "date-time"},
+    "binding": {
+      "type": "object", "additionalProperties": false,
+      "required": ["change_id", "condition_sha256", "attempt_sha256", "observation"],
+      "properties": {
+        "change_id": {"type": "string", "minLength": 1},
+        "condition_sha256": {"$ref": "#/$defs/hash"},
+        "attempt_sha256": {"$ref": "#/$defs/hash"},
+        "observation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["attempt_id", "started_at", "completed_at", "files"],
+          "properties": {
+            "attempt_id": {"type": "string", "pattern": "^rollback-[A-Za-z0-9_-]+$"},
+            "started_at": {"type": "string", "format": "date-time"},
+            "completed_at": {"type": "string", "format": "date-time"},
+            "files": {
+              "type": "object", "additionalProperties": false,
+              "required": ["snapshot", "health", "overlay"],
+              "properties": {
+                "snapshot": {"$ref": "#/$defs/file"},
+                "health": {"$ref": "#/$defs/file"},
+                "overlay": {"$ref": "#/$defs/file"}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "hash": {"type": "string", "pattern": "^sha256:[a-f0-9]{64}$"},
+    "file": {
+      "type": "object", "additionalProperties": false, "required": ["path", "sha256"],
+      "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"$ref": "#/$defs/hash"}}
+    }
+  }
+}

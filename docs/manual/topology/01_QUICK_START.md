@@ -56,15 +56,15 @@ Overlay Service Summary の hub-and-spoke 配置は自動適用され、追加 o
 
 ### 3.1 生成物
 
-| 生成物 | 用途 | Example |
-|---|---|---|
-| `topology-graph.md` | Physical topology の Mermaid | [Physical sample](examples/single-site-fabric/topology-graph.md) |
-| `topology_underlay.md` | Underlay address／session の Mermaid | [Underlay sample](examples/single-site-fabric/topology_underlay.md) |
-| `topology_evpn.md` | EVPN RR／VTEP／session の Mermaid | [EVPN sample](examples/single-site-fabric/topology_evpn.md) |
-| `topology_overlay_service.md` | VRF／VNI／route leak の Mermaid Summary | [Overlay Summary sample](examples/single-site-fabric/topology_overlay_service.md) |
-| `topology-graph-all.drawio` | 4 view × TD／LR、Topology Confirmed Links、Topology Defined Roles の 10 page | [10-page draw.io sample](examples/single-site-fabric/topology-graph-all.drawio) |
-| `overlay-services/*.md` | VRF 単位の設定・RT・placement Detail | [tenant1 Markdown sample](examples/single-site-fabric/overlay-services/adc_tenant1-vpc1-faa720c4.md) |
-| `overlay-services/*.drawio` | VRF 単位の編集可能な Detail | [tenant1 draw.io sample](examples/single-site-fabric/overlay-services/adc_tenant1-vpc1-faa720c4.drawio) |
+| 生成物 | 用途 |
+|---|---|
+| `topology-graph.md` | Physical topology の Mermaid |
+| `topology_underlay.md` | Underlay address／session の Mermaid |
+| `topology_evpn.md` | EVPN RR／VTEP／session の Mermaid |
+| `topology_overlay_service.md` | VRF／VNI／route leak の Mermaid Summary |
+| `topology-graph-all.drawio` | 4 view × TD／LR、Topology Confirmed Links、Topology Defined Roles の 10 page |
+| `overlay-services/*.md` | VRF 単位の設定・RT・placement Detail |
+| `overlay-services/*.drawio` | VRF 単位の編集可能な Detail |
 
 canonical model、review CSV、link 検証結果、Manifest を含む全成果物は
 [Network Diagram Generation の全生成物一覧](06_NETWORK_DIAGRAM_GENERATION.md#7-全生成物一覧)を参照する。
@@ -76,5 +76,11 @@ Mermaid 4 file と `topology-graph-all.drawio` を開き、EVPN／Overlay model 
 共有前に Evidence Package の disclosure policy と、hostname、管理 address、Underlay address の開示可否を確認する。
 
 詳細な確認項目と代表的な問題は [Output and Troubleshooting](04_OUTPUT_AND_TROUBLESHOOTING.md) を参照する。
-最小構成は [Topology Quick Start Sample](examples/quick-start/README.md)、EVPN／Overlay を含む実用例は
-[Topology Single-site Fabric Sample](examples/single-site-fabric/README.md) を参照する。
+
+### 機器に接続せずに構成図を確認する
+
+[4 台の構成図](examples/quick-start/README.md)では確定した 4 本の結線を CSV と図で照合できます。
+[6 台の単一サイト](examples/single-site-fabric/README.md)では物理構成から EVPN、VRF、VNI の配置までを追えます。
+手元で再生成するには [設定変換から構成図までの手順](../containerlab/examples/single-site-fabric/README.md)を参照してください。
+
+<!-- end-public-manual -->

@@ -14,8 +14,11 @@ profileは、収集コマンド、parser、check、閾値、収束条件をま�
 |---|---|---|
 | `network-baseline-nxos` | NX-OS 共通 baseline。CPU、memory、logging、route、OSPF、BGP、vPC など | [Baseline Profile Guide](./profiles/network-baseline-nxos.md) |
 | `nxos-overlay` | EVPN/VXLAN。NVE、VNI、EVPN、VRF、SVI など | [Overlay Profile Guide](./profiles/nxos-overlay.md) |
+| `network-baseline-eos` | EOS の基本正常性確認 | [EOS の判定項目と制約](profiles/network-baseline-eos.md) |
+| `route-diff-nxos` | 作業前後の IPv4／IPv6 経路を比較 | [正常性確認で経路を比較する](13_ROUTE_DIFF_GUIDE.md#正常性確認で経路を比較する) |
+| `nxos-route-leak` | ルートリークの基礎情報収集と RIB 比較。関係ごとの検証や疎通の成否は別途確認 | [収集コマンドと判定項目](../../../alred/health/profiles/nxos-route-leak.yaml) |
 
-baselineだけを使用:
+baseline だけを使用:
 
 ```bash
 alred health-check before \

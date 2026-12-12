@@ -21,7 +21,7 @@ from .domain import HOP_FIELDS, RouteInputError
 from .semantics import FIELDS, MODES, PRIMARY_MODE, describe, project
 from .snapshot import IDENTITY, identity, stable
 
-RENDERER_VERSION = "1.1"
+RENDERER_VERSION = "1.2"
 CSV_FIELDS = ("device", "vrf", "family", "prefix", "mode", "change_type", "reason_codes", "before", "after",
               "status", "evaluation", "expectation_status", "expectation_rule_id", "evidence_before", "evidence_after")
 
@@ -96,11 +96,20 @@ def build_report_model(before, after, result, raw_sources, *, control=None):
         raw = raw_sources[(source["side"], source["id"])]
         if not isinstance(raw, bytes) or "sha256:" + hashlib.sha256(raw).hexdigest() != source["sha256"]:
             raise RouteInputError("/raw_sources", "raw source hash mismatch")
+        display_raw = raw
+        display_mapping = source["mapping"]
+        if "transcript_prefix" in source:
+            from ..transcript_prefix import transform
+            transformed = transform(raw, source["transcript_prefix"]["mode"])
+            if transformed.manifest != source["transcript_prefix"]:
+                raise RouteInputError("/transcript_prefix", "prefix manifest disagrees with retained original")
+            display_raw = transformed.data
+            display_mapping = [dict(raw_start_byte=r["preprocessed_start_byte"], raw_end_byte=r["preprocessed_end_byte"]) for r in transformed.manifest["mapping"]]
         lines = []
-        for number, mapping in enumerate(source["mapping"]):
+        for number, mapping in enumerate(display_mapping):
             if number % 1024 == 0:
                 control.checkpoint("render_raw", number, len(source["mapping"]), unit="lines")
-            line = raw[mapping["raw_start_byte"]:mapping["raw_end_byte"]].decode("utf-8")
+            line = display_raw[mapping["raw_start_byte"]:mapping["raw_end_byte"]].decode("utf-8")
             if line.endswith("\n"):
                 line = line[:-1]
                 if line.endswith("\r"):
@@ -114,7 +123,8 @@ def build_report_model(before, after, result, raw_sources, *, control=None):
             if block and (not host_selected or any(s['family'] == command['family'] and command['vrf'] in (None, s['vrf']) for s in host_selected)):
                 ranges.append(dict(start_line=block['start_line'], end_line=block['end_line'],
                                    key=[command['command_id'], command['vrf']], command=command['command'] or command['command_id']))
-        sources.append(dict(meta=source, lines=lines, route_ranges=sorted(ranges, key=lambda r: r['start_line']), bytes=base64.b64encode(raw).decode("ascii"),
+        original_lines = [_visible(raw[r["raw_start_byte"]:r["raw_end_byte"]].decode("utf-8").removesuffix("\r\n").removesuffix("\n")) for r in source["mapping"]] if "transcript_prefix" in source else None
+        sources.append(dict(meta=source, lines=lines, original_lines=original_lines, route_ranges=sorted(ranges, key=lambda r: r['start_line']), bytes=base64.b64encode(raw).decode("ascii"),
                             colors={m: {} for m in MODES}))
     source_index = {(s["meta"]["side"], s["meta"]["id"]): s for s in sources}
 

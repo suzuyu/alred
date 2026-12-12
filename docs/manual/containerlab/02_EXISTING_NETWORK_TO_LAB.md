@@ -297,5 +297,4 @@ Evidence Package 経路の fail-closed 動作を混同しない。
 
 alred で収集していない host 別 show run や複数 host transcript を共通 Manifest へ import し、config 変換と link 正規化で
 共用できる。LLDP は任意で、ない場合は双方向 description を confirmed `low`、片方向を candidate `low` とする。
-手順は [External Config to Lab](02_EXTERNAL_CONFIG_TO_LAB.md)、正式仕様は
-[External Running Config Import Design](../../design/common/EXTERNAL_RUNNING_CONFIG_IMPORT_DESIGN.md)を参照する。
+手順は [External Config to Lab](02_EXTERNAL_CONFIG_TO_LAB.md) を参照してください。

@@ -23,3 +23,64 @@ Source: https://github.com/google/textfsm
 
 The complete Apache License 2.0 text is provided in the repository LICENSE
 file. The notices above do not alter the respective license terms.
+
+WebUI runtime and frontend
+--------------------------
+
+Exact Python versions: uv.lock. Exact frontend versions: frontend/package-lock.json.
+Full notices are bundled in alred/webui/data/PYTHON_LICENSES.txt and
+alred/webui/static/THIRD_PARTY_LICENSES.txt (including the Red Hat fonts SIL OFL).
+Frontend font license source: https://github.com/RedHatOfficial/RedHatFont/blob/master/LICENSE
+
+ruamel.yaml
+-----------
+Version: 0.19.1 (uv.lock)
+License: MIT
+Used for round-trip YAML definition editing with comment preservation.
+
+pyzipper / pycryptodomex
+----------------------
+Versions: pyzipper 0.4.0, pycryptodomex 3.23.0 (uv.lock)
+Licenses: pyzipper MIT and Python Software Foundation; pycryptodomex public domain / BSD-2-Clause.
+Used for standard WinZip AES-256 AE-2 streaming backup envelopes.
+Full notices are included in alred/webui/data/PYTHON_LICENSES.txt.
+
+swagger-ui-dist
+---------------
+Version: 5.33.0 (frontend/package-lock.json)
+License: Apache-2.0; bundled dependency notices are distributed with the assets.
+Used for the offline, authenticated, read-only API reference.
+See alred/webui/static/assets/swagger/LICENSE, NOTICE and swagger-ui-bundle.js.LICENSE.txt.
+
+Expat (standard Linux binary)
+-----------------------------
+Copyright (c) 1998-2000 Thai Open Source Software Center Ltd and Clark Cooper
+Copyright (c) 2001-2025 Expat maintainers
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+Native libraries in the standard glibc 2.17 binary
+-------------------------------------------------
+See NATIVE_LICENSES.txt in the binary and packaging/linux/NATIVE_LICENSES.txt
+in the release source for licenses and the corresponding libgcc and libuuid sources.
+For CPython, OpenSSL, the PyInstaller bootloader and runtime hooks, and Python
+wheel dependencies, see packaging/linux/RUNTIME_NOTICES.txt in the release source
+or RUNTIME_NOTICES.txt inside the standard binary. The file also indexes the
+Python notices already included elsewhere in the binary.

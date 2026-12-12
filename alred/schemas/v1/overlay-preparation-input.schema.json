@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alred.local/schemas/v1/overlay-preparation-input.schema.json",
+  "title": "OverlayPreparationInput",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "snapshot", "provenance"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "kind": {"const": "OverlayPreparationInput"},
+    "snapshot": {"type": "object"},
+    "provenance": {
+      "type": "object", "minProperties": 1,
+      "additionalProperties": {
+        "type": "object", "additionalProperties": false,
+        "required": ["source", "phase", "collected_at"],
+        "properties": {
+          "source": {"type": "string", "minLength": 1},
+          "phase": {"enum": ["inspection", "after", "rollback", "latest-config"]},
+          "collected_at": {"type": "string", "format": "date-time"},
+          "snapshot_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "artifacts_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "config_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+          "version_source": {"type": "string", "minLength": 1},
+          "version_collected_at": {"type": "string", "format": "date-time"}
+        }
+      }
+    }
+  }
+}

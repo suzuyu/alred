@@ -1,0 +1,393 @@
+{
+  "type": "object",
+  "properties": {
+    "api_version": {
+      "const": "alred/v1"
+    },
+    "kind": {
+      "const": "VlanAllocationPolicy"
+    },
+    "metadata": {
+      "type": "object",
+      "properties": {
+        "project": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "fabric": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+          "maxLength": 128
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "project",
+        "fabric",
+        "revision"
+      ],
+      "additionalProperties": false
+    },
+    "spec": {
+      "type": "object",
+      "properties": {
+        "fabric": {
+          "type": "object",
+          "properties": {
+            "allowed_ranges": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9]+(-[0-9]+)?$"
+              },
+              "minItems": 1,
+              "maxItems": 128,
+              "uniqueItems": true
+            },
+            "default_ranges": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9]+(-[0-9]+)?$"
+              },
+              "minItems": 1,
+              "maxItems": 128,
+              "uniqueItems": true
+            },
+            "exclusions": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9]+(-[0-9]+)?$"
+              },
+              "minItems": 0,
+              "maxItems": 128,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "allowed_ranges",
+            "default_ranges"
+          ],
+          "additionalProperties": false
+        },
+        "defaults": {
+          "type": "object",
+          "properties": {
+            "mode": {
+              "enum": [
+                "vpc_pair",
+                "fabric"
+              ]
+            },
+            "pool": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+              "maxLength": 128
+            },
+            "allow_mode_override": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "mode",
+            "pool"
+          ],
+          "additionalProperties": false
+        },
+        "pools": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "ranges": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(-[0-9]+)?$"
+                },
+                "minItems": 1,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "exclusions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(-[0-9]+)?$"
+                },
+                "minItems": 0,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "roles": {
+                "type": "array",
+                "items": {
+                  "enum": [
+                    "owner",
+                    "administrator",
+                    "editor"
+                  ]
+                },
+                "minItems": 1,
+                "maxItems": 3,
+                "uniqueItems": true
+              },
+              "purpose": {
+                "type": "string",
+                "enum": [
+                  "overlay_l2"
+                ],
+                "description": "Overlay L2VNI 用。省略も overlay_l2 として扱う。非 VNI 用途は未対応。"
+              }
+            },
+            "required": [
+              "ranges",
+              "roles"
+            ],
+            "additionalProperties": false
+          },
+          "minProperties": 1,
+          "maxProperties": 1000
+        },
+        "group_policies": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "group_ref": {
+                "type": "object",
+                "properties": {
+                  "file": {
+                    "type": "string",
+                    "pattern": "^(?:[A-Za-z0-9][A-Za-z0-9_.-]*\\.ya?ml|settings/device-groups\\.yaml|fabrics/[A-Za-z0-9][A-Za-z0-9_.:-]*/device-groups\\.yaml)$",
+                    "maxLength": 256
+                  },
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                    "maxLength": 128
+                  }
+                },
+                "required": [
+                  "file",
+                  "name"
+                ],
+                "additionalProperties": false
+              },
+              "ranges": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(-[0-9]+)?$"
+                },
+                "minItems": 1,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "exclusions": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[0-9]+(-[0-9]+)?$"
+                },
+                "minItems": 0,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "default_mode": {
+                "enum": [
+                  "vpc_pair",
+                  "device_group"
+                ]
+              },
+              "allow_mode_override": {
+                "type": "boolean"
+              },
+              "mode_pools": {
+                "type": "object",
+                "properties": {
+                  "vpc_pair": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                    "maxLength": 128
+                  },
+                  "device_group": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                    "maxLength": 128
+                  },
+                  "fabric": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                    "maxLength": 128
+                  }
+                },
+                "required": [],
+                "additionalProperties": false
+              },
+              "shared_rules": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                  "maxLength": 128
+                },
+                "minItems": 0,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "exclusive_ranges": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "ranges": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "pattern": "^[0-9]+(-[0-9]+)?$"
+                      },
+                      "minItems": 1,
+                      "maxItems": 128,
+                      "uniqueItems": true
+                    },
+                    "allowed_modes": {
+                      "type": "array",
+                      "items": {
+                        "enum": [
+                          "vpc_pair",
+                          "device_group",
+                          "shared_groups",
+                          "fabric"
+                        ]
+                      },
+                      "minItems": 1,
+                      "maxItems": 4,
+                      "uniqueItems": true
+                    }
+                  },
+                  "required": [
+                    "ranges",
+                    "allowed_modes"
+                  ],
+                  "additionalProperties": false
+                },
+                "minItems": 0,
+                "maxItems": 128,
+                "uniqueItems": true
+              }
+            },
+            "required": [
+              "group_ref",
+              "default_mode",
+              "mode_pools"
+            ],
+            "additionalProperties": false
+          },
+          "minProperties": 0,
+          "maxProperties": 1000
+        },
+        "shared_rules": {
+          "type": "object",
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+            "maxLength": 128
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "groups": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                  "maxLength": 128
+                },
+                "minItems": 2,
+                "maxItems": 128,
+                "uniqueItems": true
+              },
+              "pool": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]*$",
+                "maxLength": 128
+              }
+            },
+            "required": [
+              "groups",
+              "pool"
+            ],
+            "additionalProperties": false
+          },
+          "minProperties": 0,
+          "maxProperties": 1000
+        },
+        "traditional_l3": {
+          "type": "object",
+          "properties": {
+            "allow_create": {"type": "boolean"},
+            "ranges": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[0-9]+(-[0-9]+)?$"
+              },
+              "minItems": 1,
+              "maxItems": 128,
+              "uniqueItems": true
+            },
+            "roles": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "owner",
+                  "administrator",
+                  "editor"
+                ]
+              },
+              "minItems": 1,
+              "maxItems": 3,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "ranges",
+            "roles"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "fabric",
+        "defaults",
+        "pools"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "api_version",
+    "kind",
+    "metadata",
+    "spec"
+  ],
+  "additionalProperties": false,
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alred.local/schemas/v1/vlan-allocation-policy.schema.json"
+}

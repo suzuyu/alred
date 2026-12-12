@@ -15,8 +15,10 @@ from ..schema import API_VERSION, canonical_sha256, validate_document
 
 
 BUILTIN_PROFILES = {
+    "network-baseline-eos": "network-baseline-eos.yaml",
     "network-baseline-nxos": "network-baseline-nxos.yaml",
     "nxos-overlay": "nxos-overlay.yaml",
+    "nxos-route-leak": "nxos-route-leak.yaml",
     "route-diff-nxos": "route-diff-nxos.yaml",
 }
 DEFAULT_HEALTH_PROFILE = "network-baseline-nxos"

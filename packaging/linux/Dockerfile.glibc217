@@ -2,9 +2,6 @@ FROM quay.io/pypa/manylinux2014_x86_64
 
 WORKDIR /work
 
-ARG PYTHON_VERSION=3.11.11
-ARG OPENSSL_VERSION=3.0.16
-
 ENV OPENSSL_PREFIX=/opt/openssl
 ENV PYTHON_PREFIX=/opt/python-shared/cp311
 ENV PYTHON_BIN=/opt/python-shared/cp311/bin/python3.11
@@ -19,6 +16,7 @@ RUN yum install -y \
         ncurses-devel \
         perl \
         perl-IPC-Cmd \
+        perl-Time-Piece \
         readline-devel \
         sqlite-devel \
         tk-devel \
@@ -27,13 +25,17 @@ RUN yum install -y \
     && yum clean all \
     && rm -rf /var/cache/yum
 
-RUN curl -fsSLO "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" \
+ARG OPENSSL_VERSION=3.5.10
+ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+RUN curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+    && echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - \
     && tar -xzf "openssl-${OPENSSL_VERSION}.tar.gz" \
     && cd "openssl-${OPENSSL_VERSION}" \
     && ./Configure \
         --prefix="${OPENSSL_PREFIX}" \
         --openssldir="${OPENSSL_PREFIX}" \
         linux-x86_64 \
+        no-tests \
         shared \
         zlib \
     && make -j"$(nproc)" \
@@ -41,19 +43,51 @@ RUN curl -fsSLO "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.g
     && cd /work \
     && rm -rf "openssl-${OPENSSL_VERSION}" "openssl-${OPENSSL_VERSION}.tar.gz"
 
+# CentOS 7 SQLite 3.7 cannot initialize the WebUI's partial indexes.
+RUN curl -fsSL https://www.sqlite.org/2026/sqlite-autoconf-3540100.tar.gz -o /tmp/sqlite.tar.gz \
+    && test "$(/opt/openssl/bin/openssl dgst -sha3-256 -r /tmp/sqlite.tar.gz | cut -d ' ' -f 1)" = b6ced585c750916b1052667239a12c25a7ff34e7f06e1e6e01ecb0427657d9c4 \
+    && tar -xzf /tmp/sqlite.tar.gz -C /tmp \
+    && cd /tmp/sqlite-autoconf-3540100 \
+    && ./configure --prefix=/opt/sqlite \
+    && make -j"$(nproc)" libsqlite3.so \
+    && make -j"$(nproc)" install \
+    && cd / && rm -rf /tmp/sqlite-autoconf-3540100 /tmp/sqlite.tar.gz
+
+ENV LD_LIBRARY_PATH=/opt/sqlite/lib:${LD_LIBRARY_PATH}
+ENV PKG_CONFIG_PATH=/opt/sqlite/lib/pkgconfig:${PKG_CONFIG_PATH}
+ENV LIBSQLITE3_CFLAGS="-I/opt/sqlite/include"
+ENV LIBSQLITE3_LIBS="-L/opt/sqlite/lib -Wl,-rpath,/opt/sqlite/lib -lsqlite3"
+
+# CPython's bundled Expat lags the current security release.
+ARG EXPAT_VERSION=2.11.0
+ARG EXPAT_SHA256=61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa
+RUN curl -fsSL "https://github.com/libexpat/libexpat/releases/download/R_$(echo "${EXPAT_VERSION}" | tr . _)/expat-${EXPAT_VERSION}.tar.xz" -o /tmp/expat.tar.xz \
+    && echo "${EXPAT_SHA256}  /tmp/expat.tar.xz" | sha256sum -c - \
+    && tar -xJf /tmp/expat.tar.xz -C /tmp \
+    && cd "/tmp/expat-${EXPAT_VERSION}" \
+    && ./configure --prefix=/opt/expat --without-tests --without-examples --without-xmlwf --without-docbook \
+    && make -j"$(nproc)" install \
+    && cd / && rm -rf "/tmp/expat-${EXPAT_VERSION}" /tmp/expat.tar.xz
+
+ENV LD_LIBRARY_PATH=/opt/expat/lib:${LD_LIBRARY_PATH}
+ENV CPPFLAGS="-I/opt/expat/include ${CPPFLAGS}"
+ARG PYTHON_VERSION=3.11.18
+ARG PYTHON_SHA256=5f62711b12470fd435f83f1451c1b1ef4a179aebc715c716874b0967567d814e
 RUN curl -fsSLO "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz" \
+    && echo "${PYTHON_SHA256}  Python-${PYTHON_VERSION}.tgz" | sha256sum -c - \
     && tar -xzf "Python-${PYTHON_VERSION}.tgz" \
     && cd "Python-${PYTHON_VERSION}" \
     && ./configure \
         --prefix="${PYTHON_PREFIX}" \
+        --with-system-expat \
         --enable-shared \
         --with-ensurepip=install \
         --with-openssl="${OPENSSL_PREFIX}" \
         --with-openssl-rpath=auto \
-        LDFLAGS="-L${OPENSSL_PREFIX}/lib64 -L${OPENSSL_PREFIX}/lib -Wl,-rpath,${PYTHON_PREFIX}/lib" \
+        LDFLAGS="-L/opt/expat/lib -Wl,-rpath,/opt/expat/lib -L${OPENSSL_PREFIX}/lib64 -L${OPENSSL_PREFIX}/lib -Wl,-rpath,${PYTHON_PREFIX}/lib" \
     && make -j"$(nproc)" \
     && make install \
-    && "${PYTHON_BIN}" -c "import ssl; print(ssl.OPENSSL_VERSION)" \
+    && "${PYTHON_BIN}" -c "import pyexpat, sqlite3, ssl, sys; assert pyexpat.EXPAT_VERSION == 'expat_${EXPAT_VERSION}'; assert ssl.OPENSSL_VERSION.split()[1] == '${OPENSSL_VERSION}'; assert sys.version.split()[0] == '${PYTHON_VERSION}'; assert sqlite3.sqlite_version == '3.54.1'" \
     && cd /work \
     && rm -rf "Python-${PYTHON_VERSION}" "Python-${PYTHON_VERSION}.tgz"
 
@@ -61,6 +95,31 @@ COPY packaging/linux/requirements-build.lock /tmp/alred-requirements-build.lock
 
 RUN "${PYTHON_BIN}" -m pip install --no-cache-dir --upgrade pip \
     && "${PYTHON_BIN}" -m pip install --no-cache-dir \
-        -r /tmp/alred-requirements-build.lock
+        --only-binary cryptography -r /tmp/alred-requirements-build.lock \
+    && "${PYTHON_BIN}" -c "from cryptography.hazmat.backends.openssl.backend import backend; assert backend.openssl_version_text().split()[1] == '4.1.1'"
+
+# Keep the CentOS libbz2 SONAME used by CPython's _bz2 extension.
+ARG BZIP2_VERSION=1.0.8
+ARG BZIP2_SHA256=ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269
+ARG XZ_VERSION=5.8.5
+ARG XZ_SHA256=7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+ENV LD_LIBRARY_PATH=/opt/compression/lib:${LD_LIBRARY_PATH}
+RUN set -eu; \
+    cd /tmp; \
+    curl -fsSLo bzip2.tar.gz "https://sourceware.org/pub/bzip2/bzip2-${BZIP2_VERSION}.tar.gz"; \
+    echo "${BZIP2_SHA256}  bzip2.tar.gz" | sha256sum -c -; \
+    tar -xzf bzip2.tar.gz; \
+    cd "bzip2-${BZIP2_VERSION}"; \
+    sed -i 's/-Wl,libbz2.so.1.0 /-Wl,libbz2.so.1 /' Makefile-libbz2_so; \
+    make -j"$(nproc)" -f Makefile-libbz2_so; \
+    install -Dm755 "libbz2.so.${BZIP2_VERSION}" /opt/compression/lib/libbz2.so.1; \
+    cd /tmp; \
+    curl -fsSLo xz.tar.gz "https://github.com/tukaani-project/xz/releases/download/v${XZ_VERSION}/xz-${XZ_VERSION}.tar.gz"; \
+    echo "${XZ_SHA256}  xz.tar.gz" | sha256sum -c -; \
+    tar -xzf xz.tar.gz; \
+    cd "xz-${XZ_VERSION}"; \
+    ./configure --prefix=/opt/compression --libdir=/opt/compression/lib --disable-static --disable-nls --disable-doc; \
+    make -j"$(nproc)" -C src/liblzma install; \
+    cd /; rm -rf "/tmp/bzip2-${BZIP2_VERSION}" "/tmp/xz-${XZ_VERSION}" /tmp/bzip2.tar.gz /tmp/xz.tar.gz
 
 CMD ["/bin/bash"]

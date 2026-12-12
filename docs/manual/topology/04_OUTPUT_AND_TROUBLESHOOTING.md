@@ -1,4 +1,17 @@
-# Output and Troubleshooting
+# 構成図の成果物とトラブルシューティング
+
+## 結線表から物理構成図を生成する
+
+この例では、台帳と結線表に記入した配線を図にします。初めての方は、[機器 2 台の台帳とケーブル 1 本の結線表を作る](../containerlab/07_OUTPUT_GUIDE.md#機器台帳と結線表を作る)手順から始め、[トポロジー YAML を生成](../containerlab/07_OUTPUT_GUIDE.md#台帳と結線表からトポロジーを生成する)してください。
+
+`output/topology.clab.yaml` ができたら、`hosts.txt` と `cables.csv` を置いた作業ディレクトリで次を実行します。
+
+```bash
+alred generate-network-diagram --input output/topology.clab.yaml \
+  --input-format clab --physical-only --output-dir diagram
+```
+
+`Status: SUCCESS` を確認し、`diagram/topology-graph.md` を Mermaid 対応の Markdown ビューアーで開きます。Leaf と Spine が 1 本の線で結ばれます。編集には `diagram/topology-graph.drawio` を使えます。この例は設計上の結線が入力で、実機の LLDP 証跡がないため、リンク診断には `UNKNOWN` と表示されます。以下の成果物は入力と指定したオプションに応じて生成されます。
 
 ## 1. 主な成果物
 
@@ -119,7 +132,7 @@ hostname alias、interface略称、古い収集結果の混在を確認する。
 ## 10. Site 名と Detail file 名が想定と異なる
 
 service ID の site は hostname prefix 自体ではなく、固定 source の `sites.resolved.yaml` にある `site_detection` の key を使用する。
-例えば `site-1.startswith: [adc-]` では `adc-*` node の site は `site-1` になる。`adc` と表示したい場合は source policy の key を
+例えば `site-1.startswith: [site1-]` では `site1-*` node の site は `site-1` になる。`adc` と表示したい場合は source policy の key を
 `adc` に変更し、収集と Evidence Package 作成をやり直す。import 済み Package の policy を描画時に暗黙に上書きしない。
 
 Detail file 名末尾の 8 文字は canonical service ID の SHA-256 先頭 8 文字である。内容 hash や random 値ではなく、portable な

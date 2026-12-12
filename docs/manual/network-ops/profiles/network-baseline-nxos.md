@@ -2,11 +2,9 @@
 
 
 Checklist に出力する check ID は、組み込み
-[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.9` では
+[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.11` では
 次の 22 項目です。以下は現行の [evaluator](../../../../alred/health/evaluator.py) と組み込み profile を
-照合した利用者向けの要約です。仕様の正本は
-[NX-OS Baseline Health Check Commands](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md) とし、
-確認した実装上の制約・設計との差は 3 に分けて記載します。
+照合した利用者向けの要約です。第 3 節に判定上の制約をまとめます。
 
 `before` や `snapshot` の単体判定と、`after` / `compare` の前後比較では確認内容が異なります。
 表の数値は組み込み既定値です。独自 profile や CLI override を使った実行では、
@@ -27,8 +25,8 @@ Checklist に出力する check ID は、組み込み
 | `memory_utilization` | memory 使用率 | 85% 未満は `PASS`、85% 以上 95% 未満は `WARN`、95% 以上は `FAIL` | after の同じ閾値判定と、before からの判定変化 |
 | `environment_health` | 電源・fan・温度などの環境 alarm | 正常は `PASS`、alarm は `FAIL`、センサー非対応 platform は `NOT_APPLICABLE`。温度の固定数値ではなく装置の状態表示を評価 | 正常から異常への変化を検出 |
 | `clock_health` | 装置時刻と command 取得時刻の絶対差 | 60 秒以下は `PASS`、60 秒超 300 秒以下は `WARN`、300 秒超は `FAIL`。外部 transcript は `NOT_APPLICABLE` | after の時刻差を同じ閾値で評価 |
-| `ntp_health` | NTP の選択 peer と同期状態。[command・解析列・判定の詳細](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#710-ntpと装置時刻) | 既定は NTP 任意。未設定は `NOT_APPLICABLE`、selected peer の reach が正値かつ stratum 1～13 なら `PASS`。未選択・不健全は `WARN`、NTP 必須なら `FAIL`。配布状態から同期を推定せず、証跡不足・矛盾は `UNKNOWN` | 同期喪失・選択 peer 消失は `FAIL`。片側の証跡が不明なら `UNKNOWN` |
-| `interface_health` | interface の admin / operational 状態。[解析・正規化・判定の詳細](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#79-network-baseline-nxosinterface_health) | admin-up／operational-down は `FAIL`。`show interface` の明示 admin state で物理 port を補完し、admin-down は異常対象から除外。確定異常がなく証跡不足・矛盾があれば `UNKNOWN`、すべて確認できれば `PASS` | before で up だった interface の消失・down は `FAIL`。operational 証跡が矛盾する port は `UNKNOWN` |
+| `ntp_health` | NTP の選択 peer と同期状態。 | 既定は NTP 任意。未設定は `NOT_APPLICABLE`、selected peer の reach が正値かつ stratum 1～13 なら `PASS`。未選択・不健全は `WARN`、NTP 必須なら `FAIL`。配布状態から同期を推定せず、証跡不足・矛盾は `UNKNOWN` | 同期喪失・選択 peer 消失は `FAIL`。片側の証跡が不明なら `UNKNOWN` |
+| `interface_health` | interface の admin / operational 状態。 | admin-up／operational-down は `FAIL`。`show interface` の明示 admin state で物理 port を補完し、admin-down は異常対象から除外。確定異常がなく証跡不足・矛盾があれば `UNKNOWN`、すべて確認できれば `PASS` | before で up だった interface の消失・down は `FAIL`。operational 証跡が矛盾する port は `UNKNOWN` |
 | `interface_error_health` | interface error counter の累積値・増加量 | 累積値の合計が 0 なら `PASS`、正値なら `WARN` | 既存 counter の最大増分が 1 以上で `WARN`、100 以上で `FAIL`。減少は `UNKNOWN`。before にない正値 counter は `WARN` |
 | `interface_utilization` | operational-up の Ethernet / port-channel の送受信利用率 | 最大利用率 70% 未満は `PASS`、70% 以上 90% 未満は `WARN`、90% 以上は `FAIL`。50% 以上 70% 未満は `PASS` のまま表示 severity を `INFO` にする。対象なしは `NOT_APPLICABLE` | after の同じ閾値判定と、before からの判定変化 |
 | `port_channel_health` | port-channel の up 状態と bundled member | down または必要な bundled member がなければ `FAIL`、正常は `PASS`、未設定は `NOT_APPLICABLE`。physical member を持たない virtual peer-link は member 判定対象外 | up channel の消失・down、bundled member の消失は `FAIL` |
@@ -59,14 +57,11 @@ Checklist に出力する check ID は、組み込み
 | `route_count.warn_decrease_percent` / `route_count.fail_decrease_percent` | `10` / `30` | 既存 VRF の route 減少率の下限。before が正値の場合、`(before - after) / before × 100` を小数点以下 2 桁に丸めて評価 |
 
 数値閾値のない項目は、1 の状態・存在・一致条件で評価します。
-詳細な取得 command と判定根拠は
-[共通 command 一覧](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#3-coreコマンド)、
-[feature command 一覧](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#4-featureコマンド)、
-[判定ポリシー](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#7-判定ポリシー)を参照してください。
+取得コマンドは上記の組み込み YAML、実行に使用した条件は [resolved profile の確認](../03_PROFILE_GUIDE.md#7-resolved-profileの確認)を参照してください。
 
-## 3. 現行実装の制約・設計との差
+## 3. 判定上の制約
 
-- `interface_health`: [明示 admin 状態の補完](../../../design/network-ops/NXOS_BASELINE_HEALTH_CHECK_COMMANDS.md#7910-show-interface-による-admin-状態補完)は物理 Ethernet／breakout が対象。
+- `interface_health`: 明示 admin 状態の補完は物理 Ethernet／breakout が対象。
   `show interface` がない旧ログや当該 port を解析できない場合、未装着表示だけでは admin state を
   確定せず `UNKNOWN` とする。既存 operation の固定 profile には command を自動追加しないため、
   新規 before または明示 profile revision が必要。追加 command の実機検証は未実施。
@@ -74,7 +69,6 @@ Checklist に出力する check ID は、組み込み
   詳細を取得できず、従来入力の明示同期行もない場合は `UNKNOWN`。
   旧 parser が peer 行を失った Snapshot は、元 raw を新 parser で再 import する必要がある。
   同じ remote address が複数 VRF に現れる場合は、曖昧な対応を避けて `UNKNOWN` とする。
-  修正の経緯は [NTP 実装レビュー](../../../as-is/NTP_HEALTH_CHECK_REVIEW.md)を参照。実機検証は未実施。
 - `ospf_neighbor_health` / `vpc_health`: 現行実装は正規化状態がない場合も `NOT_APPLICABLE` を返す。
   設計上の「未収集・解析不能は `UNKNOWN`」と異なるため、未使用と断定せず収集証跡を確認する。
 - `bgp_ipv4_health`: running config が得られない場合は summary の観測 peer で評価する。
@@ -84,6 +78,3 @@ Checklist に出力する check ID は、組み込み
   counter 減少は一律 `UNKNOWN` で、uptime による reset 識別や counter 種別・role 別閾値は未実装。
 - dynamic BGP の一部 peer 消失、LLDP の link 単位の変化分類など、設計上の比較をすべて実装済みとはしない。
   現行の dynamic BGP 比較は判定変化と range 内の全 peer 消失を検出する。
-
-これらは現行動作の説明であり、設計の変更ではありません。実装状態は
-[Implementation Status](../../../implementation/IMPLEMENTATION_STATUS.md#31-baseline-チェック一覧で確認した差分)を参照してください。

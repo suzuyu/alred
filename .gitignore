@@ -176,3 +176,30 @@ sites.yaml
 
 # dev change test
 /changes/
+
+# Generated UI assets and dependencies
+/frontend/node_modules/
+/alred/webui/static/
+!docs/manual/common/examples/webui/hosts.txt
+
+# Local state and sensitive inputs
+/.aws/
+/projects/
+/private-extensions/
+/imported-running-config/
+/source-manifest.json
+/tmp/
+core
+core.[0-9]*
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.key
+*.pem
+*.tfvars
+*.tfvars.json
+.env.*
+!.env.example

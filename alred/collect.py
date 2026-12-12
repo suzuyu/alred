@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from logging import Logger
 from typing import Any, Dict, Literal, Optional
-from urllib.request import Request, urlopen
+from urllib.request import HTTPErrorProcessor, HTTPSHandler, Request, build_opener
 
 try:
     from netmiko import ConnectHandler
@@ -178,9 +178,13 @@ class SshCollector(BaseCollector):
         password: str,
         enable_secret: str,
         logger: Logger,
+        *,
+        ssh_route=None,
     ) -> None:
         super().__init__(host, username, password, enable_secret, logger)
         self._conn: Any = None
+        self._ssh_route = ssh_route
+        self._channel = None
         self._terminal_error: str | None = None
 
     def _connect(self) -> Any:
@@ -200,13 +204,25 @@ class SshCollector(BaseCollector):
             "host": self.ip,
             "username": self.username,
             "password": self.password,
-            **get_ssh_options(),
+            **(self.host.get("_ssh_options") or get_ssh_options()),
         }
         if self.enable_secret:
             conn_params["secret"] = self.enable_secret
 
         self.logger.info("CONNECT %s (%s %s) transport=ssh", self.hostname, self.device_type, self.ip)
-        self._conn = ConnectHandler(**conn_params)
+        if self._ssh_route is not None:
+            # The final device identity and credentials remain Netmiko's responsibility.
+            if conn_params.get("sock") is not None or conn_params.get("ssh_config_file"):
+                raise ValueError("SSH route cannot be combined with a socket or SSH config")
+            self._channel = self._ssh_route.open(self.ip, int(conn_params.get("port", 22)))
+            conn_params["sock"] = self._channel
+        try:
+            self._conn = ConnectHandler(**conn_params)
+        except BaseException:
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
+            raise
         for prep_command in SSH_SESSION_PREP_COMMANDS_MAP.get(self.device_type, []):
             try:
                 self.logger.info("SESSION PREP %s transport=ssh: %s", self.hostname, prep_command)
@@ -263,7 +279,7 @@ class SshCollector(BaseCollector):
                 break
             except Exception as exc:
                 self.close()
-                if attempt == 0:
+                if attempt == 0 and self._ssh_route is None:
                     self.logger.warning(
                         "SESSION INIT RETRY %s transport=ssh command=%s "
                         "attempt=1/2 retry=1/1 wait_seconds=1 error=%s",
@@ -294,11 +310,35 @@ class SshCollector(BaseCollector):
         assert connection is not None
         try:
             send_options = dict(SEND_COMMAND_OPTIONS_MAP.get(self.device_type, {}))
+            if self.device_type == "nxos":
+                # Use the session-initialization identity, not a fresh prompt
+                # probe which can consume late output from the preceding show.
+                prompt = str(getattr(connection, "base_prompt", "")).strip()
+                if not prompt or any(c.isspace() for c in prompt):
+                    raise ValueError("COLLECTION_RESPONSE_INCOMPLETE: NX-OS prompt is unavailable")
+                send_options.update(
+                    expect_string=rf"(?m:^{re.escape(prompt)}[>#][ \t]*$)",
+                    auto_find_prompt=False,
+                    cmd_verify=True,
+                )
             output = connection.send_command(
                 command,
                 read_timeout=read_timeout,
                 **send_options,
             )
+            if self.device_type == "nxos" and output.strip():
+                meaningful = []
+                for line in output.splitlines():
+                    line = re.sub(rf"^{re.escape(prompt)}[>#]\s*", "", line.strip())
+                    if line and line != command.strip():
+                        meaningful.append(line)
+                if not meaningful:
+                    error = "COLLECTION_RESPONSE_INCOMPLETE: response contains only prompt/command echo"
+                    self.close()
+                    self._terminal_error = error
+                    result = CommandResult(command, False, output, "ssh", error=error)
+                    self.log_command_failure(result)
+                    return result
             return CommandResult(
                 command=command,
                 ok=True,
@@ -319,13 +359,32 @@ class SshCollector(BaseCollector):
             return result
 
     def close(self) -> None:
-        if self._conn is None:
-            return
         try:
-            self._conn.disconnect()
+            if self._conn is not None:
+                self._conn.disconnect()
+                self.logger.info("DISCONNECT %s transport=ssh", self.hostname)
         finally:
-            self.logger.info("DISCONNECT %s transport=ssh", self.hostname)
             self._conn = None
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
+
+
+NXAPI_REDIRECT_ERROR = "NX-API redirect refused"
+
+
+class _NxapiRedirectError(RuntimeError):
+    """Terminal response from the configured device."""
+
+
+class _NxapiResponseProcessor(HTTPErrorProcessor):
+    def http_response(self, request, response):
+        if 300 <= response.code < 400:
+            response.close()
+            raise _NxapiRedirectError(NXAPI_REDIRECT_ERROR)
+        return super().http_response(request, response)
+
+    https_response = http_response
 
 
 class NxapiCollector(BaseCollector):
@@ -344,6 +403,7 @@ class NxapiCollector(BaseCollector):
         super().__init__(host, username, password, enable_secret, logger)
         verify_ssl = os.environ.get("ALRED_NXAPI_VERIFY_SSL", os.environ.get("NW_TOOL_NXAPI_VERIFY_SSL", "0")).lower() in {"1", "true", "yes", "on"}
         self._ssl_context = ssl.create_default_context() if verify_ssl else ssl._create_unverified_context()
+        self._opener = build_opener(HTTPSHandler(context=self._ssl_context), _NxapiResponseProcessor())
         self._schemes = self._resolve_schemes()
         self._timeout_default = int(
             os.environ.get(
@@ -392,7 +452,7 @@ class NxapiCollector(BaseCollector):
                 method="POST",
             )
             try:
-                with urlopen(request, timeout=timeout, context=self._ssl_context) as response:
+                with self._opener.open(request, timeout=timeout) as response:
                     response_text = response.read().decode("utf-8", errors="replace")
                 self.logger.info(
                     "RUN %s transport=nxapi scheme=%s format=%s: %s",
@@ -402,6 +462,8 @@ class NxapiCollector(BaseCollector):
                     command,
                 )
                 return json.loads(response_text)
+            except _NxapiRedirectError:
+                raise
             except Exception as exc:
                 last_error = exc
                 self.logger.warning(
@@ -484,6 +546,10 @@ class NxapiCollector(BaseCollector):
                 )
             json_error = "JSON body is structured; falling back to text output"
             self.logger.info("NXAPI FORMAT FALLBACK %s command=%s reason=%s", self.hostname, command, json_error)
+        except _NxapiRedirectError as exc:
+            result = CommandResult(command, False, str(exc), "nxapi", error=str(exc), output_format="json")
+            self.log_command_failure(result)
+            return result
         except Exception as exc:
             json_error = str(exc)
             self.logger.warning(
@@ -536,7 +602,7 @@ class AutoCollector(BaseCollector):
 
     def run_command(self, command: str, read_timeout: int) -> CommandResult:
         nxapi_result = self._nxapi.run_command(command, read_timeout=read_timeout)
-        if nxapi_result.ok:
+        if nxapi_result.ok or nxapi_result.error == NXAPI_REDIRECT_ERROR:
             return nxapi_result
 
         self.logger.warning(
@@ -572,10 +638,16 @@ def build_collector(
     enable_secret: str,
     logger: Logger,
     transport: TransportType,
+    *,
+    ssh_route=None,
 ) -> BaseCollector:
     """
     Build the appropriate collector for the host and requested transport.
     """
+    if ssh_route is not None:
+        if transport not in {"ssh", "auto"}:
+            raise ValueError("SSH bastion routes support SSH transport only")
+        return SshCollector(host, username, password, enable_secret, logger, ssh_route=ssh_route)
     if transport == "ssh":
         return SshCollector(host, username, password, enable_secret, logger)
 
@@ -620,16 +692,22 @@ def probe_ssh_connectivity(
     enable_secret: str,
     logger: Logger,
     timeout: float = DEFAULT_CONNECT_CHECK_TIMEOUT,
+    *,
+    ssh_route=None,
 ) -> ConnectCheckResult:
     """
     Validate SSH reachability plus login/enable readiness.
     """
     hostname = str(host["hostname"])
     ip = str(host["ip"])
-    ssh_port = int(get_ssh_options().get("port", 22))
+    ssh_port = int((host.get("_ssh_options") or get_ssh_options()).get("port", 22))
     started_at = time.perf_counter()
     try:
-        _tcp_probe(ip, ssh_port, timeout)
+        if ssh_route is None:
+            _tcp_probe(ip, ssh_port, timeout)
+        else:
+            # Check authorization without opening a second forward connection.
+            ssh_route.authorize(ip, ssh_port)
     except Exception as exc:
         return ConnectCheckResult(
             hostname=hostname,
@@ -642,7 +720,10 @@ def probe_ssh_connectivity(
             error=f"ssh tcp connect failed on port {ssh_port}: {exc}",
         )
 
-    collector = SshCollector(host, username, password, enable_secret, logger)
+    collector = (
+        SshCollector(host, username, password, enable_secret, logger, ssh_route=ssh_route)
+        if ssh_route is not None else SshCollector(host, username, password, enable_secret, logger)
+    )
     try:
         conn = collector._connect()
         try:
@@ -781,10 +862,19 @@ def probe_transport_connectivity(
     logger: Logger,
     transport: TransportType,
     timeout: float = DEFAULT_CONNECT_CHECK_TIMEOUT,
+    *,
+    ssh_route=None,
 ) -> ConnectCheckResult:
     """
     Validate connectivity/authentication for the requested transport mode.
     """
+    if ssh_route is not None:
+        if transport not in {"ssh", "auto"}:
+            raise ValueError("SSH bastion routes support SSH transport only")
+        result = probe_ssh_connectivity(host, username, password, enable_secret, logger,
+                                        timeout=timeout, ssh_route=ssh_route)
+        result.requested_transport = transport
+        return result
     if transport == "ssh":
         return probe_ssh_connectivity(host, username, password, enable_secret, logger, timeout=timeout)
 
@@ -797,7 +887,7 @@ def probe_transport_connectivity(
 
     if is_nxos_host(host):
         nxapi_result = probe_nxapi_connectivity(host, username, password, enable_secret, logger, timeout=timeout)
-        if nxapi_result.ok:
+        if nxapi_result.ok or nxapi_result.error == NXAPI_REDIRECT_ERROR:
             nxapi_result.requested_transport = "auto"
             return nxapi_result
         ssh_result = probe_ssh_connectivity(host, username, password, enable_secret, logger, timeout=timeout)

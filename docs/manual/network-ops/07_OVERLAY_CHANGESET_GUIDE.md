@@ -4,8 +4,7 @@
 `OverlayChangeSet` YAMLとして定義する方法を説明します。実際のbefore、plan、approve、apply、
 after、save、rollbackは[alredによるVNI設定投入](./08_ALRED_OVERLAY_CHANGE_APPLY.md)を参照してください。
 
-仕様の正本は[Overlay Change Management Design](../../design/network-ops/OVERLAY_CHANGE_MANAGEMENT_DESIGN.md)と
-[NX-OS Overlay Config Rendering Design](../../design/network-ops/NXOS_OVERLAY_CONFIG_RENDERING_DESIGN.md)です。
+[共通サンプル](./examples/overlay-changeset/offline/README.md)で機器に接続せず、入力と生成 Config を比較できます。
 
 ## 1. 作成するタイミング
 
@@ -40,9 +39,9 @@ CHG-2026-00123
 
 ```bash
 mkdir -p ./changes/CHG-2026-00123
-cp docs/manual/network-ops/examples/overlay-changeset/desired-changes.yaml \
+cp docs/manual/network-ops/examples/overlay-changeset/offline/desired-changes.yaml \
   ./changes/CHG-2026-00123/desired-changes.yaml
-cp docs/manual/network-ops/examples/overlay-changeset/device-groups.fabric.yaml \
+cp docs/manual/network-ops/examples/overlay-changeset/offline/device-groups.fabric.yaml \
   ./changes/CHG-2026-00123/device-groups.fabric.yaml
 ```
 
@@ -55,15 +54,15 @@ changes/CHG-2026-00123/device-groups.fabric.yaml
 
 サンプル一式:
 
-- [外部group参照ChangeSet](./examples/overlay-changeset/desired-changes.yaml)（推奨）
-- [共通device group](./examples/overlay-changeset/device-groups.fabric.yaml)（推奨）
-- [既定値を省略したChangeSet](./examples/overlay-changeset/desired-changes.minimal.yaml)
-- [一ファイル形式ChangeSet](./examples/overlay-changeset/desired-changes.inline.yaml)（代替）
-- [サンプルの説明](./examples/overlay-changeset/README.md)
-- [vPC pair 1 の forward config](./examples/overlay-changeset/adc-lfsw0101.cfg)
-- [vPC pair 1 の rollback config](./examples/overlay-changeset/adc-lfsw0101-rollback.cfg)
-- [vPC pair 2 の forward config](./examples/overlay-changeset/adc-lfsw0103.cfg)
-- [vPC pair 2 の rollback config](./examples/overlay-changeset/adc-lfsw0103-rollback.cfg)
+- [外部group参照ChangeSet](./examples/overlay-changeset/offline/desired-changes.yaml)（推奨）
+- [共通device group](./examples/overlay-changeset/offline/device-groups.fabric.yaml)（推奨）
+- [既定値を省略したChangeSet](./examples/overlay-changeset/offline/desired-changes.minimal.yaml)
+- [一ファイル形式ChangeSet](./examples/overlay-changeset/offline/desired-changes.inline.yaml)（代替）
+- [サンプルの説明](./examples/overlay-changeset/offline/README.md)
+- [vPC pair 1 の forward config](./examples/overlay-changeset/offline/site1-leaf01.cfg)
+- [vPC pair 1 の rollback config](./examples/overlay-changeset/offline/site1-leaf01-rollback.cfg)
+- [vPC pair 2 の forward config](./examples/overlay-changeset/offline/site1-leaf03.cfg)
+- [vPC pair 2 の rollback config](./examples/overlay-changeset/offline/site1-leaf03-rollback.cfg)
 
 サンプルをそのまま本番環境へ投入せず、change ID、対象hostname、VNI、VLAN、VRF、IP address、
 BGP関連値を対象環境に合わせて変更してください。
@@ -104,10 +103,10 @@ spec:
 ```yaml
 spec:
   device_groups:
-    adc-vpc-pair-01:
+    site1-vpc-pair-01:
       devices:
-        - adc-lfsw0101
-        - adc-lfsw0102
+        - site1-leaf01
+        - site1-leaf02
   l2vnis: []
   l3vnis: []
 ```
@@ -147,37 +146,35 @@ spec:
 api_version: alred/v1
 kind: OverlayDeviceGroups
 metadata:
-  name: adc-single-site-fabric
+  name: site1-single-site-fabric
 spec:
   device_groups:
-    adc-vpc-pair-01:
+    site1-vpc-pair-01:
       devices:
-        - adc-lfsw0101
-        - adc-lfsw0102
-    adc-vpc-pair-02:
+        - site1-leaf01
+        - site1-leaf02
+    site1-vpc-pair-02:
       devices:
-        - adc-lfsw0103
-        - adc-lfsw0104
-    adc-all-vtep-leafs:
+        - site1-leaf03
+        - site1-leaf04
+    site1-all-vtep-leafs:
       groups:
-        - adc-vpc-pair-01
-        - adc-vpc-pair-02
+        - site1-vpc-pair-01
+        - site1-vpc-pair-02
 ```
 
 この形式ではgroupファイルに所属関係だけを定義し、VLANなど作業固有値はChangeSetの
-`targets.groups`へ記載します。詳細仕様は
-[Overlay Change Management Design](../../design/network-ops/OVERLAY_CHANGE_MANAGEMENT_DESIGN.md#5-device-group)を
-参照してください。
+`targets.groups`へ記載します。[機器グループの例](./examples/overlay-changeset/offline/device-groups.fabric.yaml)で所属を確認できます。
 
 ```yaml
 targets:
   groups:
-    adc-vpc-pair-01: {}
-    adc-vpc-pair-02:
+    site1-vpc-pair-01: {}
+    site1-vpc-pair-02:
       vlan: 10
 ```
 
-この例では `adc-lfsw0101/0102` が VLAN 100、`adc-lfsw0103/0104` が VLAN 10 になります。
+この例では `site1-leaf01` と `site1-leaf02` が VLAN 100、`site1-leaf03` と `site1-leaf04` が VLAN 10 になります。
 値の優先順位は
 次のとおりです。
 
@@ -200,21 +197,21 @@ group名は任意ですが、vPCペアと用途を識別できる安定した名
 ```yaml
 spec:
   device_groups:
-    adc-vpc-pair-01:
+    site1-vpc-pair-01:
       devices:
-        - adc-lfsw0101
-        - adc-lfsw0102
-    adc-vpc-pair-02:
+        - site1-leaf01
+        - site1-leaf02
+    site1-vpc-pair-02:
       devices:
-        - adc-lfsw0103
-        - adc-lfsw0104
+        - site1-leaf03
+        - site1-leaf04
   l2vnis:
     - vni: 10100
       default_vlan: 100
       targets:
         groups:
-          adc-vpc-pair-01: {}
-          adc-vpc-pair-02:
+          site1-vpc-pair-01: {}
+          site1-vpc-pair-02:
             vlan: 10
 ```
 
@@ -226,22 +223,22 @@ Gateway SVIを含むL2VNIの例:
 l2vnis:
   - vni: 10100
     default_vlan: 100
-    vlan_name: tenant1-vpc1-server-seg1
-    vrf: tenant1-vpc1
+    vlan_name: tenant-blue-server-seg1
+    vrf: tenant-blue
     l3vni: 19001
     svi:
       mtu: 9216
       ipv4_addresses:
-        - 172.16.0.254/24
+        - 203.0.113.254/24
       ipv6_addresses:
-        - fd21:0:0:1::1/64
+        - 2001:db8:100::1/64
       ipv6_link_local: fe80::1
       ipv6_nd_suppress_ra: true
       gateway_mode: anycast
     targets:
       groups:
-        adc-vpc-pair-01: {}
-        adc-vpc-pair-02:
+        site1-vpc-pair-01: {}
+        site1-vpc-pair-02:
           vlan: 10
 ```
 
@@ -332,7 +329,7 @@ l3vnis:
 
 次は、外部device groupを使用し、既定値をできるだけ記載しないChangeSetの全体例です。
 VNI、VLAN、VRF、Gateway address、対象groupなど、作業ごとに決める値だけを中心に記載します。
-同じ内容は[desired-changes.minimal.yaml](./examples/overlay-changeset/desired-changes.minimal.yaml)から
+同じ内容は[desired-changes.minimal.yaml](./examples/overlay-changeset/offline/desired-changes.minimal.yaml)から
 コピーできます。
 
 ```yaml
@@ -350,18 +347,18 @@ spec:
   l2vnis:
     - vni: 10100
       default_vlan: 100
-      vlan_name: tenant1-vpc1-server-seg1
-      vrf: tenant1-vpc1
+      vlan_name: tenant-blue-server-seg1
+      vrf: tenant-blue
       l3vni: 19001
       svi:
         ipv4_addresses:
-          - 172.16.0.254/24
+          - 203.0.113.254/24
         ipv6_addresses:
-          - fd21:0:0:1::1/64
+          - 2001:db8:100::1/64
       targets:
         groups:
-          adc-vpc-pair-01: {}
-          adc-vpc-pair-02:
+          site1-vpc-pair-01: {}
+          site1-vpc-pair-02:
             vlan: 10
 
   l3vnis: []
@@ -386,10 +383,10 @@ spec:
 
 | device | group | L2VNI | VLAN | L3VNI | VRF |
 |---|---|---:|---:|---:|---|
-| adc-lfsw0101 | adc-vpc-pair-01 | 10100 | 100 | 19001 | tenant1-vpc1 |
-| adc-lfsw0102 | adc-vpc-pair-01 | 10100 | 100 | 19001 | tenant1-vpc1 |
-| adc-lfsw0103 | adc-vpc-pair-02 | 10100 | 10 | 19001 | tenant1-vpc1 |
-| adc-lfsw0104 | adc-vpc-pair-02 | 10100 | 10 | 19001 | tenant1-vpc1 |
+| site1-leaf01 | site1-vpc-pair-01 | 10100 | 100 | 19001 | tenant-blue |
+| site1-leaf02 | site1-vpc-pair-01 | 10100 | 100 | 19001 | tenant-blue |
+| site1-leaf03 | site1-vpc-pair-02 | 10100 | 10 | 19001 | tenant-blue |
+| site1-leaf04 | site1-vpc-pair-02 | 10100 | 10 | 19001 | tenant-blue |
 
 ChangeSetレビュー時には、圧縮されたgroup表現だけでなく、この機器単位の期待値を確認します。
 特にvPCペア内でVLAN、VNI、VRF、SVI、BGP設定が一致していることを確認してください。
@@ -492,9 +489,7 @@ Generated config: operations/live/2026/08/01/CHG-2026-00123/preparation/attempts
 Apply            : BLOCKED (fresh before and normal plan required)
 ```
 
-準備用planは`PREPARATION_ONLY`で、approveやapplyには使用できません。作業実施時はfresh beforeを
-取得し、次節の通常planで同じ競合検査を再実行します。通常planのconfigまたはhashが準備用から
-変わった場合は、通常planを改めてレビューしてください。
+準備計画は `approve-preparation` で事前承認できます。作業時には新しい Before を取得し、通常の計画で競合検査を再実行します。事前承認を引き継ぐ条件と、差分がある場合の再承認は [Overlay 変更の実行手順](./08_ALRED_OVERLAY_CHANGE_APPLY.md)を参照してください。
 
 失敗したprepare-planは、同じコマンドを再実行すると新しいattempt IDで再試行されます。失敗済み
 attemptの成果物とerrorは保持されます。成功済みattemptがある場合は暗黙に上書きせず停止します。

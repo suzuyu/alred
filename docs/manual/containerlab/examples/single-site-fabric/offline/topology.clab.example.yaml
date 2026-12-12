@@ -1,0 +1,76 @@
+name: site1-fabric
+mgmt:
+  network: site1-fabric
+  ipv4-subnet: 172.20.20.0/24
+topology:
+  kinds:
+    cisco_n9kv:
+      image: example.invalid/alred/cisco_n9kv:sample
+  nodes:
+    site1-spine01:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.11
+      group: spine
+      labels:
+        site: site-1
+    site1-spine02:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.12
+      group: spine
+      labels:
+        site: site-1
+    site1-leaf01:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.21
+      group: leaf
+      labels:
+        site: site-1
+    site1-leaf02:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.22
+      group: leaf
+      labels:
+        site: site-1
+    site1-leaf03:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.23
+      group: leaf
+      labels:
+        site: site-1
+    site1-leaf04:
+      kind: cisco_n9kv
+      mgmt-ipv4: 172.20.20.24
+      group: leaf
+      labels:
+        site: site-1
+  links:
+  - endpoints:
+    - site1-spine01:Ethernet1/1
+    - site1-leaf01:Ethernet1/1
+  - endpoints:
+    - site1-spine01:Ethernet1/2
+    - site1-leaf02:Ethernet1/1
+  - endpoints:
+    - site1-spine02:Ethernet1/1
+    - site1-leaf01:Ethernet1/2
+  - endpoints:
+    - site1-spine02:Ethernet1/2
+    - site1-leaf02:Ethernet1/2
+  - endpoints:
+    - site1-spine01:Ethernet1/3
+    - site1-leaf03:Ethernet1/1
+  - endpoints:
+    - site1-spine02:Ethernet1/3
+    - site1-leaf03:Ethernet1/2
+  - endpoints:
+    - site1-spine01:Ethernet1/4
+    - site1-leaf04:Ethernet1/1
+  - endpoints:
+    - site1-spine02:Ethernet1/4
+    - site1-leaf04:Ethernet1/2
+  - endpoints:
+    - site1-leaf01:Ethernet1/3
+    - site1-leaf02:Ethernet1/3
+  - endpoints:
+    - site1-leaf03:Ethernet1/3
+    - site1-leaf04:Ethernet1/3

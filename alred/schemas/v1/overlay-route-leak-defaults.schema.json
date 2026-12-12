@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:alred:schema:v1:overlay-route-leak-defaults",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "route_leak_defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "import",
+            "export"
+          ]
+        },
+        "rt_list_type": {
+          "enum": [
+            "standard",
+            "expanded"
+          ]
+        },
+        "preserve_self": {
+          "type": "boolean"
+        },
+        "match_mode": {
+          "enum": [
+            "rt_and_prefix",
+            "prefix"
+          ]
+        },
+        "auxiliary_routes": {
+          "type": "boolean"
+        },
+        "import_route_map_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "own_rt_list_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "source_rt_list_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "import_prefix_list_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "export_route_map_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "export_prefix_list_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 254,
+          "pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+        },
+        "expanded_rt_pattern_template": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\"\\x00-\\x1f\\x7f;]+$(?![\\s\\S])"
+        }
+      },
+      "required": []
+    }
+  },
+  "required": [
+    "route_leak_defaults"
+  ],
+  "title": "OverlayRouteLeakDefaults"
+}

@@ -4,18 +4,46 @@ altgraph==0.17.5
     # via
     #   macholib
     #   pyinstaller
+annotated-doc==0.0.5
+    # via fastapi
+annotated-types==0.8.0
+    # via pydantic
+anyio==4.15.1
+    # via starlette
+argon2-cffi==25.1.0
+    # via alred
+argon2-cffi-bindings==26.1.0
+    # via argon2-cffi
 attrs==26.1.0
     # via
     #   jsonschema
     #   referencing
 bcrypt==5.0.0
     # via paramiko
-cffi==2.0.0 ; platform_python_implementation != 'PyPy'
+cffi==2.0.0 ; python_full_version < '3.15' or platform_python_implementation == 'PyPy'
     # via
+    #   argon2-cffi-bindings
     #   cryptography
     #   pynacl
-cryptography==46.0.5
-    # via paramiko
+cffi==2.1.1 ; python_full_version >= '3.15' and platform_python_implementation != 'PyPy'
+    # via
+    #   argon2-cffi-bindings
+    #   cryptography
+    #   pynacl
+click==8.5.0
+    # via uvicorn
+cryptography==51.0.1
+    # via
+    #   alred
+    #   paramiko
+fastapi==0.141.1
+    # via alred
+h11==0.16.0
+    # via uvicorn
+idna==3.20
+    # via anyio
+ijson==3.4.0
+    # via alred
 invoke==2.2.1
     # via paramiko
 jinja2==3.1.6
@@ -32,7 +60,7 @@ markupsafe==3.0.3
     # via jinja2
 mdurl==0.1.2
     # via markdown-it-py
-netmiko==4.6.0
+netmiko==4.8.0
     # via alred
 ntc-templates==9.0.0
     # via
@@ -42,15 +70,21 @@ packaging==26.2
     # via
     #   pyinstaller
     #   pyinstaller-hooks-contrib
-paramiko==4.0.0
+paramiko==5.1.0
     # via
     #   netmiko
     #   scp
 pefile==2024.8.26 ; sys_platform == 'win32'
     # via pyinstaller
-pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'
+pycparser==3.0 ; implementation_name != 'PyPy'
     # via cffi
-pygments==2.19.2
+pycryptodomex==3.23.0
+    # via pyzipper
+pydantic==2.13.5
+    # via fastapi
+pydantic-core==2.46.5
+    # via pydantic
+pygments==2.21.0
     # via rich
 pyinstaller==6.21.0
 pyinstaller-hooks-contrib==2026.6
@@ -67,6 +101,8 @@ pyyaml==6.0.3
     # via
     #   alred
     #   netmiko
+pyzipper==0.4.0
+    # via alred
 referencing==0.37.0
     # via
     #   jsonschema
@@ -78,14 +114,29 @@ rpds-py==2026.6.3
     #   jsonschema
     #   referencing
 ruamel-yaml==0.19.1
-    # via netmiko
+    # via alred
 scp==0.15.0
     # via netmiko
-setuptools==83.0.0
+setuptools==84.2.1
     # via pyinstaller
+starlette==1.7.0
+    # via fastapi
 textfsm==2.1.0
     # via
     #   netmiko
     #   ntc-templates
-typing-extensions==4.16.0 ; python_full_version < '3.13'
-    # via referencing
+typing-extensions==4.16.0
+    # via
+    #   anyio
+    #   fastapi
+    #   pydantic
+    #   pydantic-core
+    #   referencing
+    #   starlette
+    #   typing-inspection
+typing-inspection==0.4.4
+    # via
+    #   fastapi
+    #   pydantic
+uvicorn==0.53.0
+    # via alred

@@ -3,6 +3,60 @@
 `--target-hosts` は inventory（`hosts.yaml`）の hostname で対象を絞り込みます。
 接続先 IP、装置の prompt、inventory group 名との照合ではありません。
 
+## 手元で台帳を用意する
+
+新しい作業ディレクトリで次を実行します。例には文書用の IP アドレスを使います。ここではファイルを作成するだけです。
+
+```bash
+cat > hosts.txt <<'EOF'
+192.0.2.10 site-leaf01 # nxos
+192.0.2.11 site-spine01 # nxos
+EOF
+alred prepare-hosts --input hosts.txt --output hosts.yaml
+```
+
+`hosts.yaml` の `all.hosts` に両方の機器名と IP が出ます。この台帳は [Containerlab の生成例](../containerlab/07_OUTPUT_GUIDE.md)でも使えます。
+
+### 機器に接続せずに正常性確認を試す
+
+同じディレクトリで、取得済みログを読み込む例です。
+
+```bash
+cat > health.txt <<'EOF'
+site-leaf01# show version
+Cisco Nexus Operating System (NX-OS) Software
+  NXOS: version 10.6(4)
+site-leaf01#
+EOF
+alred health-check before --input health.txt --input-format nxos-transcript \
+  --hosts hosts.yaml --profile network-baseline-nxos --purpose inspection
+```
+
+対象は 1 台で、`Result` は `UNKNOWN`、終了コードは `3` です。端末の `Checklist` 行に表示された Markdown を開きます。この例は `show version` だけなので、BGP やインターフェースなどを判定する情報が足りません。
+
+## 最初の 1 台を読み取り収集する
+
+次は Cisco NX-OS 機器に SSH で接続する例です。alred を実行する Linux マシンから対象の管理 IP の SSH ポートに到達でき、機器のホスト名と、LLDP・running-config を読み取れる機器アカウントが分かっていることを確認してください。
+
+1. 空の作業ディレクトリに `hosts.txt` を作り、`192.0.2.10 site-leaf01 # nxos` の形式で対象を 1 行だけ記入します。IP とホスト名は許可された実機の値に置き換えます。
+2. 次を実行して台帳を確認します。ここまでは機器に接続しません。
+
+   ```bash
+   alred prepare-hosts --input hosts.txt --output hosts.yaml &&
+     cat hosts.yaml
+   ```
+
+3. 台帳のホスト名と接続先を確認したら、次の `site-leaf01` をそのホスト名に、`device-reader` を機器のユーザー名に置き換えて実行します。パスワードは端末のプロンプトで入力します。
+
+   ```bash
+   alred collect --hosts hosts.yaml --target-hosts site-leaf01 \
+     --transport ssh -u device-reader --ask-pass --output first-collection
+   ```
+
+4. 端末の `SUMMARY` で `collected=1`、`failed=0` を確認します。上のホスト名なら `first-collection/lldp/site-leaf01_lldp.txt` が LLDP、`first-collection/config/site-leaf01_run.txt` が running-config です。それぞれをテキストエディターで開きます。収集に失敗した場合は、対象ホストのエラーと接続先・認証・読み取り権限を確認してください。
+
+以下の `collect` と `--collect` の例は実際に機器に接続します。実施時は台帳を許可された実機の IP とホスト名に置き換え、読み取りコマンドを実行できる機器アカウントを用意してください。対話入力には `-u ユーザー名 --ask-pass` を使えます。
+
 ## 1. 完全一致で複数指定
 
 ```bash
@@ -52,7 +106,7 @@ policy 適用後に対象が 0 件になった場合も停止します。終了 
 - `check-logging`、`check-clab-startup-config`
 - `push-config`、`push-config-dir`、`write-memory`、`clab-apply-config`
 - `clab-set-cmds` と `generate-vni-config` の自動収集
-- `health-check`／`overlay-check` の `before`・`after`・`rollback` による直接収集
+- `health-check before`、`health-check after`、`health-check rollback` による直接収集。Overlay の正常性を収集する場合も `health-check` で対応する profile を選びます。
 
 設定投入・保存では、部分一致で選んだ対象に対して既存の確認手順を実施します。
 `--show-hosts` による追加 show command の対象指定と、ChangeSet の対象 device 指定は完全 hostname のままです。
@@ -88,4 +142,4 @@ inventory／policy が変更された場合も接続前に停止します。対�
 新しい execution context では、直接収集の対象が 0 件の場合は開始しません。
 旧 execution context は従来の完全一致として読み取り、空の `target_hosts` は従来どおり全対象を意味します。
 
-仕様と互換性の詳細は [Target resolution](../../design/common/INVENTORY_CREDENTIALS_AND_DEVICE_ACCESS_DESIGN.md#31---target-hosts-部分一致の対象選択)を参照してください。
+<!-- end-public-manual -->

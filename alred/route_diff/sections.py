@@ -75,7 +75,7 @@ def prepare_sections(raw, *, control=None, terminal=None):
                     continue
                 match = re.fullmatch(r'### ([A-Z_]+):\s*(.*)', text)
                 if not match or match[1] in metadata or match[1] not in {
-                        'COMMAND', 'COLLECTED_AT', 'STATUS', 'TRANSPORT', 'OUTPUT_FORMAT', 'FALLBACK_FROM', 'ERROR'}:
+                        'COMMAND', 'COLLECTED_AT', 'STATUS', 'TRANSPORT', 'OUTPUT_FORMAT', 'FALLBACK_FROM', 'ERROR', 'COLLECTION_ID'}:
                     raise RouteInputError('/sections', f'invalid or duplicate collector metadata at line {i+1}')
                 metadata[match[1]] = match[2]
             if prompt is None or not all(metadata.get(k) for k in ('COMMAND', 'COLLECTED_AT', 'STATUS', 'TRANSPORT')):

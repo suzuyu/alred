@@ -134,7 +134,26 @@
           "collection_status": {
             "enum": ["success", "partial", "failed"]
           },
-          "common": {"type": "object"},
+          "common": {
+            "type": "object",
+            "properties": {
+              "bgp_session_endpoints": {
+                "type": "array",
+                "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type":"string"}},
+                "uniqueItems": true
+              },
+              "ospf_config": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["feature_enabled", "processes", "adjacency_configured"],
+                "properties": {
+                  "feature_enabled": {"type": "boolean"},
+                  "processes": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
+                  "adjacency_configured": {"type": "boolean"}
+                }
+              }
+            }
+          },
           "profiles": {"type": "object"},
           "sources": {"type": "object"},
           "parse_warnings": {

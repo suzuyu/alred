@@ -77,7 +77,9 @@
               "required": ["duplicate_policy", "file_order"],
               "properties": {
                 "duplicate_policy": {"enum": ["reject", "safe-latest"]},
-                "file_order": {"enum": ["reject", "mtime", "filename"]}
+                "file_order": {"enum": ["reject", "mtime", "filename"]},
+                "timestamp_prefix": {"enum": ["none", "teraterm-default", "leading-bracket"]},
+                "preprocessor_version": {"type": "string", "minLength": 1}
               }
             }
           ]
@@ -97,6 +99,11 @@
                 "connect_check_timeout"
               ],
               "properties": {
+                "extra_show_commands": {"type": "array", "maxItems": 50, "items": {"type": "string", "maxLength": 256}},
+                "ssh_bastion": {"$ref": "#/$defs/sshBastion"},
+                "ssh_port": {"type": "integer", "minimum": 1, "maximum": 65535},
+                "ssh_known_hosts": {"$ref": "#/$defs/sourceFile"},
+                "runtime_config": {"$ref": "#/$defs/sourceFile"},
                 "transport": {"enum": ["auto", "nxapi", "ssh"]},
                 "target_hosts": {
                   "type": "array",
@@ -198,6 +205,23 @@
     }
   },
   "$defs": {
+    "sshBastion": {
+      "type": "object", "additionalProperties": false,
+      "required": ["schema_version", "route_id", "route_revision", "profile_id", "profile_revision", "definition_sha256", "known_hosts_sha256", "project", "origin", "source_path", "source_sha256"],
+      "properties": {
+        "schema_version": {"const": 1},
+        "route_id": {"type": "string", "minLength": 1},
+        "route_revision": {"type": "integer", "minimum": 1},
+        "profile_id": {"type": "string", "minLength": 1},
+        "profile_revision": {"type": "integer", "minimum": 1},
+        "definition_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "known_hosts_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "project": {"type": ["string", "null"]},
+        "origin": {"enum": ["cli", "web"]},
+        "source_path": {"type": "string", "minLength": 1},
+        "source_sha256": {"type": "string", "pattern": "^(sha256:)?[0-9a-f]{64}$"}
+      }
+    },
     "sourceFile": {
       "type": "object",
       "additionalProperties": false,

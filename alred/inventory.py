@@ -5,6 +5,9 @@ Inventory and hosts-related helpers.
 from __future__ import annotations
 
 from pathlib import Path
+import ipaddress
+import json
+import re
 from typing import Any, Callable, Dict, List
 
 from .constants import DEVICE_MAP
@@ -69,7 +72,7 @@ def parse_hosts_txt(path: str) -> List[Dict[str, Any]]:
     Parse hosts.txt into structured entries.
 
     Expected format:
-        192.168.129.81 lfsw0101 # nxos
+        192.0.2.81 lfsw0101 # nxos
 
     Args:
         path: Input hosts.txt path.
@@ -198,6 +201,7 @@ def build_terraform_provider_lines(
     roles: Dict[str, Any],
     detect_node_role_func: Callable[[str, Dict[str, Any]], str],
     provider_version: str | None = None,
+    credential_mode: str = "legacy",
 ) -> List[str]:
     """
     Build Terraform main.tf lines from inventory.
@@ -209,11 +213,16 @@ def build_terraform_provider_lines(
         roles: Role detection rules.
         detect_node_role_func: Injected role detection function.
         provider_version: Optional Terraform provider version constraint.
+        credential_mode: Legacy literals for compatibility, or credential-free variables.
 
     Returns:
         Terraform main.tf lines.
     """
+    if credential_mode not in {"legacy", "variables"}:
+        raise ValueError("Unsupported Terraform credential mode")
+    safe = credential_mode == "variables"
     groups: Dict[str, List[Dict[str, str]]] = {}
+    identifiers: Dict[str, str] = {}
 
     for hostname in sorted(inventory_map.keys()):
         host = inventory_map[hostname]
@@ -225,19 +234,41 @@ def build_terraform_provider_lines(
 
         role = detect_node_role_func(hostname, roles)
         group_name = f"{role.replace('-', '_')}s"
+        if safe:
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", group_name):
+                raise ValueError("Invalid Terraform role identifier")
+            if group_name in identifiers and identifiers[group_name] != role:
+                raise ValueError("Conflicting Terraform role identifiers")
+            identifiers[group_name] = role
+            address = ipaddress.ip_address(ip)
+            ip = f"[{address}]" if address.version == 6 else str(address)
         groups.setdefault(group_name, []).append({
             "name": hostname,
             "url": f"https://{ip}",
         })
 
+    def quoted(value: str) -> str:
+        return json.dumps(value.replace("${", "$${").replace("%{", "%%{"), ensure_ascii=False)
+
     lines: List[str] = []
-    if provider_version:
+    if safe:
+        lines.extend([
+            'variable "nxos_username" {', '  type = string', '}', '',
+            'variable "nxos_password" {', '  type = string', '  sensitive = true', '}', '',
+        ])
+    if provider_version or safe:
         lines.extend([
             "terraform {",
             "  required_providers {",
             "    nxos = {",
             '      source  = "CiscoDevNet/nxos"',
-            f'      version = "{provider_version}"',
+        ])
+        if provider_version:
+            lines.append(
+                f'      version = {quoted(provider_version)}'
+                if safe else f'      version = "{provider_version}"'
+            )
+        lines.extend([
             "    }",
             "  }",
             "}",
@@ -250,16 +281,16 @@ def build_terraform_provider_lines(
         lines.append(f"  {group_name} = [")
         for item in groups[group_name]:
             lines.append("    {")
-            lines.append(f'      name = "{item["name"]}"')
-            lines.append(f'      url  = "{item["url"]}"')
+            lines.append(f'      name = {quoted(item["name"])}' if safe else f'      name = "{item["name"]}"')
+            lines.append(f'      url  = {quoted(item["url"])}' if safe else f'      url  = "{item["url"]}"')
             lines.append("    },")
         lines.append("  ]")
 
     lines.append("}")
     lines.append("")
     lines.append('provider "nxos" {')
-    lines.append('  username = "admin"')
-    lines.append('  password = "admin"')
+    lines.append('  username = var.nxos_username' if safe else '  username = "admin"')
+    lines.append('  password = var.nxos_password' if safe else '  password = "admin"')
 
     local_refs = [f"local.{group_name}" for group_name in sorted(groups.keys())]
     if local_refs:

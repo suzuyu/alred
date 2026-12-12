@@ -103,15 +103,13 @@ lab credentialまたは明示 parameterがある場合だけ生成し、producti
 `--delete-username`と`--delete-access-class`は互換optionとして維持する。
 
 `replace`は既存設定を1件ずつ置換せず、対象カテゴリをすべて除去して、parameter で指定した lab-local 設定集合を生成する。
-例えば既存 NTP server が2台で replacement が1台なら、変換結果には replacement の1台だけを残す。詳細仕様と
-設計段階の sample は[Containerlab Workflow Design](../../design/containerlab/CONTAINERLAB_WORKFLOW_DESIGN.md#562-replaceの共通規則)と
+例えば既存 NTP サーバーが 2 台で replacement が 1 台なら、変換結果には指定した 1 台だけを残します。設定例は
 [`lab-transform-parameters.default.example.yaml`](../../../alred/sample_configs/lab-transform-parameters.default.example.yaml)を参照する。
 
 既存の安全な NTP option を維持して address だけを変更する場合、`source_address`は任意である。省略時は既存行と
 replacement を出現順で対応し、`prefer`、`use-vrf`、`minpoll`、`maxpoll`だけを継承する。replacement が少ない場合は余った
 既存 server を削除し、多い場合は error とする。追加には`inject`を明示する。`source_address`は特定行へ明示対応するときだけ
-使用し、authentication key や未知 option は自動継承しない。実際の config と parameter 例は
-[NX-OS NTP server の address 置換](../../design/containerlab/CONTAINERLAB_WORKFLOW_DESIGN.md#5621-nx-os-ntp-server-の-address-置換)を参照する。
+使用し、認証キーや未知のオプションは自動継承しません。変換後は対象の NTP サーバーとオプションを確認してください。
 
 Evidence Package の型付き`mask`で address が失われていても、command 構造、出現順、安全な option が残っていれば同じ置換を
 行える。placeholder は機器へ投入しない。必要な構造が完全に除外されていても parameter から完全生成できる場合は生成し、

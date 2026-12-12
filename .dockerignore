@@ -1,0 +1,7 @@
+**
+!packaging/
+!packaging/linux/
+!packaging/linux/requirements-build.lock
+!packaging/linux/Dockerfile.glibc217
+!packaging/linux/Dockerfile.glibc228
+!packaging/linux/Dockerfile.glibc234

@@ -6,8 +6,34 @@ import re
 import hashlib
 
 
+OVERLAY_COMMAND_IDS = {
+    "nve_interface",
+    "nve_peers",
+    "nve_vni",
+    "nve_vni_ingress_replication",
+    "bgp_l2vpn_evpn_summary",
+    "bgp_l2vpn_evpn",
+    "route_ipv4_all_vrfs",
+    "route_ipv6_all_vrfs",
+    "vlan_brief",
+    "vrf",
+    "interface_brief",
+}
+
 COMMAND_IDS = {
+    "show module": "modules",
+    "show running-config diffs": "running_config_diff",
+    'show version | json': 'show_version',
+    'show hostname | json': 'hostname',
+    'show processes top once | json': 'processes_cpu',
+    'show interfaces status | json': 'interface_status',
+    'show ip ospf neighbor vrf all | json': 'ospf_neighbors',
+    'show ip bgp summary vrf all | json': 'bgp_ipv4_summary',
+    'show mlag | json': 'mlag',
+    'show system environment temperature | json': 'environment',
+
     "show running-config": "running_config",
+    "show startup-config": "startup_config",
     "show running-config diff": "running_config_diff",
     "show running-config diff unified": "running_config_diff",
     "show version": "show_version",
@@ -24,6 +50,7 @@ COMMAND_IDS = {
     "show interface status": "interface_status",
     "show interface counters table": "interface_counters_table",
     "show interface brief": "interface_brief",
+    "show ip interface brief vrf all": "ip_interface_brief_all",
     "show interface counters errors non-zero": "interface_errors",
     "show port-channel summary": "port_channel_summary",
     "show lldp neighbors detail": "lldp_neighbors_detail",
@@ -32,6 +59,10 @@ COMMAND_IDS = {
     "show ip route summary vrf all": "route_summary_ipv4",
     "show ip route vrf all": "route_ipv4_all_vrfs",
     "show ipv6 route vrf all": "route_ipv6_all_vrfs",
+    "show forwarding route vrf all": "forwarding_ipv4_all_vrfs",
+    "show forwarding ipv6 route vrf all": "forwarding_ipv6_all_vrfs",
+    "show ip arp vrf all": "arp_all_vrfs",
+    "show ipv6 neighbor vrf all": "ipv6_neighbor_all_vrfs",
     "show ip ospf neighbors": "ospf_neighbors",
     "show bgp ipv4 unicast summary vrf all": "bgp_ipv4_summary",
     "show bgp ipv6 unicast summary vrf all": "bgp_ipv6_summary",
@@ -70,10 +101,29 @@ def normalize_command(command: str) -> str:
 
 def command_id(command: str) -> str:
     """Return a known command ID or a deterministic unsupported ID."""
+    if command.startswith(("show ip route detail vrf ", "show ipv6 route detail vrf ")):
+        from .lab_source_routes import COMMANDS
+        for identifier, literal in COMMANDS.items():
+            if command == literal:
+                return identifier
+        from .lab_attached_routes import VRFS
+        for identifier, vrf in VRFS.items():
+            if command == f"show ip route detail vrf {vrf}":
+                return identifier
     normalized = normalize_command(command)
     known = COMMAND_IDS.get(normalized)
     if known:
         return known
+    from .route_leak_evpn import command_scope as evpn_scope
+
+    evpn = evpn_scope(command)
+    if evpn:
+        return evpn["identifier"]
+    from .route_leak_bgp import command_scope
+
+    bgp = command_scope(command)
+    if bgp:
+        return bgp["identifier"]
     from ..route_diff.commands import resolve_route_command
 
     route = resolve_route_command(command)

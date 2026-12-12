@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://alred.local/schemas/v1/rollback-closure.schema.json",
+  "title": "RollbackClosure",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "kind", "change_id", "confirmation", "artifacts", "artifact_paths", "actor", "reason", "closed_at", "saved", "unresolved", "health_result"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "kind": {"const": "RollbackClosure"},
+    "change_id": {"type": "string", "minLength": 1},
+    "confirmation": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+    "artifacts": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}},
+    "artifact_paths": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string", "minLength": 1}},
+    "actor": {"type": "string", "minLength": 1},
+    "reason": {"type": "string", "minLength": 1, "maxLength": 500},
+    "closed_at": {"type": "string", "format": "date-time"},
+    "saved": {"type": "boolean"},
+    "unresolved": {"type": "boolean"},
+    "health_result": {"enum": ["PASS", "WARN", "FAIL", "UNKNOWN"]}
+  }
+}

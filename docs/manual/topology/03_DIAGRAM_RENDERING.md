@@ -272,3 +272,25 @@ alred csv-to-md \
   --csv-file output/links_confirmed.csv \
   --output-file output/links_confirmed.md
 ```
+
+## 保存済み Config の論理 L3／L2 表示
+
+一括生成に論理図を追加する例です。Project のパスを実際の作業場所に合わせます。
+
+```bash
+alred generate-network-diagram --project-dir ./projects/lab-a --latest-per-device --include-logical-topology --no-overlay-service
+```
+
+`topology_logical_l3.md`／`.drawio` と `topology_logical_l2.md`／`.drawio` が Manifest とともに生成されます。
+既存の物理・Underlay・EVPN の既定出力は維持します。
+個別 renderer では `--view logical-l3 --logical-vrf tenant`、
+`--view logical-l2 --logical-vlan 20` を使用できます。たとえば：
+
+```bash
+alred generate-mermaid --input links_confirmed.csv --underlay-raw raw --view logical-l3 --logical-vrf tenant --output logical-tenant.md
+alred generate-drawio --input links_confirmed.csv --underlay-raw raw --view logical-l2 --logical-vlan 20 --output logical-vlan20.drawio
+```
+
+VRF 名は機器ごとの識別子です。同名だけで結線を推定しません。
+L2 は NX-OS の保存 Config から access／trunk／native／allowed VLAN と Port-channel の設定を参照します。
+STP／LACP の稼働状態や通信可否は、設定値だけでは判断できません。

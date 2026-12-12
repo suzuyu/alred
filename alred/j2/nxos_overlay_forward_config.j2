@@ -8,7 +8,8 @@ configure terminal
 !
 {% for l3 in l3vnis %}
 vrf context {{ l3.vrf }}
-  vni {{ l3.vni }} l3
+  vni {{ l3.vni }}{% if l3.mode == "new_l3vni" %} l3{% endif %}
+
   rd auto
 {% for af in l3.address_families %}
   address-family {{ af }} unicast
@@ -83,6 +84,7 @@ evpn
 {% endfor %}
 !
 {% endif %}
+{% if l3vnis %}
 router bgp {{ local_as }}
 {% for l3 in l3vnis %}
   vrf {{ l3.vrf }}
@@ -95,4 +97,5 @@ router bgp {{ local_as }}
 {% endfor %}
 {% endfor %}
 !
+{% endif %}
 end

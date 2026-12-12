@@ -107,9 +107,7 @@ Checklist、`vni-map.md` で矛盾や証跡不足がないことを確認する�
 | `vlan_name_mismatch` | 同じ L2VNI の VLAN name が device 間で異なる |
 | `nve_membership_missing` | L2 `member vni` または L3 `associate-vrf` が解決されていない |
 
-具体的な config stanza、`show nve vni` の参照列、Traditional VLAN／SVI L3VNI の識別条件は
-[VNI Map and Legacy CSV Design](../../design/network-ops/VNI_MAP_AND_LEGACY_CSV_DESIGN.md#103-canonical-overlaystate-の読み取り仕様)
-を参照してください。
+VNI が未解決の場合は、同じ機器の VLAN と `vn-segment`、NVE の `member vni`、`show nve vni` の出力を照合します。
 
 ## 8. 構成図との関係
 
@@ -122,3 +120,18 @@ Checklist、`vni-map.md` で矛盾や証跡不足がないことを確認する�
 - primary IPv4／IPv6 は先頭 1 件へ縮退する。
 - warning 付き record や conflict／unknown を正常な設定投入前提として扱わない。
 - before／after の変更確認には `health/report/vni-map-diff.*` を使用する。
+
+## 10. WebUI の L3VNI AF 詳細
+
+「トポロジー → VNI-MAP・構成資料」で表示形式を「Overlay 資源・希望状態」にし、
+「L3VNI・VRF」を開く。IPv4 AF／IPv6 AF 列には通常／EVPN の Import／Export RT を要約する。
+管理済みの行は希望設定、未取込の行は観測設定を表示する。
+
+「AF 詳細」から、希望／観測の比較、同じ設定の対象機器、取得日時（JST+9）を確認できる。
+RT・機器名・route-map の検索、差分あり／観測未確認の絞込と 25 件ずつのページ切替を利用する。
+EVPN 広告、Connected／Static の再配送と map、maximum-paths ibgp も詳細表へ表示する。
+一覧で確認したい場合は「BGP 設定の概要列を表示」を選ぶ。
+
+「機器差あり」は機器間の設定が異なる意味で、異常や希望状態との不一致を単独で意味しない。
+明示設定なし／未指定は OS の実効デフォルトを推測した値ではない。保存済み Config の観測であり、
+現在の BGP セッションの稼働状態ではない。世代変更の案内が出たら詳細を閉じて一覧を更新する。

@@ -325,6 +325,10 @@ def get_credentials_for_device(
         os.environ.get("ALRED_FW_ENABLE_SECRET", os.environ.get("NW_TOOL_FW_ENABLE_SECRET", ""))
     ) if is_firewall else None
 
+    if getattr(args, "_runtime_credentials_only", False):
+        if not args.username or not args.password:
+            raise ValueError("Runtime device credentials are required")
+        return args.username, args.password, args.enable_secret or ""
     structured_credentials = _get_structured_credentials(args, device_type, host)
 
     username = (
@@ -419,9 +423,13 @@ def get_ssh_options() -> Dict[str, Any]:
     Returns:
         Dictionary containing port and timeout.
     """
+    timeout = int(os.environ.get("ALRED_TIMEOUT", os.environ.get("NW_TOOL_TIMEOUT", 60)))
     return {
         "port": int(os.environ.get("ALRED_SSH_PORT", os.environ.get("NW_TOOL_SSH_PORT", 22))),
-        "timeout": int(os.environ.get("ALRED_TIMEOUT", os.environ.get("NW_TOOL_TIMEOUT", 60))),
+        "timeout": timeout,
+        "conn_timeout": timeout,
+        "banner_timeout": timeout,
+        "auth_timeout": timeout,
     }
 
 

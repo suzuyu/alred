@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RouteLeakForwardingTarget",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "host",
+    "vrf",
+    "af",
+    "address",
+    "modules",
+    "expectation",
+    "paths"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1
+    },
+    "vrf": {
+      "type": "string",
+      "minLength": 1
+    },
+    "af": {
+      "enum": [
+        "ipv4",
+        "ipv6"
+      ]
+    },
+    "address": {
+      "type": "string",
+      "minLength": 1
+    },
+    "modules": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "expectation": {
+      "enum": [
+        "forward",
+        "drop",
+        "receive",
+        "no_route"
+      ]
+    },
+    "paths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "interface",
+          "next_hop",
+          "vni",
+          "resolution_vrf"
+        ],
+        "properties": {
+          "action": {
+            "enum": [
+              "attached",
+              "next_hop",
+              "drop",
+              "receive"
+            ]
+          },
+          "interface": {
+            "type": "string",
+            "minLength": 1
+          },
+          "next_hop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "vni": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 16777215
+          },
+          "resolution_vrf": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1
+          },
+          "nve_vrf": {
+            "type": "string",
+            "minLength": 1
+          },
+          "underlay_paths": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "action",
+                "interface",
+                "next_hop"
+              ],
+              "properties": {
+                "action": {
+                  "enum": [
+                    "attached",
+                    "next_hop"
+                  ]
+                },
+                "interface": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "next_hop": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

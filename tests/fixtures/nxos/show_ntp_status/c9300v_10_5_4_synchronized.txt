@@ -1,1 +1,0 @@
-Clock is synchronized, stratum 3, reference is 192.0.2.123

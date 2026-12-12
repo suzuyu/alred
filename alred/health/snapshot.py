@@ -21,7 +21,7 @@ from .parsers import (
 from ..schema import SCHEMA_VERSION, canonical_sha256, validate_document
 
 
-SNAPSHOT_BUILDER_VERSION = "1.4"
+SNAPSHOT_BUILDER_VERSION = "1.6"
 
 
 class SnapshotBuildError(ValueError):
@@ -131,12 +131,33 @@ def build_health_snapshot(
                 continue
             try:
                 output = read_manifest_command_output(record)
-                common_update, profile_update = parse_nxos_command(
-                    identifier,
-                    output,
-                    timezone=timezone,
-                    device_type=source_platform,
-                )
+                source["output_empty"] = not output.strip()
+                try:
+                    common_update, profile_update = parse_nxos_command(
+                        identifier, output, timezone=timezone, device_type=source_platform,
+                    )
+                except ParserError as parse_error:
+                    # Header-only route tables require a verified collection
+                    # boundary and full legends, never a generic empty fallback.
+                    if source_platform != "nxos" or identifier not in {"route_ipv4_all_vrfs", "route_ipv6_all_vrfs"}:
+                        raise
+                    from .route_diff import _parse_record
+                    from ..route_diff.commands import resolve_route_command
+                    from ..route_diff.domain import RouteInputError
+                    command = resolve_route_command(record.get("command", ""))
+                    if command is None or command["command_id"] != identifier:
+                        raise
+                    try:
+                        parsed = _parse_record(Path(record["file"]).read_bytes(), record,
+                            source_id=identifier, device=hostname, command=command)
+                    except RouteInputError:
+                        raise parse_error
+                    scopes = parsed.document["scopes"]
+                    if (parsed.document["diagnostics"] or not scopes
+                        or any(not s["health_eligible"] or s["routes"] for s in scopes)):
+                        raise
+                    common_update = {}
+                    profile_update = {"nxos-overlay": {"vrf_routes": {command["family"]: {"routes": []}}}}
             except KeyError:
                 source["parse_status"] = "unsupported"
             except ParserError as exc:
@@ -145,6 +166,20 @@ def build_health_snapshot(
                 failed_count += 1
                 warnings.append(f"{identifier}: {exc}")
             else:
+                for fib in profile_update.get("route-leak", {}).get("forwarding", {}).values():
+                    from .forwarding import offset_lines
+                    offset_lines(fib, int(record.get("output_start_line", 1)) - 1)
+                route_profile = profile_update.get("route-leak", {})
+                for adjacency in route_profile.get("adjacency", {}).values():
+                    from .route_leak_adjacency import offset_lines as offset_adjacency
+                    offset_adjacency(adjacency, int(record.get("output_start_line", 1)) - 1)
+                for bgp in [*route_profile.get("bgp", {}).values(), *route_profile.get("evpn", {}).values()]:
+                    offset = int(record.get("output_start_line", 1)) - 1
+                    for entry in bgp["entries"]:
+                        entry["line"] += offset
+                        for path in entry["paths"]:
+                            path["line_start"] += offset
+                            path["line_end"] += offset
                 if identifier == "ntp_peer_status":
                     offset = int(record.get("output_start_line", 1)) - 1
                     for peer in common_update["ntp"]["peer_status"]["peers"].values():
@@ -201,6 +236,9 @@ def build_health_snapshot(
         "interface_state": INTERFACE_STATE_VERSION,
         "ntp_state": NTP_STATE_VERSION,
     }
+    if any(h.get("platform") == "eos" for h in hosts.values()):
+        from .eos import VERSION
+        parser_versions["eos"] = VERSION
     if any(
         identifier in NTC_PARSER_IDENTIFIERS
         for host_record in manifest["spec"]["hosts"].values()

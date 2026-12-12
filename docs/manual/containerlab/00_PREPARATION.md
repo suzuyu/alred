@@ -27,7 +27,7 @@ alred init-clab --help
 | `clab_node_map.csv` | 商用node／管理IPからlab値へのmapping |
 | `clab_cables.csv` | table-driven linkまたはdescription確認 |
 
-形式と優先順位は[CONFIG.md](../../../CONFIG.md)を参照する。
+実行するコマンドに `--help` を付けて、入力ファイルと接続オプションを確認します。
 
 ## 3. Inventory作成
 
@@ -43,9 +43,7 @@ alred prepare-hosts --input hosts.txt --output hosts.yaml
 
 ## 4. Credential
 
-CLI入力、`clab_credentials.yaml`、環境変数の順序は
-[Inventory and Device Access Design](../../design/common/INVENTORY_CREDENTIALS_AND_DEVICE_ACCESS_DESIGN.md)を
-正本とする。passwordをshell historyへ残さない場合は`--ask-pass`を使用する。
+パスワードをシェル履歴に残さないため、対話入力には `--ask-pass` を使用します。
 
 収集用の商用credentialとlab node用credentialは別管理を推奨する。`clab-transform-config`は解決した
 credentialをNX-OS startup configのlab userへ使用する場合があるため、実行前に`--delete-username`を含む

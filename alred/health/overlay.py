@@ -11,8 +11,8 @@ from typing import Any, Mapping
 from ..schema import API_VERSION, validate_document
 
 
-OVERLAY_PARSER_VERSION = "1.0"
-EVPN_CONTROL_PLANE_PARSER_VERSION = "1.0"
+OVERLAY_PARSER_VERSION = "1.1"
+EVPN_CONTROL_PLANE_PARSER_VERSION = "1.2"
 
 
 class OverlayDiscoveryError(ValueError):
@@ -282,10 +282,12 @@ def parse_evpn_control_plane_running_config(text: str) -> dict[str, Any]:
         addresses: list[str] = []
         secondary_addresses: list[str] = []
         source_interface: str | None = None
+        vrf = "default"
+        ipv6_addresses: list[str] = []
         for line in body:
             stripped = line.strip()
             if match := re.match(
-                r"ip address\s+(\S+)(\s+secondary)?\s*$", stripped
+                r"ip address\s+(\S+)(\s+secondary)?(?:\s+tag\s+\d+)?\s*$", stripped
             ):
                 try:
                     address = str(ipaddress.ip_interface(match.group(1)))
@@ -294,11 +296,23 @@ def parse_evpn_control_plane_running_config(text: str) -> dict[str, Any]:
                         secondary_addresses.append(address)
                 except ValueError:
                     continue
+            elif stripped.startswith("vrf member"):
+                parts = stripped.split()
+                vrf = parts[2] if len(parts) == 3 else "UNKNOWN"
+            elif match := re.match(r"ipv6 address\s+(\S+)\s*$", stripped):
+                try:
+                    address = ipaddress.ip_interface(match.group(1))
+                    if address.version == 6:
+                        ipv6_addresses.append(str(address))
+                except ValueError:
+                    pass
             elif match := re.match(r"source-interface\s+(\S+)\s*$", stripped):
                 source_interface = match.group(1)
-        if addresses or source_interface:
+        if addresses or ipv6_addresses or source_interface:
             interfaces[interface.lower()] = {
                 "name": interface,
+                "vrf": vrf,
+                "ipv6_addresses": ipv6_addresses,
                 "addresses": addresses,
                 "secondary_addresses": secondary_addresses,
                 "source_interface": source_interface,
@@ -540,6 +554,10 @@ def parse_overlay_running_config(text: str) -> dict[str, Any]:
                 bgp_processes[local_as]["vrfs"][current_vrf][
                     "address_families"
                 ][current_af] = {"commands": []}
+            elif line.strip() and len(line) - len(line.lstrip()) <= 4:
+                current_af = None
+                if len(line) - len(line.lstrip()) <= 2:
+                    current_vrf = None
             elif current_vrf and current_af and re.match(r"^\s{6}\S", line):
                 bgp_processes[local_as]["vrfs"][current_vrf][
                     "address_families"
