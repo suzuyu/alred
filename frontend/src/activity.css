@@ -1,0 +1,25 @@
+.header-actions { flex-wrap: wrap; }
+dialog.activity-center {
+  position: fixed;
+  inset: 0 0 0 auto;
+  width: min(29rem, 100vw);
+  max-width: 100vw;
+  height: 100dvh;
+  max-height: 100dvh;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: var(--pf-t--global--text--color--regular);
+  background: var(--pf-t--global--background--color--primary--default);
+}
+.activity-center::backdrop { background: rgb(0 0 0 / 30%); }
+.activity-center .pf-v6-c-notification-drawer { height: 100%; }
+.activity-center .pf-v6-c-notification-drawer__body { overflow-y: auto; }
+.activity-controls { padding: 1rem; }
+.activity-row { grid-column: 1 / -1; min-width: 0; overflow-wrap: anywhere; line-height: 1.7; }
+
+.activity-unread {
+  margin-inline-start: .6rem;
+  color: var(--pf-t--global--text--color--link--default);
+  font-weight: bold;
+}

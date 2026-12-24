@@ -29,11 +29,13 @@ const approvalLabels: Record<string, string> = {
 };
 
 export function OverlayWorkflows({
+  focus,
   project,
   scope,
   request,
   mode = "plans",
 }: {
+  focus?: {id:string};
   mode?: "plans" | "approve" | "work";
   project: string;
   scope: string;
@@ -91,6 +93,12 @@ export function OverlayWorkflows({
       active = false;
     };
   }, [project, scope, before, tick, listMode, history]);
+  useEffect(() => {
+    if (!focus) return;
+    setWithdrawal("");
+    setSelected(focus.id);
+    requestAnimationFrame(() => document.getElementById("selected-approval")?.focus());
+  }, [focus]);
   const items = (value?.items || []).filter(
     (item: any) => !status || item.approval_state === status,
   );
@@ -325,7 +333,7 @@ export function OverlayWorkflows({
               </Button>
             )}
             {selected && (
-              <OfflineResult
+              <div id="selected-approval" tabIndex={-1}><OfflineResult
                 key={selected}
                 ident={selected}
                 request={async (path, body) => {
@@ -333,7 +341,7 @@ export function OverlayWorkflows({
                   if (body !== undefined) setTick((t) => t + 1);
                   return result;
                 }}
-              />
+              /></div>
             )}
             {withdrawal && (
               <OverlayWithdrawal

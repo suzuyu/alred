@@ -71,6 +71,7 @@ def plan(state, *, definitions=None, tls_cert=None, tls_key=None, runtime=None, 
         plans.append(project_plan(project, profile=profile, config_history=config_history,
                                   include_config_git=include_config_git, include_operations=include_operations, allow_external_runtime=True, check=check))
     exclude = {name:'transient-or-separate-backup' for name in TRANSIENT}
+    exclude['ai-secret'] = 'ai-key-and-provider-credentials'
     for entry in state.iterdir():
         if entry.name.endswith('-previews'):
             exclude[entry.name] = 'unaccepted-preview'
@@ -148,7 +149,8 @@ def plan(state, *, definitions=None, tls_cert=None, tls_key=None, runtime=None, 
     if registry(state/'accounts.sqlite3') != snapshot:
         fail('列挙中に Project 登録が変更されています。')
     selections=[{k:v for k,v in p['collection'].items() if k not in {'members'}} for p in plans if p['collection']]
-    metadata=dict(profile=profile,config_history=config_history,include_config_git=include_config_git,
+    from . import __version__
+    metadata=dict(product_version=__version__,profile=profile,config_history=config_history,include_config_git=include_config_git,
                   include_operations=include_operations,include_images=include_images,
                   source_state=str(state),web_runtime_source=str(runtime.source) if runtime else None,project_mapping={r['scope_id']:'projects/'+r['metadata_id'] for r in snapshot['projects']},
                   references=references,collections=selections,excluded=trees['exclusions'] + [e for p in plans for e in p['trees']['exclusions']],

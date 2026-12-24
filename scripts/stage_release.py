@@ -15,6 +15,8 @@ REPOSITORY_LIST = "packaging/public/repository-files.txt"
 TEMPLATES = "packaging/public/repository"
 INTERNAL = (
     "docs/design/",
+    "docs/proposal/",
+    "docs/proposals/",
     "docs/adr/",
     "docs/implementation/",
     "docs/as-is/",
@@ -82,6 +84,7 @@ def stage(root, destination, *, repository=False, check_repository=False):
         if (
             repository_file(name)
             or name.startswith(INTERNAL)
+            or Path(name).name.casefold() == "agents.md"
             or name == "source-manifest.json"
         ):
             raise ValueError(f"not a build input: {name}")
@@ -111,29 +114,34 @@ def stage(root, destination, *, repository=False, check_repository=False):
         tree.rename(destination)
 
 
+def public_document(name, data):
+    if name in {
+        "docs/manual/common/PROJECT_WORKSPACE.md",
+        "docs/manual/common/TARGET_HOSTS.md",
+        "docs/manual/common/WEBUI_STARTUP.md",
+        "docs/manual/containerlab/01_QUICK_START.md",
+        "docs/manual/containerlab/examples/single-site-fabric/README.md",
+        "docs/manual/network-ops/06_NXOS_OVERLAY_HEALTH_CHECK.md",
+        "docs/manual/network-ops/13_ROUTE_DIFF_GUIDE.md",
+        "docs/manual/network-ops/README.md",
+        "docs/manual/topology/01_QUICK_START.md",
+        "docs/manual/topology/06_NETWORK_DIAGRAM_GENERATION.md",
+        "docs/manual/topology/examples/single-site-fabric/README.md",
+        "docs/releases/README.md",
+    }:
+        # Later sections reference files outside the public source manifest.
+        boundary = b"\n<!-- end-public-manual -->\n"
+        if data.splitlines().count(boundary.strip()) != 1 or boundary not in data:
+            raise ValueError(f"missing or duplicate public manual boundary: {name}")
+        data = data[: data.index(boundary) + len(boundary)]
+    return data
+
+
 def write_tree(root, destination, names, templates, check_repository):
     hashes = {}
     for name in names:
         original = data = checked_bytes(root, name)
-        if name in {
-            "docs/manual/common/PROJECT_WORKSPACE.md",
-            "docs/manual/common/TARGET_HOSTS.md",
-            "docs/manual/common/WEBUI_STARTUP.md",
-            "docs/manual/containerlab/01_QUICK_START.md",
-            "docs/manual/containerlab/examples/single-site-fabric/README.md",
-            "docs/manual/network-ops/06_NXOS_OVERLAY_HEALTH_CHECK.md",
-            "docs/manual/network-ops/13_ROUTE_DIFF_GUIDE.md",
-            "docs/manual/network-ops/README.md",
-            "docs/manual/topology/01_QUICK_START.md",
-            "docs/manual/topology/06_NETWORK_DIAGRAM_GENERATION.md",
-            "docs/manual/topology/examples/single-site-fabric/README.md",
-            "docs/releases/README.md",
-        }:
-            # Later sections reference files outside the public source manifest.
-            boundary = b"\n<!-- end-public-manual -->\n"
-            if data.splitlines().count(boundary.strip()) != 1 or boundary not in data:
-                raise ValueError(f"missing or duplicate public manual boundary: {name}")
-            data = data[: data.index(boundary) + len(boundary)]
+        data = public_document(name, original)
         if check_repository and original != data:
             raise ValueError(f"unstaged content in public source: {name}")
         target = destination / name

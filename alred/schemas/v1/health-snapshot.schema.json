@@ -149,7 +149,18 @@
                 "properties": {
                   "feature_enabled": {"type": "boolean"},
                   "processes": {"type": "array", "items": {"type": "string", "minLength": 1}, "uniqueItems": true},
-                  "adjacency_configured": {"type": "boolean"}
+                  "adjacency_configured": {"type": "boolean"},
+                  "p2p_interfaces": {
+                    "type": "array", "uniqueItems": true,
+                    "items": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["process", "interface"],
+                      "properties": {
+                        "process": {"type": "string", "minLength": 1},
+                        "interface": {"type": "string", "pattern": "^Ethernet[0-9]+/[0-9]+(/[0-9]+)?$"}
+                      }
+                    }
+                  }
                 }
               }
             }

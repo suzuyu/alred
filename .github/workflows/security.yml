@@ -67,10 +67,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash scripts/install_security_tool.sh osv-scanner "$RUNNER_TEMP/tools"
-      - name: Recheck the standard Linux binary in the public Latest release
+      - name: Check Latest and the most recently published pre-release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          name=alred-linux-x86_64-glibc217
-          gh release download --repo suzuyu/alred --pattern "$name" --pattern "$name.cdx.json" --dir "$RUNNER_TEMP/latest"
-          PATH="$RUNNER_TEMP/tools:$PATH" python3 scripts/audit_release.py "$RUNNER_TEMP/latest/$name"
+        run: PATH="$RUNNER_TEMP/tools:$PATH" python3 scripts/audit_published.py

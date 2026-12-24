@@ -1,3 +1,5 @@
+import type { CollectionDraft } from "./CollectionAssist";
+import {useVerdicts,Verdict} from "./InspectionVerdicts";
 import { overlayPlanStatus } from "./overlayPlanStatus";
 import { ManagedPreflightRecovery } from "./ManagedPreflightRecovery";
 import { ClabImageInstallResult } from "./ClabImageInstall";
@@ -13,6 +15,7 @@ import { EvidenceResult } from "./DataDownloads";
 import { OverlayDiagnosticResult } from "./OverlayDiagnostics";
 import { LogDiagnosticResult } from "./LogDiagnostics";
 import { SavedRoutePicker } from "./SavedRoutePicker";
+import { Waiting } from "./waiting/Waiting";
 import { JobProgress } from "./JobProgress";
 import { downloadFile } from "./download";
 import { DeviceCollection } from "./DeviceCollection";
@@ -72,6 +75,7 @@ export const healthProfiles = [
   },
 ];
 export function OfflineAnalysis({
+  handoff,
   projectId,
   scopeId,
   kind,
@@ -85,6 +89,7 @@ export function OfflineAnalysis({
 }: {
   administrator: boolean;
   deviceAccess: string;
+  handoff?: CollectionDraft;
   temporary: boolean;
   temporaryAllowed: boolean;
   onModeChange: (mode: string) => void;
@@ -94,6 +99,14 @@ export function OfflineAnalysis({
   request: Request;
   onHistory: () => void;
 }) {
+  const [initial, setInitial] = useState(handoff);
+  useEffect(() => {
+    if (
+      initial &&
+      (initial.project !== projectId || initial.scope !== scopeId || temporary)
+    )
+      setInitial(undefined);
+  }, [projectId, scopeId, temporary, initial]);
   const [inputSource, setInputSource] = useState(
     kind === "health-snapshot" && !temporary ? "device" : "upload",
   );
@@ -360,13 +373,18 @@ export function OfflineAnalysis({
                 description="外部取得ログを解析・判定します。機器への接続なし。"
                 isChecked={inputSource === "upload"}
                 isDisabled={busy}
-                onChange={() => setInputSource("upload")}
+                onChange={() => { setInitial(undefined); setInputSource("upload"); }}
               />
             </div>
           </section>
         )}
         {inputSource === "device" ? (
           <DeviceCollection
+            handoff={
+              initial?.project === projectId && initial.scope === scopeId && !temporary
+                ? initial
+                : undefined
+            }
             administrator={administrator}
             access={deviceAccess}
             key={`${projectId}-${scopeId}`}
@@ -1092,8 +1110,10 @@ export function OfflineAnalysis({
 export function OfflineResult({
   ident,
   request,
+  job,
   hideOperations = false,
 }: {
+  job?: { id: string; kind: string; input_source: string; purpose?: string; project_id?: string; temporary?: boolean };
   hideOperations?: boolean;
   ident: string;
   request: Request;
@@ -1102,6 +1122,10 @@ export function OfflineResult({
     [error, setError] = useState(""),
     [raw, setRaw] = useState("");
   const [planStatus, setPlanStatus] = useState<any>(null);
+  const inspectionProject = job?.id === ident && job.kind === "health-snapshot" &&
+    job.input_source === "device" && job.purpose === "inspection" && !job.temporary
+    ? job.project_id : undefined;
+  const inspectionIndex=useVerdicts(inspectionProject?[job]:[],inspectionProject||"","",request);
   async function refreshPlanStatus() {
     const ticket = generation.current;
     try {
@@ -1530,15 +1554,15 @@ export function OfflineResult({
                 : `${(value.archive_bytes / 1024 ** 2).toFixed(1)} MiB`}
             </p>
           )}
-          <p>
-            判定:{" "}
+          {inspectionProject&&inspectionIndex?.items[ident]?.length ? <div><Verdict row={job} index={inspectionIndex}/>UNKNOWN は正常や差分なしを意味しません。</div>:<p>
+            {inspectionProject ? "運用判定は Checklist で確認してください。除外前の判定: " : "判定: "}
             {value.fabric_results
               ? "Fabric 別の結果で確認してください"
               : health
                 ? value.data.result
                 : value.data.evaluation}
             。UNKNOWN は正常や差分なしを意味しません。
-          </p>
+          </p>}
           {health && value.managed_health && (
             <Alert
               isInline
@@ -1588,7 +1612,7 @@ export function OfflineResult({
           )}
           {!health && <RouteViewer ident={ident} request={request} />}
           {health && (
-            <HealthResult ident={ident} value={value} request={request} />
+            <HealthResult ident={ident} value={{ ...value, inspectionProject }} request={request} />
           )}
           <Button variant="link" onClick={() => setCli(!cli)}>
             同等の CLI
@@ -1805,7 +1829,7 @@ export function InlineJob({
   onFinished?: () => void;
   showResult?: boolean;
 }) {
-  const { job, setJob, error, setError } = useJobState(ident, request);
+  const { job, setJob, error, setError, reconnecting } = useJobState(ident, request);
   const notified = useRef("");
   useEffect(() => {
     if (
@@ -1880,7 +1904,30 @@ export function InlineJob({
       {error && <Alert isInline variant="danger" title={error} />}
       {job && (
         <>
-          <JobProgress job={job} label={labels[job.state] || job.state} />
+          <JobProgress job={job} label={labels[job.state] || job.state}>
+            {["queued", "running"].includes(job.state) && (
+              <>
+                <label>
+                  中断理由
+                  <input
+                    value={reason}
+                    onChange={(e) => setReason(e.target.value)}
+                  />
+                </label>
+                <Button
+                  isDisabled={busy || !reason.trim()}
+                  onClick={() => void action()}
+                >
+                  中断する
+                </Button>
+              </>
+            )}
+            {job.id === ident && job.kind === "health-snapshot" &&
+              job.input_source === "device" && job.purpose === "inspection" &&
+              ["queued", "running"].includes(job.state) && (
+                <Waiting id={ident} target="collection" paused={reconnecting} />
+              )}
+          </JobProgress>
           {job.input_source === "device" && (
             <JobConsole ident={ident} request={request} />
           )}
@@ -1987,23 +2034,6 @@ export function InlineJob({
               }
             />
           )}
-          {["queued", "running"].includes(job.state) && (
-            <>
-              <label>
-                中断理由
-                <input
-                  value={reason}
-                  onChange={(e) => setReason(e.target.value)}
-                />
-              </label>
-              <Button
-                isDisabled={busy || !reason.trim()}
-                onClick={() => void action()}
-              >
-                中断する
-              </Button>
-            </>
-          )}
           <TemporaryData
             job={job}
             request={request}
@@ -2020,7 +2050,7 @@ export function InlineJob({
               >
                 成果物をダウンロード
               </Button>
-              {showResult && <OfflineResult ident={ident} request={request} />}
+              {showResult && <OfflineResult ident={ident} job={job} request={request} />}
             </>
           )}
         </>

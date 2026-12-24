@@ -1,3 +1,4 @@
+import {useVerdicts,Verdict} from "./InspectionVerdicts";
 import {
   hasPublishedResult,
   jobTitle,
@@ -28,11 +29,13 @@ const labels: Record<string, string> = {
   unknown: "要確認",
 };
 export function Jobs({
+  focus,
   projectId,
   request,
   temporaryOnly,
   onTemporaryOnlyChange,
 }: {
+  focus?: {id:string};
   projectId: string;
   temporaryOnly: boolean;
   onTemporaryOnlyChange: (value: boolean) => void;
@@ -43,6 +46,7 @@ export function Jobs({
     [busy, setBusy] = useState(false);
   const [reason, setReason] = useState(""),
     [selected, setSelected] = useState<any>(null);
+  const index=useVerdicts(data?.items||[],projectId,"",request);
   const generation = useRef(0);
   const load = async (before?: number, quiet = false) => {
     const ticket = generation.current;
@@ -66,7 +70,7 @@ export function Jobs({
         if (quiet)
           setSelected((old: any) =>
             old
-              ? value.items.find((row: any) => row.id === old.id) || null
+              ? value.items.find((row: any) => row.id === old.id) || old
               : null,
           );
       }
@@ -150,6 +154,18 @@ export function Jobs({
     projectId,
     temporaryOnly,
   ]);
+  const detail = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!focus) return;
+    let active = true;
+    setReason("");
+    void request("jobs/" + focus.id).then(row => {
+      if (!active || (row.project_id && row.project_id !== projectId)) return;
+      setSelected(row);
+      requestAnimationFrame(() => detail.current?.focus());
+    }).catch(e => {if(active) setError(e.message)});
+    return () => { active=false };
+  }, [focus]);
   async function act(row: any, download = false) {
     const ticket = generation.current;
     setBusy(true);
@@ -249,6 +265,7 @@ export function Jobs({
                       <td>{row.target_count} 台</td>
                       <td>
                         {labels[row.state]}
+                        {row.kind==="health-snapshot"&&row.purpose==="inspection"&&row.input_source==="device"&&row.result?.assessment&&!row.result.purge&&<div><Verdict row={row} index={index}/></div>}
                         {row.temporary && "（一時解析）"}
                         {row.data_expired && "（期限切れ／削除済み）"}
                         {restoredDataLabel(row) &&
@@ -299,7 +316,7 @@ export function Jobs({
           </>
         )}
         {selected && (
-          <section aria-label="job 詳細">
+          <section ref={detail} tabIndex={-1} aria-label="job 詳細">
             <Title headingLevel="h2" style={{ overflowWrap: "anywhere" }}>
               Job {selected.id}
             </Title>
@@ -346,7 +363,7 @@ export function Jobs({
               </p>
             )}
             {hasPublishedResult(selected) && resultKinds.has(selected.kind) && (
-              <OfflineResult ident={selected.id} request={request} />
+              <OfflineResult ident={selected.id} job={selected} request={request} />
             )}
             {["queued", "running", "cancel_requested"].includes(
               selected.state,

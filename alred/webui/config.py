@@ -118,6 +118,7 @@ class Settings:
     runtime: object | None = None
     source_config: Path | None = None
     lab_route_profile: Path | None = None
+    environment_base: Settings | None = None
 
     @property
     def https(self) -> bool:

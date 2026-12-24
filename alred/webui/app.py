@@ -14,6 +14,7 @@ from pathlib import Path
 import secrets
 import re
 import sqlite3
+import time
 from urllib.parse import urlsplit
 from typing import Literal
 
@@ -21,6 +22,8 @@ from fastapi import Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from . import recovery_api, check_exceptions
+from .exception_conditions import Examples, ExampleReply, Preview as ExceptionPreview
 from .backup_models import BackupListingReply, BackupPlanReply, BackupCancelReply
 from pydantic import StrictBool, BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.exceptions import HTTPException
@@ -32,7 +35,7 @@ from .iam import IAM
 from .project_inventory import ProjectInventory
 from .project_inventory_models import ProjectInventoryReply
 from .collection_models import (
-    SavedResultsReply, SavedStatusReply, ConfigView, ConfigUnavailable,
+    SavedResultsReply, SavedStatusReply, ConfigSearchBody, ConfigSearchReply, ConfigCheckReply, ConfigView, ConfigUnavailable,
     LogView, LogUnavailable, LogCandidates, HealthLogComparisonReply,
 )
 from .artifact_models import ArtifactReply, ArtifactSummary, DownloadInfo
@@ -687,6 +690,16 @@ class InventoryPlanBody(InventoryActionBody):
     definitions: dict[str, str] = Field(default_factory=dict)
 
 
+class HostPlanBody(InventoryActionBody):
+    base: str = Field(pattern=r"^[0-9a-f]{32}$")
+    original: str = Field(min_length=1, max_length=253)
+    hostname: str = Field(min_length=1, max_length=253)
+    ip: str = Field(min_length=1, max_length=64)
+    device_type: str = Field(min_length=1, max_length=253)
+    same_device: bool
+    new_device_id: str | None = Field(default=None, min_length=1, max_length=253)
+
+
 class InventoryPublishBody(InventoryActionBody):
     plan_id: str = Field(pattern=r"^[0-9a-f]{32}$")
 
@@ -1282,6 +1295,11 @@ def create_app(settings: Settings, store: Store):
 
     @app.exception_handler(WebUIError)
     async def known_error(request, exc):
+        actor = getattr(request.state, "ai_actor", None)
+        if actor and exc.status in (403, 409, 422, 429):
+            from .ai_usage import note
+            with store.transaction() as db:
+                note(db, actor, store.clock(), request.scope["route"].name, "denied", exc.code)
         return error(request, exc.code, str(exc), exc.status)
 
     from ..backup_snapshot import BackupSnapshotError
@@ -1339,6 +1357,10 @@ def create_app(settings: Settings, store: Store):
 
     @app.exception_handler(RequestValidationError)
     async def bad_body(request, exc):
+        if "/check-exceptions/" in request.url.path:
+            fields = {"term", "reason", "ticket", "period", "devices", "condition", "examples", "mode", "scope_id", "draft", "generation"}
+            field = next((k for e in exc.errors() for k in reversed(e["loc"]) if k in fields), "入力")
+            return error(request, "WEBUI_CHECK_EXCEPTION_INPUT", f"{field} の形式・必須項目・上限を確認してください。", 422)
         # Pydantic error objects can contain submitted passwords. Never serialize them.
         return error(
             request, "WEBUI_INPUT_INVALID", "入力形式を確認してください。", 422
@@ -1346,21 +1368,27 @@ def create_app(settings: Settings, store: Store):
 
     @app.exception_handler(sqlite3.Error)
     async def database_failure(request, exc):
-        from .storage_error import describe
+        from .storage_error import busy_status, describe
 
-        return error(
+        route = getattr(request.scope.get("route"), "path", None)
+        response = error(
             request,
             "WEBUI_STORAGE_UNAVAILABLE",
-            describe(exc, request.state.request_id),
+            describe(exc, request.state.request_id, route),
             503,
         )
+        if request.method == "GET" and busy_status(exc, route):
+            response.headers["Retry-After"] = "1"
+        return response
 
     @app.middleware("http")
     async def security(request, call_next):
         request.state.request_id = secrets.token_hex(12)
-        from .storage_error import REQUEST_ID
+        from .storage_error import REQUEST_ID, request_diagnostic
+        started = time.monotonic()
         marker = REQUEST_ID.set(request.state.request_id)
         try:
+            binary_upload = request.method == "POST" and request.url.path == recovery_api.UPLOAD_PATH
             if request.headers.get("host", "") not in allowed_hosts:
                 response = error(
                     request,
@@ -1368,6 +1396,9 @@ def create_app(settings: Settings, store: Store):
                     "許可されていない接続先です。SSH 等でブラウザー側の port を変更した場合は、起動時の --public-url にブラウザーで開く URL を指定してください。",
                     400,
                 )
+            elif request.scope["path"] == "/mcp":
+                from .ai_mcp import endpoint
+                response = await endpoint(jobs, request, settings.origins)
             elif (
                 request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and request.headers.get("origin") not in settings.origins
@@ -1378,10 +1409,11 @@ def create_app(settings: Settings, store: Store):
             elif (
                 request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 and request.headers.get("content-type", "").split(";")[0].lower()
-                != "application/json"
+                != ("application/octet-stream" if binary_upload else "application/json")
             ):
                 response = error(
-                    request, "WEBUI_JSON_REQUIRED", "JSON を使用してください。", 415
+                    request, "BACKUP_MEDIA" if binary_upload else "WEBUI_JSON_REQUIRED",
+                    "暗号化ファイルを送信してください。" if binary_upload else "JSON を使用してください。", 415
                 )
             elif request.headers.get("x-alred-ui-contract", UI_CONTRACT) != UI_CONTRACT:
                 response = error(
@@ -1394,8 +1426,13 @@ def create_app(settings: Settings, store: Store):
                   not re.fullmatch(r'/api/v1/admin/backups/jobs/[a-f0-9]{32}(?:/cancel)?', request.url.path) and
                   backup_maintenance.active(store)):
                 response = error(request, 'WEBUI_BACKUP_MAINTENANCE', '整合バックアップの取得中です。更新を一時停止しています。バックアップ画面で進捗確認・中断ができます。', 503)
+            elif binary_upload:
+                # Recovery checks administrator + CSRF before streaming the bounded input.
+                response = await call_next(request)
             elif request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                exception_request = "/check-exceptions/" in request.url.path
                 limit = (
+                    1024 * 1024 if exception_request else
                     38 * 1024 * 1024
                     if re.fullmatch(r'/api/v1/projects/[^/]+/desired/[^/]+/(?:preview|candidates|adoption-candidates)', request.url.path)
                     else
@@ -1443,7 +1480,24 @@ def create_app(settings: Settings, store: Store):
                     )
                 else:
                     request._body = bytes(body)
-                    response = await call_next(request)
+                    if exception_request:
+                        from .large_files import strict_json
+                        try:
+                            strict_json(request._body)
+                        except (ValueError, RecursionError):
+                            response = error(request, "WEBUI_CHECK_EXCEPTION_INPUT", "重複のない JSON を指定してください。", 422)
+                        else:
+                            response = await call_next(request)
+                    elif re.match(r"^/api/v1/(?:projects/[^/]+/|admin/)?ai/", request.url.path):
+                        from .ai_disclosure import strict_json
+                        try:
+                            strict_json(request._body)
+                        except (ValueError, RecursionError):
+                            response = error(request, "AI_INVALID_INPUT", "JSON の形式を確認してください。", 422)
+                        else:
+                            response = await call_next(request)
+                    else:
+                        response = await call_next(request)
             else:
                 response = await call_next(request)
             response.headers.update(
@@ -1466,6 +1520,9 @@ def create_app(settings: Settings, store: Store):
                 )
             return response
         finally:
+            if request.scope["path"].startswith("/api/v1/"):
+                route = getattr(request.scope.get("route"), "path", None)
+                request_diagnostic(route, time.monotonic() - started)
             REQUEST_ID.reset(marker)
 
     def token(request):
@@ -1481,6 +1538,8 @@ def create_app(settings: Settings, store: Store):
                 "操作の検証に失敗しました。画面を再読み込みしてください。",
                 403,
             )
+        if "/ai/" in request.url.path:
+            request.state.ai_actor = result["user_id"]
         return result
 
     def peer(request):
@@ -1697,6 +1756,8 @@ def create_app(settings: Settings, store: Store):
         set_session(response, value)
         return response
 
+    from .exception_rules import routes as exception_routes
+    exception_routes(app, inventory, token, session, peer, management_reply)
     from .resource_allocation import register_routes as register_allocation_routes
     register_allocation_routes(app, inventory, jobs, token, session, peer, management_reply)
     from .vlan_policy import register_routes as register_vlan_policy_routes
@@ -1828,11 +1889,15 @@ def create_app(settings: Settings, store: Store):
         from .clab_servers import submit_probe
         return management_reply(submit_probe(jobs, token(request), body, peer(request)))
 
+    recovery_api.register(app,store,session,token,peer,management_reply,ManagementReply)
+    from . import environment_api
+    environment_api.register(app,settings,store,session,token,peer,management_reply,ManagementReply)
+
     @app.get('/api/v1/admin/backups',response_model=BackupListingReply,response_model_exclude_none=True)
-    def backup_listing(request: Request):
+    def backup_listing(request: Request, limit: int = Query(default=1000, ge=1, le=1000), offset: int = Query(default=0, ge=0), query: str = Query(default="", max_length=128), inspect: bool = False):
         session(request)
         from .backups import listing
-        return listing(store,token(request))
+        return listing(store,token(request),limit,offset,query,inspect)
 
     @app.post('/api/v1/admin/backups/policy', response_model=ManagementReply)
     def backup_policy(body: BackupPolicyBody, request: Request):
@@ -1964,6 +2029,9 @@ def create_app(settings: Settings, store: Store):
         session(request)
         from .execution_policy import update
         return management_reply(update(inventory, jobs, token(request), project_id, body, peer(request)))
+
+    from .waiting import register as register_waiting
+    register_waiting(app, store, token, session, peer, management_reply, match_revision, ManagementReply)
 
     @app.get("/api/v1/preferences", response_model=PreferencesReply, response_model_exclude_unset=True)
     def preferences_get(request: Request):
@@ -2177,6 +2245,22 @@ def create_app(settings: Settings, store: Store):
         session(request)
         from .device_saved_status import listing
         return listing(inventory, jobs, token(request), project_id, scope_id, hostnames)
+
+    @app.post("/api/v1/projects/{project_id}/config-search", response_model=ConfigSearchReply)
+    def saved_config_search(project_id: str, request: Request, body: ConfigSearchBody):
+        session(request)
+        from ..config_search import ConfigSearch
+        from .device_configs import search_configs
+        query = ConfigSearch(body.term, body.mode, body.case_sensitive)
+        return search_configs(inventory, jobs, token(request), project_id, body.scope_id, query)
+
+    @app.get("/api/v1/projects/{project_id}/config-checks", response_model=ConfigCheckReply, deprecated=True)
+    def saved_config_checks(project_id: str, request: Request, scope_id: str, check: Literal["stp"]):
+        session(request)
+        from ..config_search import ConfigSearch
+        from .device_configs import search_configs
+        result = search_configs(inventory, jobs, token(request), project_id, scope_id, ConfigSearch("spanning-tree"))
+        return {**result, "version": "stp-lines-1"}
 
     @app.get("/api/v1/projects/{project_id}/devices/{hostname}/config", response_model=ConfigView | ConfigUnavailable,
              responses={200: {"content": {"text/plain": {"schema": {"type": "string"}}}}})
@@ -2948,11 +3032,13 @@ def create_app(settings: Settings, store: Store):
         html = html.replace("</head>", style + "</head>").replace("</body>", script + "</body>")
         return HTMLResponse(html, headers={"X-Alred-Viewer-Downloads": str(allowed).lower()})
 
-    @app.get("/api/v1/projects/{project_id}/saved-results", response_model=SavedResultsReply)
-    def saved_result_list(project_id: str, request: Request, scope_id: str | None = None, before: int | None = Query(default=None, ge=1), query: str = Query(default="", max_length=256), profile: str = Query(default="", max_length=256), state: Literal["", "queued", "running", "cancel_requested", "cancelled", "failed", "succeeded", "unknown"] = "", input_source: Literal["", "device", "upload", "cli"] = "", since: str = Query(default="", max_length=64), until: str = Query(default="", max_length=64)): 
+    @app.get("/api/v1/projects/{project_id}/saved-results", response_model=SavedResultsReply, response_model_exclude_unset=True)
+    def saved_result_list(project_id: str, request: Request, scope_id: str | None = None, before: int | None = Query(default=None, ge=1), query: str = Query(default="", max_length=256), profile: str = Query(default="", max_length=256), state: Literal["", "queued", "running", "cancel_requested", "cancelled", "failed", "succeeded", "unknown"] = "", input_source: Literal["", "device", "upload", "cli"] = "", since: str = Query(default="", max_length=64), until: str = Query(default="", max_length=64), exception_targets: bool = False):
         session(request)
-        from .saved_results import SavedResults
-        return SavedResults(jobs, project_id, scope_id).listing(token(request), before, query=query, profile=profile, state=state, input_source=input_source, since=since, until=until)
+        from .saved_results import ScopedResults
+        reader = (check_exceptions.InspectionResults(jobs, project_id, scope_id, sensitive=True)
+                  if exception_targets else ScopedResults(jobs, project_id, scope_id))
+        return reader.listing(token(request), before, query=query, profile=profile, state=state, input_source=input_source, since=since, until=until)
 
     @app.post("/api/v1/projects/{project_id}/cli-result-preview", response_model=CLIHealthPreviewReply, response_model_exclude_unset=True)
     @app.post("/api/v1/projects/{project_id}/cli-result-jobs", status_code=202, response_model=JobReply)
@@ -3126,15 +3212,57 @@ def create_app(settings: Settings, store: Store):
     @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts", response_model=ArtifactSummary, response_model_exclude_unset=True)
     def saved_result_summary(project_id: str, ident: str, request: Request, scope_id: str | None = None):
         session(request)
-        from .saved_results import SavedResults
-        return SavedResults(jobs, project_id, scope_id).summary(token(request), ident)
+        from .saved_results import ScopedResults
+        return ScopedResults(jobs, project_id, scope_id).summary(token(request), ident)
+
+    @app.post("/api/v1/projects/{project_id}/check-exceptions/test", response_model=ExampleReply)
+    def exception_test(project_id: str, request: Request, body: Examples):
+        session(request)
+        return check_exceptions.test_examples(jobs, token(request), project_id, body)
+
+    @app.post("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts/{artifact_id}/check-exceptions/preview",
+              response_model=check_exceptions.PreviewReply)
+    def exception_preview(project_id: str, ident: str, artifact_id: str, request: Request, body: ExceptionPreview):
+        session(request)
+        return check_exceptions.preview(inventory, token(request), project_id, ident, artifact_id, body)
+
+    @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts/{artifact_id}/findings")
+    def checklist_findings(
+        project_id: str, ident: str, artifact_id: str, request: Request,
+        generation: str = Query(pattern=r"^[a-f0-9]{64}$"),
+        scope_id: str | None = None,
+        position: int | None = Query(None, ge=0, lt=50000),
+        triage: bool = False,
+    ) -> dict:
+        session(request)
+        from .saved_results import ScopedResults
+        from .checklist_findings import findings
+        return findings(ScopedResults(jobs, project_id, scope_id), token(request), ident,
+                        artifact_id, generation, position, triage)
+
+    @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts/{artifact_id}/insights")
+    def saved_insights(
+        project_id: str, ident: str, artifact_id: str, request: Request,
+        scope_id: str | None = None,
+        metric: Literal["percent", "mbps", "cpu", "memory", "errors", "health"] = "percent",
+        direction: Literal["peak", "input", "output"] = "peak",
+        comparison: Literal["ge", "le"] = "ge",
+        threshold: float | None = Query(None, ge=0, allow_inf_nan=False),
+        top: int = Query(10, ge=1, le=100),
+    ) -> dict:
+        session(request)
+        from .saved_results import ScopedResults
+        from .saved_insights import insights
+        return insights(ScopedResults(jobs, project_id, scope_id), token(request), ident,
+                        artifact_id, metric=metric, direction=direction, comparison=comparison,
+                        threshold=threshold, top=top)
 
     @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts/{artifact_id}/report/{format}", response_model=ReportDownloadInfo, response_model_exclude_unset=True, responses=REPORT_RESPONSES)
     def saved_report(project_id: str, ident: str, artifact_id: str, format: str, request: Request, scope_id: str | None = None, info: bool = False):
         session(request)
-        from .saved_results import SavedResults
+        from .saved_results import ScopedResults
         from .saved_reports import report
-        return report(SavedResults(jobs, project_id, scope_id), token(request), ident, artifact_id, format, info=info)
+        return report(ScopedResults(jobs, project_id, scope_id), token(request), ident, artifact_id, format, info=info)
 
     @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/download", response_model=DownloadInfo, response_model_exclude_unset=True, responses=BINARY_RESPONSES)
     def saved_result_download(project_id: str, ident: str, request: Request, scope_id: str | None = None, info: bool = False):
@@ -3146,10 +3274,10 @@ def create_app(settings: Settings, store: Store):
 
     @app.get("/api/v1/projects/{project_id}/saved-results/{ident}/artifacts/{artifact_id}", response_model=ArtifactReply, response_model_exclude_unset=True,
              responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
-    def saved_result_artifact(project_id: str, ident: str, artifact_id: str, request: Request, scope_id: str | None = None, table: bool = False, info: bool = False, text: bool = False, page: int = Query(default=0, ge=0, le=10000000), query: str = Query(default="", max_length=200), offset: int = Query(default=0, ge=0), host: str = Query(default="", max_length=256), profile: str = Query(default="", max_length=256), status: str = Query(default="", max_length=64), evidence_check: int | None = Query(default=None, ge=0), evidence_source: int | None = Query(default=None, ge=0, le=63), vni_resources: bool = False, vni_resource: int | None = Query(default=None, ge=0, le=10000000), vni_canonical: bool = False):
+    def saved_result_artifact(project_id: str, ident: str, artifact_id: str, request: Request, scope_id: str | None = None, table: bool = False, info: bool = False, text: bool = False, page: int = Query(default=0, ge=0, le=10000000), query: str = Query(default="", max_length=200), offset: int = Query(default=0, ge=0), host: str = Query(default="", max_length=256), profile: str = Query(default="", max_length=256), status: str = Query(default="", max_length=64), evidence_check: int | None = Query(default=None, ge=0), evidence_source: int | None = Query(default=None, ge=0, le=63), vni_resources: bool = False, vni_resource: int | None = Query(default=None, ge=0, le=10000000), vni_canonical: bool = False, generation: str | None = Query(None, pattern=r"^[a-f0-9]{64}$")):
         session(request)
-        from .saved_results import SavedResults
-        reader = SavedResults(jobs, project_id, scope_id)
+        from .saved_results import ScopedResults
+        reader = ScopedResults(jobs, project_id, scope_id)
         if vni_canonical and vni_resource is None:
             raise WebUIError("WEBUI_ARTIFACT_VIEW", "Canonical 詳細は VNI resource の機器別詳細で選択してください。", 422)
         if vni_resources or vni_resource is not None:
@@ -3163,8 +3291,8 @@ def create_app(settings: Settings, store: Store):
             reader.require_raw(token(request), ident)
             from .check_evidence import sources, body as evidence_body
             if evidence_source is not None:
-                return evidence_body(reader, token(request), ident, artifact_id, evidence_check, evidence_source, offset)
-            return sources(reader, token(request), ident, artifact_id, evidence_check)
+                return evidence_body(reader, token(request), ident, artifact_id, evidence_check, evidence_source, offset, generation)
+            return sources(reader, token(request), ident, artifact_id, evidence_check, generation)
         if table:
             return reader.table(token(request), ident, artifact_id, page=page, query=query, host=host, profile=profile, status=status)
         reader.require_raw(token(request), ident)
@@ -3426,6 +3554,10 @@ def create_app(settings: Settings, store: Store):
     def plan_inventory(project_id: str, body: InventoryPlanBody, request: Request):
         return inventory_change(project_id, "plan", body, request)
 
+    @app.post("/api/v1/projects/{project_id}/host-plan", response_model=ManagementReply)
+    def plan_host(project_id: str, body: HostPlanBody, request: Request):
+        return inventory_change(project_id, "host-plan", body, request)
+
     @app.post("/api/v1/projects/{project_id}/publish", response_model=ManagementReply)
     def publish_inventory(
         project_id: str, body: InventoryPublishBody, request: Request
@@ -3512,6 +3644,13 @@ def create_app(settings: Settings, store: Store):
             "runtime_kind": "binary" if getattr(sys, "frozen", False) else "source",
         }
 
+    from .activity import install as install_activity
+    install_activity(app, jobs, session)
+    from .ai_api import install as install_ai
+    install_ai(app, jobs, session)
+    from .ai_management import install as install_ai_management
+    install_ai_management(app, jobs, session, peer, set_session)
+
     @app.get("/api/v1/openapi.json")
     def openapi(request: Request):
         session(request)
@@ -3541,6 +3680,7 @@ def create_app(settings: Settings, store: Store):
                     "/api/v1/iam/scopes/{scope_id}/members",
                     "/api/v1/iam/scopes/{scope_id}/policy",
                     "/api/v1/preferences",
+                    "/api/v1/waiting", "/api/v1/admin/waiting", "/api/v1/admin/waiting/remove",
                     "/api/v1/admin/display-settings",
                     "/api/v1/admin/syslog",
                     "/api/v1/admin/audit/settings",
@@ -3555,6 +3695,7 @@ def create_app(settings: Settings, store: Store):
                             "publish",
                             "sync",
                             "reference-plan",
+                            "host-plan",
                             "initialize",
                             "link-identity",
                         )

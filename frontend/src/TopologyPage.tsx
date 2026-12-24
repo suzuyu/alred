@@ -1,3 +1,4 @@
+import { hasPublishedResult } from "./jobKinds";
 import { ResourceAllocation } from "./ResourceAllocation";
 import { logicalFilter } from "./logicalGraph";
 import { TopologyDeviceDetails } from "./TopologyDeviceDetails";
@@ -75,6 +76,9 @@ export function TopologyPage({
     [saved, setSaved] = useState<any[]>([]);
   const [hosts, setHosts] = useState<any[]>([]),
     [targets, setTargets] = useState<string[]>([]);
+  const [issues, setIssues] = useState<Record<string, string>>({});
+  const [includeUnassigned, setIncludeUnassigned] = useState(true);
+  const unresolved = targets.filter((host) => Object.hasOwn(issues, host));
   const [fabrics, setFabrics] = useState<any[]>([]),
     [selectedFabrics, setSelectedFabrics] = useState<string[]>([]);
   const [direction, setDirection] = useState("TD"),
@@ -88,6 +92,9 @@ export function TopologyPage({
     [busy, setBusy] = useState(false);
   const [showCli, setShowCli] = useState(false),
     [showSources, setShowSources] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [initialFailure, setInitialFailure] = useState("");
+  const [emptyMessage, setEmptyMessage] = useState("");
   const [generations, setGenerations] = useState<any[]>([]),
     [historyCursor, setHistoryCursor] = useState<number | null>(null),
     [historyChoice, setHistoryChoice] = useState("");
@@ -113,6 +120,16 @@ export function TopologyPage({
     setCableFile("");
     setCableLoading(false);
     cableDraft.current = null;
+    setInitialFailure("");
+    setEmptyMessage("");
+    setHistoryCursor(null);
+    setHosts([]);
+    setIssues({});
+    setIncludeUnassigned(true);
+    setTargets([]);
+    setFabrics([]);
+    setSelectedFabrics([]);
+    setSaved([]);
     setGenerations([]);
     setHistoryChoice("");
     setPreview(null);
@@ -127,40 +144,55 @@ export function TopologyPage({
     setError("");
     if (!project) return;
     setBusy(true);
+    // Only the inventory is required to prepare a fresh catalog snapshot.
+    const optional = async (path: string, label: string) => {
+      try {
+        return await request(path);
+      } catch (e) {
+        if (active) {
+          const message = label + "を取得できませんでした。" + (e as Error).message;
+          setInitialFailure((old) => [old, message].filter(Boolean).join(" "));
+        }
+        return null;
+      }
+    };
     void Promise.all([
       request(`${base}/inventory?scope_id=${encodeURIComponent(scope)}`),
-      request(
+      optional(
         `${base}/saved-results?scope_id=${encodeURIComponent(scope)}&state=succeeded`,
+        "収集結果の候補",
       ),
-      request(`${base}/topology-view?scope_id=${encodeURIComponent(scope)}`),
-      request(
+      optional(
+        `${base}/topology-view?scope_id=${encodeURIComponent(scope)}`,
+        "保存済み構成図",
+      ),
+      optional(
         `jobs?project_id=${encodeURIComponent(project)}&scope_id=${encodeURIComponent(scope)}&kind=topology-generate`,
+        "構成図の履歴",
       ),
-      request(
+      optional(
         `jobs?project_id=${encodeURIComponent(project)}&kind=evidence-import`,
+        "受領済み Package の候補",
       ),
     ])
       .then(async ([inv, history, view, generated, imported]) => {
         if (active) {
-          setImportCursor(imported.next_before);
-          setImports(
-            imported.items.filter(
-              (v: any) => v.state === "succeeded" && !v.result?.purge,
-            ),
-          );
+          setImportCursor(imported?.next_before ?? null);
+          setImports((imported?.items ?? []).filter(hasPublishedResult));
           setHosts(inv.rows);
+          setIssues(inv.identity_issues ?? {});
           setTargets(inv.rows.map((r: any) => r.hostname));
           setFabrics(inv.fabrics);
           setSelectedFabrics(inv.fabrics.map((f: any) => f.id));
           setSaved(
-            history.items.filter(
+            (history?.items ?? []).filter(
               (s: any) => s.input_source === "device" && s.available,
             ),
           );
-          setGenerations(generated.items);
-          setHistoryCursor(generated.next_before);
+          setGenerations(generated?.items ?? []);
+          setHistoryCursor(generated?.next_before ?? null);
           setViewFabrics(inv.fabrics.map((f: any) => f.id));
-          if (view.id) {
+          if (view?.id) {
             const value = view.can_full
               ? await request(`jobs/${view.id}/artifacts`)
               : view;
@@ -195,12 +227,12 @@ export function TopologyPage({
                 );
             }
           } else {
-            setError(view.message);
+            setEmptyMessage(view?.message ?? "");
           }
         }
       })
       .catch((e) => {
-        if (active) setError(e.message);
+        if (active) setInitialFailure(e.message);
       })
       .finally(() => {
         if (active) setBusy(false);
@@ -208,21 +240,23 @@ export function TopologyPage({
     return () => {
       active = false;
     };
-  }, [project, scope, documents]);
+  }, [project, scope, documents, reload]);
   function change() {
     setPreview(null);
     setShowCli(false);
   }
-  function selectFabrics(ids: string[]) {
+  function selectFabrics(ids: string[], unassigned = includeUnassigned) {
     setSelectedFabrics(ids);
+    setIncludeUnassigned(unassigned);
     setTargets(
       hosts
-        .filter((h) => h.fabric_ids.some((id: string) => ids.includes(id)))
+        .filter((h) => h.fabric_ids.length === 0 ? unassigned :
+          h.fabric_ids.some((id: string) => ids.includes(id)))
         .map((h) => h.hostname),
     );
     change();
   }
-  const visibleHosts = hosts.filter((h) =>
+  const visibleHosts = hosts.filter((h) => h.fabric_ids.length === 0 ? includeUnassigned :
     h.fabric_ids.some((id: string) => selectedFabrics.includes(id)),
   );
   async function moreImports() {
@@ -233,9 +267,7 @@ export function TopologyPage({
       );
       setImports((old) => [
         ...old,
-        ...data.items.filter(
-          (v: any) => v.state === "succeeded" && !v.result?.purge,
-        ),
+        ...data.items.filter(hasPublishedResult),
       ]);
       setImportCursor(data.next_before);
     } catch (e) {
@@ -445,7 +477,7 @@ export function TopologyPage({
       >
         <FormSelectOption value="" label="生成結果を選択してください" />
         {generations
-          .filter((v) => v.state === "succeeded" && !v.result?.purge)
+          .filter(hasPublishedResult)
           .map((v) => (
             <FormSelectOption
               key={v.id}
@@ -569,10 +601,29 @@ export function TopologyPage({
             ? "保存済み Config と希望状態を照合します。構成資料の生成は不要です。"
             : allocationTab
             ? "割当台帳と機器別の最新保存済み Config を表示します。構成資料の生成は不要です。機器への接続は行いません。"
-            : "最新の成功した生成結果を表示します。更新は入力・生成（構成図では一括更新）から行います。機器への接続は行いません。"}
+            : "利用可能な最新の成功結果を表示します。更新は入力・生成（構成図では一括更新）から行います。機器への接続は行いません。"}
         </p>
         {!project && (
           <Alert isInline variant="info" title="Project を選択してください。" />
+        )}
+        {initialFailure && !job && !preview && (
+          <Alert
+            isInline
+            variant={hosts.length ? "warning" : "danger"}
+            title={initialFailure}
+          >
+            {hosts.length > 0 && <p>最新の保存済みデータから再生成できます。</p>}
+            <Button
+              variant="link"
+              isDisabled={busy}
+              onClick={() => setReload((n) => n + 1)}
+            >
+              入力と履歴を再読み込み
+            </Button>
+          </Alert>
+        )}
+        {emptyMessage && !job && !preview && !result && !allocationTab && (
+          <Alert isInline variant="info" title={emptyMessage} />
         )}
         {result?.view_only && (
           <Alert
@@ -873,16 +924,27 @@ export function TopologyPage({
                 </>
               )}
               <h2>対象機器</h2>
+              {unresolved.length > 0 && (
+                <Alert isInline variant="warning" title={`機器 ID 未確定の対象が ${unresolved.length} 台あります。`}>
+                  <p>「IAM と管理」→「機器台帳」で該当行を編集し、公開後に再収集してください。今回の対象から外すと、その機器を含まない範囲で生成します。</p>
+                  <ul>{unresolved.slice(0, 10).map((host) =>
+                    <li key={host}>{host}　{issues[host]}</li>)}</ul>
+                  <Button variant="link" onClick={() => {
+                    setTargets(targets.filter((host) => !Object.hasOwn(issues, host)));
+                    change();
+                  }}>未確定の機器を対象から外す</Button>
+                </Alert>
+              )}
               <details>
                 <summary>描画対象 Fabric（複数選択）</summary>
                 <p>
-                  Fabric を選び直すと、その Fabric
-                  の全機器が対象になります。下の機器一覧で個別に除外できます。
+                  条件を変更すると、条件に合う全機器が再選択されます。下の機器一覧で個別に除外できます。
                 </p>
                 <Checkbox
                   id="topology-all-fabrics"
                   label="範囲内のすべての Fabric"
-                  isChecked={selectedFabrics.length === fabrics.length}
+                  isDisabled={!fabrics.length}
+                  isChecked={fabrics.length > 0 && selectedFabrics.length === fabrics.length}
                   onChange={(_, checked) =>
                     selectFabrics(checked ? fabrics.map((f) => f.id) : [])
                   }
@@ -902,6 +964,11 @@ export function TopologyPage({
                     }
                   />
                 ))}
+                {hosts.some((h) => !h.fabric_ids.length) && (
+                  <Checkbox id="topology-unassigned" label="Fabric 未所属の機器を含める"
+                    isChecked={includeUnassigned}
+                    onChange={(_, checked) => selectFabrics(selectedFabrics, checked)} />
+                )}
               </details>
               <p>
                 選択: {targets.length} 台 / Fabric: {selectedFabrics.length} 件
@@ -919,7 +986,8 @@ export function TopologyPage({
                 <Checkbox
                   key={h.hostname}
                   id={`topology-host-${h.hostname}`}
-                  label={h.hostname}
+                  label={h.hostname + (h.fabric_ids.length ? "" : "（Fabric 未所属）") +
+                    (Object.hasOwn(issues, h.hostname) ? "（機器 ID 未確定）" : "")}
                   isChecked={targets.includes(h.hostname)}
                   onChange={(_, v) => {
                     setTargets(
@@ -934,7 +1002,7 @@ export function TopologyPage({
             </fieldset>
             <Button
               onClick={() => void prepare()}
-              isDisabled={busy || !targets.length}
+              isDisabled={busy || !targets.length || unresolved.length > 0}
             >
               入力と対象を確認
             </Button>

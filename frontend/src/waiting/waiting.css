@@ -1,0 +1,89 @@
+.waiting-slot,
+.waiting-fields {
+  margin-block: 1rem;
+  min-width: 0;
+  width: 100%;
+}
+.waiting-slot {
+  max-width: 58rem;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.waiting-open,
+.waiting-city {
+  display: block;
+  width: 100%;
+  border: 0;
+  padding: 0;
+  border-radius: 0.65rem;
+  overflow: hidden;
+}
+.waiting-city {
+  height: clamp(154px, 18vw, 202px);
+  image-rendering: pixelated;
+}
+.waiting-open {
+  cursor: pointer;
+  background: transparent;
+}
+.waiting-actions {
+  display: flex;
+  gap: 0.65rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-block: 0.5rem;
+}
+.waiting-actions strong {
+  margin-right: auto;
+}
+.waiting-game {
+  border: 1px solid var(--pf-t--global--border--color--default, #aaa);
+  border-radius: 0.65rem;
+  overflow: hidden;
+}
+.waiting-dialog {
+  inset: 0;
+  margin: auto;
+  padding: 0 1.5rem;
+  border: 0;
+  color: inherit;
+  background: var(--pf-t--global--background--color--primary--default, Canvas);
+  width: min(38rem, 96vw);
+  max-height: 88dvh;
+  overflow: auto;
+  border-radius: 1rem;
+}
+.waiting-dialog::backdrop {
+  background: rgb(0 0 0/0.48);
+}
+.waiting-fields {
+  max-width: 46rem;
+  overflow-wrap: anywhere;
+}
+.waiting-fields summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.waiting-fields > * + * {
+  margin-top: 0.85rem;
+}
+.waiting-fields > label {
+  display: block;
+}
+.waiting-fields select,
+.waiting-fields input:not([type="checkbox"]) {
+  display: block;
+  background: var(--pf-t--global--background--color--primary--default, Canvas);
+  color: inherit;
+  border: 1px solid var(--pf-t--global--border--color--default, #888);
+  width: 100%;
+  padding: 0.45rem;
+  border-radius: 0.4rem;
+  margin-top: 0.25rem;
+}
+.waiting-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr));
+  gap: 0.7rem;
+  margin-block: 0.75rem;
+}

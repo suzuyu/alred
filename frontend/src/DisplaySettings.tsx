@@ -1,3 +1,4 @@
+import { WaitingAdmin } from "./waiting/Settings";
 import React, { useEffect, useState, useRef } from "react";
 import {
   Alert,
@@ -348,6 +349,7 @@ export function DisplaySettings({
         >
           再認証して保存
         </Button>
+        <WaitingAdmin />
       </CardBody>
     </Card>
   );

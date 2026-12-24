@@ -2,7 +2,6 @@
 
 import os
 import shlex
-from pathlib import Path
 import tempfile
 import time
 from urllib.parse import quote
@@ -14,8 +13,11 @@ from .artifact_views import verified, authorize
 from .audit_usage import require_capacity
 from .config import WebUIError, private_directory
 from .download_policy import read as download_policy
+from .storage_error import timed_stage
 from ..report_export import write_report
 from ..collection_catalog import CatalogError
+
+MEMORY_LIMIT = 256 * 1024
 
 
 def report(reader, token, ident, artifact, format, *, info=False):
@@ -57,17 +59,11 @@ def report(reader, token, ident, artifact, format, *, info=False):
         )
     directory = reader.store.state / "saved-report-staging"
     private_directory(directory)
-    temporary = tempfile.TemporaryDirectory(prefix="report-", dir=directory)
-    output = Path(temporary.name) / filename
-    size, budget, last = 0, 0, time.monotonic()
+    budget, last = 0, time.monotonic()
+    target = tempfile.SpooledTemporaryFile(max_size=MEMORY_LIMIT, dir=directory)
     try:
         require_capacity(reader.store, additional_bytes=1024**2)
-        with (
-            output.open("xb") as target,
-            verified(reader, token, ident, source, entry) as stream,
-        ):
-            os.chmod(output, 0o600)
-
+        with verified(reader, token, ident, source, entry) as stream:
             def check(chunk_size):
                 nonlocal budget, last
                 if chunk_size > budget:
@@ -81,44 +77,54 @@ def report(reader, token, ident, artifact, format, *, info=False):
                     last = time.monotonic()
                 budget -= chunk_size
 
-            result = write_report(
-                stream,
-                target,
-                input_format="csv"
-                if source.suffix.lower() == ".csv"
-                else "health-result",
-                format=format,
-                max_bytes=limit,
-                check=check,
-            )
-            size = result["size"]
-            target.flush()
-            os.fsync(target.fileno())
+                # A single encoded row can exceed the in-memory budget.
+                offset = target.tell()
+                if offset <= MEMORY_LIMIT < offset + chunk_size:
+                    target.rollover()
+
+            with timed_stage("report_write"):
+                result = write_report(
+                    stream,
+                    target,
+                    input_format="csv"
+                    if source.suffix.lower() == ".csv"
+                    else "health-result",
+                    format=format,
+                    max_bytes=limit,
+                    check=check,
+                )
+                size = result["size"]
+                if size > MEMORY_LIMIT:
+                    target.flush()
+                    os.fsync(target.fileno())
+                target.seek(0)
         authorize(reader, token, ident)
-        with reader.store.transaction() as db:
+        with reader.store.transaction("report_audit") as db:
             actor, _ = reader.access(db, token, ident)
             reader.store.audit(
                 db, actor["user_id"], "collection.report.generated", "success", ident
             )
+        return _response(reader, token, ident, target, size, format, filename)
     except CatalogError as exc:
-        temporary.cleanup()
+        target.close()
         raise WebUIError(
             "WEBUI_ARTIFACT_VIEW",
             str(exc),
             413 if exc.code.endswith("LIMIT") else 422,
         ) from exc
     except BaseException:
-        temporary.cleanup()
+        target.close()
         raise
 
+
+def _response(reader, token, ident, target, size, format, filename):
     def chunks():
         try:
-            with output.open("rb") as stream:
-                while chunk := stream.read(1024**2):
-                    authorize(reader, token, ident)
-                    yield chunk
+            while chunk := target.read(1024**2):
+                authorize(reader, token, ident)
+                yield chunk
         finally:
-            temporary.cleanup()
+            target.close()
 
     return StreamingResponse(
         chunks(),
@@ -132,5 +138,5 @@ def report(reader, token, ident, artifact, format, *, info=False):
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
         },
-        background=BackgroundTask(temporary.cleanup),
+        background=BackgroundTask(target.close),
     )

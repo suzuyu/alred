@@ -32,11 +32,16 @@ def invalid(message):
     raise WebUIError('WEBUI_ARTIFACT_VIEW', message, 422)
 
 
+def _access_scope(jobs):
+    # Session-backed readers can update activity. Only opt in for read-only ACLs.
+    return getattr(jobs, "artifact_access", jobs.store.transaction)()
+
+
 def resolve(jobs, token, ident, artifact_id=None):
     from .temporary_analysis import require_data
     from .jobs import has_published_result
     from .offline_analysis import KINDS
-    with jobs.store.transaction() as db:
+    with _access_scope(jobs) as db:
         actor, row = jobs.access(db, token, ident)
         from .reference_access import CURRENT
         current = CURRENT.get()
@@ -58,8 +63,18 @@ def resolve(jobs, token, ident, artifact_id=None):
         raw = stream.read(size + 1)
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != result['artifacts_sha256']:
             fail()
-        manifest = json.loads(raw)
-    entry = next((f for f in manifest['files'] if (f['id'] == artifact_id if artifact_id is not None else f['path'] == manifest['result_path'])), None)
+        from .large_files import strict_json
+        try:
+            manifest = strict_json(raw)
+        except (ValueError, RecursionError):
+            fail()
+    # The parent batch index is verified internally but never offered by ID.
+    project_manifest = getattr(jobs, 'project_manifest', None)
+    original = manifest
+    if project_manifest:
+        manifest = project_manifest(ident, manifest)
+    entries = original['files'] if artifact_id is None else manifest['files']
+    entry = next((f for f in entries if (f['id'] == artifact_id if artifact_id is not None else f['path'] == manifest['result_path'])), None)
     if not entry:
         raise WebUIError('WEBUI_JOB_NOT_FOUND', '対象の成果物がありません。', 404)
     relative = Path(entry['path'])
@@ -73,7 +88,7 @@ def resolve(jobs, token, ident, artifact_id=None):
 def authorize(jobs, token, ident):
     from .jobs import has_published_result
     from .temporary_analysis import require_data
-    with jobs.store.transaction() as db:
+    with _access_scope(jobs) as db:
         _, row = jobs.access(db, token, ident)
         from .reference_access import CURRENT
         current = CURRENT.get()
@@ -85,7 +100,7 @@ def authorize(jobs, token, ident):
 
 
 @contextmanager
-def verified(jobs, token, ident, path, entry):
+def verified(jobs, token, ident, path, entry, *, audit_deadline=None):
     with opened(path) as stream:
         signature = lambda: (lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))(os.fstat(stream.fileno()))
         original = signature()
@@ -103,7 +118,8 @@ def verified(jobs, token, ident, path, entry):
         if signature() != original:
             fail()
         authorize(jobs, token, ident)
-    with jobs.store.transaction() as db:
+    audit = jobs.store.transaction() if audit_deadline is None else jobs.mcp_audit(audit_deadline)
+    with audit as db:
         actor, _ = jobs.access(db, token, ident)
         jobs.store.audit(db, actor['user_id'], 'job.artifact.read', 'success', ident)
 
@@ -120,7 +136,7 @@ def compact_row(cells):
     return result, clipped
 
 
-def select_rows(rows, columns, page, query, checklist_filters=None):
+def select_rows(rows, columns, page, query, checklist_filters=None, positions=None):
     total, matched, result, clipped = 0, 0, [], False
     indices = []
     needle = query.casefold()
@@ -134,6 +150,8 @@ def select_rows(rows, columns, page, query, checklist_filters=None):
             hosts.add(host)
             profiles.setdefault(profile, Counter())[status] += 1
             statuses[status] += 1
+            if positions is not None and total - 1 not in positions:
+                continue
             if any(wanted and wanted != actual for wanted, actual in zip(checklist_filters, (host, profile, status))):
                 continue
         if needle and not any(needle in str(cell).casefold() for cell in row):
@@ -186,9 +204,16 @@ def column_table(rows, columns, page, query, column, value, sort_column, descend
                 db.execute('INSERT INTO rows VALUES (?,?,?,?)',
                            (total, row[sort_column] if sort_column is not None else '', json.dumps(cells), clipped))
                 matched += 1
-            order = ('sort_key COLLATE natural_order ' + ('DESC' if descending else 'ASC') + ', ordinal') if sort_column is not None else 'ordinal'
+            if sort_column is None:
+                select_rows = 'SELECT cells, clipped FROM rows ORDER BY ordinal LIMIT ? OFFSET ?'
+            elif descending:
+                select_rows = ('SELECT cells, clipped FROM rows '
+                               'ORDER BY sort_key COLLATE natural_order DESC, ordinal LIMIT ? OFFSET ?')
+            else:
+                select_rows = ('SELECT cells, clipped FROM rows '
+                               'ORDER BY sort_key COLLATE natural_order ASC, ordinal LIMIT ? OFFSET ?')
             require_capacity(None, path=Path(folder), additional_bytes=2 * (Path(folder) / 'rows.sqlite').stat().st_size + 16 * 1024**2)
-            selected = db.execute('SELECT cells, clipped FROM rows ORDER BY ' + order + ' LIMIT ? OFFSET ?', (PAGE_ROWS, page * PAGE_ROWS)).fetchall()
+            selected = db.execute(select_rows, (PAGE_ROWS, page * PAGE_ROWS)).fetchall()
     headers, clipped = compact_row(columns)
     return dict(columns=headers, rows=[json.loads(r[0]) for r in selected], total=total,
                 matched=matched, page=page, page_size=PAGE_ROWS,
@@ -225,10 +250,15 @@ def table_view(jobs, token, ident, artifact_id, page=0, query='', host='', profi
                 finally:
                     text.detach()
             elif entry['path'] in [manifest['result_path'], *[r.get('result_path') for r in manifest.get('fabric_results', [])]] and path.name == 'health-result.json':
+                positions = None
+                if status.startswith('op.'):
+                    from .exception_application import filter_positions
+                    positions = filter_positions(jobs, token, ident, entry, status[3:])
+                    status = ''
                 rows = checks(stream, include_evidence=True)
                 if transform:
                     rows = ([transform(v) for v in row] for row in rows)
-                table = select_rows(rows, ['ホスト', 'Profile', 'チェック', '結果', '詳細', '根拠'], page, query, (host, profile, status))
+                table = select_rows(rows, ['ホスト', 'Profile', 'チェック', '結果', '詳細', '根拠'], page, query, (host, profile, status), positions)
             else:
                 invalid('表表示は正常性確認の結果 JSON と CSV に対応しています。')
     except (UnicodeError, csv.Error, ijson.JSONError, CatalogError) as exc:

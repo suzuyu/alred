@@ -73,6 +73,7 @@ class BackupPlanReply(Reply):
     observations: list[dict[str,Any]]
     executed: Literal[False]
     destination_revision: int = Field(ge=1)
+    blocker: Literal["lock","hold","both"] | None = None
 
 
 class BackupReceiptReply(Reply):
@@ -88,13 +89,20 @@ class BackupReceiptReply(Reply):
     format: str | None = None
     verified_files: bool | None = None
     activated: Literal[False] | None = None
-    error: str | None = None
+    error: str | None = Field(default=None,pattern=r'^[A-Z0-9_]{1,80}$')
+    blocker: Literal["lock","hold","both"] | None = None
+    options: BackupOptionsReply | None = None
+    planned_at: float | None = Field(default=None,allow_inf_nan=False)
+    product_version: str | None = Field(default=None,pattern=r'^[a-zA-Z0-9.+-]{1,64}$')
+    availability: Literal["matched","unchecked","invalid","unavailable","missing","changed"] | None = None
 
 
 class BackupListingReply(Reply):
     policy: BackupPolicyReply
     items: list[BackupReceiptReply]
     all_projects: Literal[True]
+    total: int
+    offset: int
 
 
 class BackupCancelReply(Reply):

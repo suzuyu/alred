@@ -28,7 +28,7 @@ def test_wrong_release_binary_rejected(inventory):
         sbom["verify"](*inventory, doc)
 
 
-def test_runtime_notice_review_covers_packaged_and_statically_linked_versions():
+def test_runtime_notice_review_covers_packaged_and_linked_versions():
     components = [
         {"bom-ref": "python:cryptography", "version": "51.0.1"},
         {
@@ -38,9 +38,11 @@ def test_runtime_notice_review_covers_packaged_and_statically_linked_versions():
             ],
         },
     ]
-    text = "Component: python:cryptography 51.0.1\nComponent: embedded:openssl 4.1.1"
+    text = (
+        "Component: python:cryptography 51.0.1\nComponent: cryptography:openssl 4.1.1"
+    )
     sbom["verify_runtime_notices"](components, text)
-    with pytest.raises(ValueError, match="embedded:openssl"):
+    with pytest.raises(ValueError, match="cryptography:openssl"):
         sbom["verify_runtime_notices"](components, text.replace("4.1.1", "4.0.0"))
     with pytest.raises(ValueError, match="python:cryptography"):
         sbom["verify_runtime_notices"](components[1:], text)
@@ -110,6 +112,25 @@ def test_public_package_description_matches_cli():
     assert build_parser().description == project["description"]
 
 
+def test_staged_manuals_match_project_version(tmp_path):
+    import hashlib
+    import json
+
+    source = tmp_path / "source"
+    stage["stage"](ROOT, source)
+    project = tomllib.loads((source / "pyproject.toml").read_text())["project"]
+    packages = tomllib.loads((source / "uv.lock").read_text())["package"]
+    assert [p["version"] for p in packages if p["name"] == project["name"]] == [
+        project["version"]
+    ]
+    webui = source / "alred/webui"
+    for name in ("ai-manual", "help-reader"):
+        data = (webui / "data" / f"{name}.json").read_bytes()
+        assert json.loads(data)["version"] == project["version"], name
+        digest = runpy.run_path(str(webui / f"{name.replace('-', '_')}_hash.py"))
+        assert hashlib.sha256(data).hexdigest() == digest["DIGEST"], name
+
+
 def test_public_build_guide_uses_only_staged_inputs(tmp_path):
     import re
 
@@ -122,6 +143,33 @@ def test_public_build_guide_uses_only_staged_inputs(tmp_path):
     assert guide.index("npm run build") < guide.index(" -m PyInstaller ")
     for name in re.findall(r"(?<![\w-])(?:scripts|packaging|docs)/[\w./-]+", guide):
         assert (source / name).is_file(), name
+
+
+def test_standard_builder_matches_locked_sources_and_notices():
+    import re
+
+    linux = ROOT / "packaging/linux"
+    builder = (linux / "Dockerfile.glibc217").read_text()
+    notices = (linux / "RUNTIME_NOTICES.txt").read_text()
+    native = (linux / "NATIVE_LICENSES.txt").read_text()
+    packages = tomllib.loads((ROOT / "uv.lock").read_text())["package"]
+    # uv.lock also includes a different cffi release for CPython 3.15+.
+    for name, version in (("cryptography", "51.0.1"), ("cffi", "2.0.0")):
+        [package] = [
+            pkg for pkg in packages if pkg["name"] == name and pkg["version"] == version
+        ]
+        assert package["sdist"]["url"] in builder
+        assert package["sdist"]["hash"].removeprefix("sha256:") in builder
+        assert f"Component: python:{name} {package['version']}\n" in notices
+    assert f"Component: cryptography:openssl {sbom['STANDARD_OPENSSL']}\n" in notices
+    patches = re.findall(
+        r"https://github.com/openssl/openssl/commit/[a-f0-9]{40}", builder
+    )
+    assert len(set(patches)) == 2
+    assert all(url in notices for url in patches)
+    assert f"libffi-{sbom['STANDARD_FFI']}.tar.gz" in native
+    [digest] = re.findall(r"([a-f0-9]{64})  /tmp/ffi.tar.gz", builder)
+    assert digest in native
 
 
 def test_staged_public_documents_link_only_to_available_files(tmp_path):
@@ -200,20 +248,37 @@ def test_incomplete_build_evidence_cannot_validate_its_own_sbom(inventory):
         sbom["verify"](*inventory, doc)
 
 
-@pytest.mark.parametrize("missing", [None, "libssl", "libcrypto", "libexpat", "_rust"])
-def test_standard_release_requires_both_openssl_measurements_and_expat(missing):
+@pytest.mark.parametrize(
+    "missing",
+    [None, "libssl", "libcrypto", "libexpat", "_rust", "libffi", "ossl-modules/legacy"],
+)
+def test_standard_release_requires_patched_runtime(missing):
     components = []
-    for library in ("libssl", "libcrypto", "libexpat", "_rust"):
-        name = library + (".abi3.so" if library == "_rust" else ".so.1")
+    for library, suffix, version in (
+        ("_rust", ".abi3.so", "51.0.1"),
+        ("libssl", ".so.3", sbom["STANDARD_OPENSSL"]),
+        ("libcrypto", ".so.3", sbom["STANDARD_OPENSSL"]),
+        ("libexpat", ".so.1", "2.11.0"),
+        ("libffi", ".so.8", "3.8.3"),
+        ("ossl-modules/legacy", ".so", sbom["STANDARD_OPENSSL"]),
+    ):
+        name = library + suffix
         item = {"bom-ref": "native:" + name, "name": name}
         if library != missing:
-            item["version"] = "1.0"
+            item["version"] = version
             if library == "_rust":
                 item["properties"] = [
-                    {"name": "alred:bundled-openssl-version", "value": "4.1.1"}
+                    {
+                        "name": "alred:bundled-openssl-version",
+                        "value": sbom["STANDARD_OPENSSL"],
+                    }
                 ]
         components.append(item)
-    for name, version in (("libbz2.so.1", "1.0.8"), ("liblzma.so.5", "5.8.5")):
+    for name, version in (
+        ("libbz2.so.1", "1.0.8"),
+        ("liblzma.so.5", "5.8.5"),
+        ("libz.so.1", "1.4"),
+    ):
         components.append(
             {"bom-ref": "native:" + name, "name": name, "version": version}
         )
@@ -234,16 +299,72 @@ def test_standard_release_requires_both_openssl_measurements_and_expat(missing):
             sbom["verify_standard_runtime"](components)
     else:
         sbom["verify_standard_runtime"](components)
+        for item in components:
+            original = item["version"]
+            if original not in (sbom["STANDARD_OPENSSL"], sbom["STANDARD_FFI"]):
+                continue
+            item["version"] = "3.0.13" if original == "3.8.3" else "3.5.10"
+            with pytest.raises(ValueError, match="native runtime version"):
+                sbom["verify_standard_runtime"](components)
+            item["version"] = original
+        binding = components[0]["properties"][0]
+        binding["value"] = "4.1.1"
+        with pytest.raises(ValueError, match="cryptography OpenSSL"):
+            sbom["verify_standard_runtime"](components)
+        binding["value"] = sbom["STANDARD_OPENSSL"]
         for field in ("version", "licenses"):
             incomplete = dict(components[-1], **{field: None})
-            with pytest.raises(ValueError, match="unresolved component.*libz"):
+            with pytest.raises(ValueError, match="unresolved component.*libuuid"):
                 sbom["verify_standard_runtime"]([*components[:-1], incomplete])
+        zlib = next(c for c in components if c["name"] == "libz.so.1")
+        others = [c for c in components if c is not zlib]
+        for invalid in (others, [*others, dict(zlib, version="1.2.7-21.el7_9")]):
+            with pytest.raises(ValueError, match="compression library version: libz"):
+                sbom["verify_standard_runtime"](invalid)
         components[-1]["properties"].clear()
         with pytest.raises(ValueError, match="RPM"):
             sbom["verify_standard_runtime"](components)
         next(c for c in components if c["name"] == "liblzma.so.5")["version"] = "5.2.2"
         with pytest.raises(ValueError, match="compression"):
             sbom["verify_standard_runtime"](components)
+
+
+@pytest.mark.parametrize(
+    ("member", "needed"),
+    [
+        ("_ctypes.cpython-311.so", {"libffi.so.6"}),
+        ("_cffi_backend.cpython-311.so", set()),
+        ("_ssl.cpython-311.so", {"libcrypto.so.3"}),
+        ("_rust.abi3.so", set()),
+        ("_rust.abi3.so", {"libcrypto.so.4"}),
+        ("legacy.so", set()),
+        ("libssl.so.4", set()),
+        ("libffi.so.6", set()),
+    ],
+)
+def test_standard_runtime_rejects_old_or_static_links(member, needed):
+    links = {
+        "_ctypes.cpython-311.so": {"libffi.so.8"},
+        "_cffi_backend.cpython-311.so": {"libffi.so.8"},
+        "_ssl.cpython-311.so": {"libssl.so.3", "libcrypto.so.3"},
+        "_hashlib.cpython-311.so": {"libcrypto.so.3"},
+        "_rust.abi3.so": {"libcrypto.so.3"},
+        "legacy.so": {"libcrypto.so.3"},
+        "libssl.so.3": {"libcrypto.so.3"},
+        "libcrypto.so.3": set(),
+        "libffi.so.8": set(),
+    }
+    sbom["verify_standard_links"](links)
+    with pytest.raises(ValueError, match="missing|unexpected"):
+        sbom["verify_standard_links"]({**links, member: needed})
+
+
+@pytest.mark.parametrize("tag", [b"RPATH", b"RUNPATH"])
+def test_standard_runtime_rejects_builder_search_path(tag):
+    field = b"(" + tag + b") Library path: ["
+    sbom["verify_search_paths"](field + b"$ORIGIN/../../ijson.libs]", "extension")
+    with pytest.raises(ValueError, match="builder library path"):
+        sbom["verify_search_paths"](field + b"$ORIGIN:/opt/libffi/lib]", "extension")
 
 
 def test_standard_extension_version_requires_runtime_path_and_module(
@@ -475,6 +596,10 @@ def test_repository_never_falls_back_to_internal_file(release_tree, tmp_path):
     [
         ".github/workflows/quality.yml",
         "docs/design/private.md",
+        "AGENTS.md",
+        "alred/AGENTS.md",
+        "docs/proposal/private.md",
+        "docs/proposals/private.md",
         "packaging/public/repository/.gitignore",
     ],
 )
@@ -572,3 +697,98 @@ def test_public_manual_cli_syntax(tmp_path):
         "clab-apply-config",
         "check-clab-startup-config",
     } <= commands
+
+
+def test_swagger_inventory_requires_the_sanitizer_in_the_actual_bundle():
+    import json
+
+    lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
+    inputs = {}
+    components = []
+    for name in ("swagger-ui", "dompurify"):
+        package = "node_modules/" + name
+        inputs[package + "/dist/index.js"] = {"bytesInOutput": 42}
+        components.append(
+            {"name": name, "version": lock["packages"][package]["version"]}
+        )
+    bundle = "../alred/webui/static/assets/swagger/swagger-ui-bundle.js"
+    web = {"components": components, "outputs": {bundle: {"inputs": inputs}}}
+    verify = sbom["verify_swagger_inventory"]
+    verify(web, lock)
+    components[-1]["version"] = "0.0.0"
+    with pytest.raises(ValueError, match="version mismatch: dompurify"):
+        verify(web, lock)
+    inputs["node_modules/dompurify/dist/index.js"]["bytesInOutput"] = 0
+    with pytest.raises(ValueError, match="ambiguous Swagger UI dependency: dompurify"):
+        verify(web, lock)
+
+
+def test_binary_includes_project_and_web_licenses():
+    from types import SimpleNamespace
+
+    license_text = (ROOT / "LICENSE").read_bytes()
+    notices = b"test third-party notices"
+    files = {
+        "LICENSE": license_text,
+        "THIRD_PARTY_LICENSES.txt": (ROOT / "THIRD_PARTY_LICENSES.txt").read_bytes(),
+        "alred/webui/static/THIRD_PARTY_LICENSES.txt": notices,
+        "alred/webui/static/assets/LICENSE.txt": license_text + b"\n" + notices,
+    }
+    archive = SimpleNamespace(toc=files, extract=files.get)
+    sbom["verify_redistribution"](archive, ROOT)
+    for name in files:
+        original = files[name]
+        files[name] = b""
+        with pytest.raises(ValueError):
+            sbom["verify_redistribution"](archive, ROOT)
+        files[name] = original
+
+
+def test_upgrade_smoke_preserves_virtualenv_executable(tmp_path, monkeypatch):
+    from scripts.smoke_webui import executable
+
+    monkeypatch.chdir(tmp_path)
+    wrapper = tmp_path / "bin/python"
+    wrapper.parent.mkdir()
+    wrapper.symlink_to(tmp_path / "interpreter")
+    assert executable("bin/python app.py") == [str(wrapper), "app.py"]
+
+
+def test_upgrade_smoke_checks_each_backup_identity(tmp_path):
+    import json
+    import sqlite3
+
+    from scripts.smoke_webui import verify_installation
+
+    state = tmp_path / ".alred/webui"
+    backups = state / "schema-backups"
+    backups.mkdir(parents=True)
+    marker = {"schema_version": 13, "database_id": "original"}
+    (state / "initialized.json").write_text(json.dumps(marker))
+    for version in range(10, 14):
+        path = (
+            state / "accounts.sqlite3"
+            if version == 13
+            else backups / f"schema-{version}-fixture.sqlite3"
+        )
+        db = sqlite3.connect(path)
+        try:
+            db.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT)")
+            db.executemany(
+                "INSERT INTO metadata VALUES (?, ?)",
+                [("schema_version", str(version)), ("database_id", "original")],
+            )
+            db.commit()
+        finally:
+            db.close()
+
+    identity, copies = verify_installation(tmp_path, 13)
+    assert identity == "original" and len(copies) == 3
+    db = sqlite3.connect(copies[1])
+    try:
+        db.execute("UPDATE metadata SET value='other' WHERE key='database_id'")
+        db.commit()
+    finally:
+        db.close()
+    with pytest.raises(AssertionError):
+        verify_installation(tmp_path, 13)

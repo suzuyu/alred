@@ -28,6 +28,23 @@ def bulk_file_checkpoint(check):
     return poll
 
 
+def _unique(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError
+    return result
+
+
+def strict_json(raw):
+    """Reject duplicate keys and non-JSON constants before resolving any resource."""
+    import json
+
+    def reject(value):
+        raise ValueError
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=reject)
+
+
 def fail():
     raise WebUIError('WEBUI_JOB_RESULT', '保存ファイルの形式・所有者・サイズ・hash を確認してください。', 409)
 
@@ -107,48 +124,69 @@ def write_input(path, content):
         write_export(path, content)
 
 
-def create_archive(folder, files, manifest, check, policy):
+def create_archive(folder, files, manifest, check, policy, *, progress=None):
     from .audit_usage import require_capacity
     # Store only supplies the management path to the common capacity guard.
     from types import SimpleNamespace
     store = SimpleNamespace(state=Path(policy['state']))
-    size = sum(f['size'] for f in files)
-    reserve = size + size // 100 + len(files) * 1024 + len(manifest) + CHUNK
+    source_size = sum(f['size'] for f in files)
+    processed = completed = 0
+
+    def report(stage='packing'):
+        if progress:
+            progress(phase='archiving', archive=dict(
+                stage=stage, files_done=completed, files_total=len(files),
+                bytes_done=processed, bytes_total=source_size,
+            ))
+
+    poll = bulk_file_checkpoint(check)
+    poll()
+    report()
+    reserve = source_size + source_size // 100 + len(files) * 1024 + len(manifest) + CHUNK
     require_capacity(store, path=folder, additional_bytes=reserve)
     require_capacity(store)
     temporary, destination = folder / '.result.zip.part', folder / 'result.zip'
     if temporary.exists() or destination.exists():
         raise WebUIError('WEBUI_ARCHIVE_EXISTS', '既存の ZIP を上書きできません。', 409)
     maximum = policy['max_archive_bytes']
-    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as output:
-        try:
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as output:
             with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
                 for file in files:
-                    check()
+                    poll()
                     from .artifact_sources import path_for
                     with opened(path_for(folder, file)) as source, archive.open(file['path'], 'w', force_zip64=True) as target:
                         digest, total = hashlib.sha256(), 0
                         while chunk := source.read(CHUNK):
-                            check()
+                            poll()
                             require_capacity(store, path=folder, additional_bytes=2 * CHUNK)
                             total += len(chunk)
                             if total > file['size']:
                                 fail()
                             digest.update(chunk)
                             target.write(chunk)
+                            processed += len(chunk)
+                            if total < file['size']:
+                                report()
                             if maximum and output.tell() > maximum:
                                 raise WebUIError('WEBUI_ARCHIVE_LIMIT', 'ZIP が設定上限を超えました。個別取得または設定の見直しを行ってください。', 409)
                         if total != file['size'] or digest.hexdigest() != file['sha256']:
                             fail()
+                    completed += 1
+                    report()
                 archive.writestr('artifacts.json', manifest)
             output.flush()
             os.fsync(output.fileno())
             if maximum and output.tell() > maximum:
                 raise WebUIError('WEBUI_ARCHIVE_LIMIT', 'ZIP が設定上限を超えました。', 409)
-        except BaseException:
-            temporary.unlink(missing_ok=True)
-            raise
-    with opened(temporary) as stream:
-        size, digest = os.fstat(stream.fileno()).st_size, digest_file(stream, check)
-    os.replace(temporary, destination)
+        report('verifying')
+        with opened(temporary) as stream:
+            size, digest = os.fstat(stream.fileno()).st_size, digest_file(stream, poll)
+        # Never reuse a cached permission/cancellation check at publication.
+        check()
+        os.replace(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
     return dict(size=size, sha256=digest, archive_state='ready', warning_bytes=policy['warning_bytes'], size_warning=size >= policy['warning_bytes'])

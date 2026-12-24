@@ -5,9 +5,8 @@ import json
 from pathlib import Path
 import sqlite3
 import sys
-import tempfile
 
-from ..backup_crypto import BackupCryptoError, password, decrypt
+from ..backup_crypto import BackupCryptoError, password
 from ..backup_snapshot import BackupSnapshotError
 from ..project import ProjectError
 from ..collection_catalog import CatalogError
@@ -36,42 +35,9 @@ def run(args):
             from ..backup_restore_finalize import activate
             result=activate(args.directory)
         elif action in {'verify','restore-check'}:
-            from ..backup_archive import inspect_archive
-            value=secret(args)
-            parent=Path(args.output_directory).absolute() if action=='restore-check' else Path(tempfile.gettempdir())
-            if not parent.is_dir() or parent.resolve()!=parent:
-                raise BackupSnapshotError('既存の実出力 directory を指定してください。')
-            with tempfile.TemporaryDirectory(prefix='.alred-backup-verify-',dir=parent) as temp:
-                plaintext=Path(temp)/'backup.tar.gz'
-                decrypt(args.archive,plaintext,value,maximum_bytes=args.max_bytes)
-                target=Path(temp)/'snapshot' if action=='verify' else parent/'restored'
-                result=inspect_archive(plaintext,target,maximum_bytes=args.max_bytes,check=lambda:None,
-                                       prepare_web_restore=action=='restore-check')
-                manifest=result['manifest']
-                if action=='restore-check':
-                    metadata=manifest.get('metadata')
-                    if not isinstance(metadata,dict) or not isinstance(metadata.get('project_mapping'),dict) or not isinstance(metadata.get('collections'),list):
-                        raise BackupSnapshotError('管理 backup の Project 対応・collection 選択 metadata がありません。')
-                    from ..backup_catalog_restore import prepare as catalog_prepare
-                    from ..backup_restore_management import prepare as management_prepare
-                    for selected in manifest['metadata'].get('collections',[]):
-                        catalog_prepare(target,manifest,selected,check=lambda:None)
-                    report=management_prepare(target,manifest,manifest['metadata']['project_mapping'])
-                    from ..backup_operation_aliases import restore as aliases_restore
-                    aliases = aliases_restore(target, manifest)
-                    from ..backup_restore_settings import prepare as settings_prepare
-                    settings_report=settings_prepare(target,manifest,report)
-                    from ..backup_restore_artifacts import prepare as artifacts_prepare
-                    artifact_report=artifacts_prepare(target,manifest,report)
-                    from ..backup_restore_job_references import prepare as references_prepare
-                    reference_report=references_prepare(target,manifest,report,artifact_report)
-                    from ..backup_restore_finalize import seal
-                    sealed=seal(target,manifest)
-                    result=dict(report,folder=str(target),operation_aliases=aliases,settings=settings_report,
-                                artifacts=dict(summary=artifact_report['summary'],report=str(target/'restore-artifacts.json')),
-                                job_references=reference_report,final_review=sealed,ready_for_activation=True,pending_gates=[])
-                else:
-                    result=dict(verified_files=True,activated=False,files=len(manifest['files']),snapshot_at=manifest['snapshot_at'])
+            from ..backup_recovery import inspect_backup
+            result = inspect_backup(args.archive, secret(args), maximum_bytes=args.max_bytes,
+                                    output_directory=args.output_directory if action=='restore-check' else None)
         else:
             from .. import backup_requests
             from .cli import StateLock
@@ -80,12 +46,15 @@ def run(args):
             if action=='plan':
                 options={name:getattr(args,name) for name in backup_requests.OPTIONS}
                 result=backup_requests.make(settings,options,args.output_directory,config_file=args.config)
+                result.pop('blocker', None)
+                result['metadata'].pop('product_version', None)
             else:
                 value=secret(args,confirm=True)
                 # CLI backup does not implicitly pause a running Web process.
                 # Web's own job path uses the same finite-wait writer barrier.
                 with StateLock(settings.state/'server.lock'):
                     result=backup_requests.execute(settings,args.plan,value,config_file=args.config)
+                result.pop('product_version', None)
         print(json.dumps(result,ensure_ascii=False,indent=2))
         return 0
     except (BackupCryptoError,BackupSnapshotError,ProjectError,CatalogError,LockError,BastionError,WebUIError) as exc:

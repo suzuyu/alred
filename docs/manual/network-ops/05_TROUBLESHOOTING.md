@@ -162,6 +162,12 @@ alred health-check snapshot \
 
 before-recheck/checklist.mdと元のbefore/checklist.mdを比較します。
 
+### `show interface status` に `noOperMem` がある場合
+
+NX-OS の `interface_status` parser `1.28` 以降では、`Po10` などの `noOperMem` 行も解析し、ほかのポートの状態を保持します。旧結果で `unsupported interface status row(s)` が出ていた場合は、更新後に上の手順で元ログを再解析してください。
+
+`snapshot.json` の `hosts.<hostname>.sources.interface_status.parse_status` が `parsed` なら解析は成功しています。`noOperMem` は稼働状態が `down` で、管理状態はこの表示だけでは確定できません。Checklist に `Interface administrative state is unknown: Po10` と出た場合は、対象の Port-channel の管理状態とメンバーの稼働状態を確認してください。前回の `connected` からの変化は比較で `FAIL` になります。
+
 ## 8. uvのVIRTUAL_ENV warning
 
 ```text

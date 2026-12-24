@@ -4,7 +4,32 @@ from pathlib import Path
 import sqlite3
 
 from .backup_crypto import source
-from .backup_snapshot import fail
+from .backup_snapshot import BackupSnapshotError, fail
+
+
+def runtime_blocker(roots):
+    kinds = set()
+    for root in roots:
+        path = Path(root)
+        if path.exists():
+            kinds.update(p.suffix for p in path.iterdir() if p.suffix in {'.lock', '.hold'})
+    return {1: 'lock' if '.lock' in kinds else 'hold', 2: 'both'}.get(len(kinds))
+
+
+class RuntimeBlocked(BackupSnapshotError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__('機器実行 lock または要確認 hold が残っています。実行状態を確認してから backup を再確認してください。')
+
+
+@contextmanager
+def maintenance(state):
+    from .preview_barrier import barrier
+    from .webui.config import private_directory
+    plans = state / 'backup-plans'
+    private_directory(plans)
+    with barrier(plans, exclusive=True):
+        yield
 
 
 @contextmanager
@@ -69,10 +94,9 @@ def freeze(*, projects, catalog_locks, git_locks, runtime_roots,
                 if key not in seen:
                     stack.enter_context(lock.guard())
                     seen.add(key)
-        for root in runtime_roots:
-            check()
-            if any(p.suffix in {'.lock', '.hold'} for p in root.root.iterdir()):
-                fail('機器実行 lock または要確認 hold が残っています。実行状態を確認してから backup を再確認してください。')
+        blocker = runtime_blocker(root.root for root in runtime_roots)
+        if blocker:
+            raise RuntimeBlocked(blocker)
         check()
         yield
         check()

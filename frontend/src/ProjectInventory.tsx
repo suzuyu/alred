@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { DefinitionEditor } from "./DefinitionEditor";
+import { SavedResults } from "./SavedResults";
 import { InspectionMaintenance } from "./InspectionMaintenance";
 import { DeviceDirectory } from "./DeviceDirectory";
 import { ReferenceChanges } from "./ReferenceChanges";
@@ -35,6 +36,15 @@ type Fabric = {
   name: string;
   infrastructure: string;
   members: string[];
+};
+type Correction = {
+  base: string;
+  original: string;
+  hostname: string;
+  ip: string;
+  device_type: string;
+  same_device: boolean;
+  new_device_id?: string;
 };
 const MAX_FILE = 2 * 1024 * 1024;
 function download(name: string, text: string) {
@@ -86,6 +96,18 @@ export function ProjectInventory({
     [cli, setCli] = useState(false);
   const [adoptMetadata, setAdoptMetadata] = useState(false);
   const [identityConfirmation, setIdentityConfirmation] = useState<any>(null);
+  const [edit, setEdit] = useState<Correction | null>(null);
+  const correction = plan?.host_correction;
+  const [exceptions, setExceptions] = useState(false);
+  const editable = manage && state?.can_manage && state.current &&
+    !state.pending && state.backend !== "containerlab" && !state.drift?.length;
+  useEffect(() => {
+    if (action === "host-plan" || (correction && !action) ||
+        (correction && action === "publish")) {
+      document.getElementById(action ? "inventory-confirm" : "inventory-diff")
+        ?.scrollIntoView({ block: "start" });
+    }
+  }, [action, correction, state]);
   useEffect(() => {
     let live = true;
     setAction("");
@@ -157,13 +179,14 @@ export function ProjectInventory({
       }
     }
     if (action === "publish") payload.plan_id = plan?.id || state.pending;
+    if (action === "host-plan") Object.assign(payload, edit);
     try {
       const result = await change(
         `projects/${encodeURIComponent(projectId)}/${action}`,
         payload,
         payload.revision,
       );
-      if (action === "plan") {
+      if (action === "plan" || action === "host-plan") {
         setPlan(result);
         setPreviewPage(0);
         setCandidates(result.rows);
@@ -325,6 +348,15 @@ export function ProjectInventory({
                   }}
                 />
               )}
+            {manage && definitionRequest && (
+              <section>
+                <Button variant="secondary" aria-expanded={exceptions} onClick={() => setExceptions(!exceptions)}>
+                  チェックルールの管理
+                </Button>
+                {exceptions && <SavedResults key={projectId+":"+scopeId} project={projectId} scope={scopeId} latest={false}
+                  request={get} change={definitionRequest} exceptions />}
+              </section>
+            )}
             {manage && state.can_manage && state.current && !state.pending && !state.identity_link &&
               <InspectionMaintenance key={projectId + "/" + scopeId + "/" + state.current} project={projectId}
                 generation={state.current} hosts={state.rows.map((row: any) => row.hostname)} get={get} change={definitionRequest || change}/>}
@@ -379,6 +411,8 @@ export function ProjectInventory({
                         <th>Site</th>
                         <th>基盤</th>
                         <th>Fabric</th>
+                        <th>機器 ID</th>
+                        {editable && <th>操作</th>}
                       </tr>
                     </thead>
                     <tbody>
@@ -391,6 +425,27 @@ export function ProjectInventory({
                           <td>{r.site || "未分類"}</td>
                           <td>{r.infrastructure || "未分類"}</td>
                           <td>{r.fabric_ids.join(", ") || "未所属"}</td>
+                          <td>
+                            {Object.hasOwn(state.identity_issues ?? {}, r.hostname)
+                              ? <>未確定<br />{state.identity_issues[r.hostname]}</>
+                              : Object.hasOwn(state.device_ids ?? {}, r.hostname)
+                                ? state.device_ids[r.hostname] : "確定済み"}
+                          </td>
+                          {editable && <td>
+                            <Button variant="link" isDisabled={busy}
+                              aria-label={r.hostname + " を編集"}
+                              onClick={() => {
+                                resetPreview();
+                                setError("");
+                                setReason("");
+                                setEdit({base: state.current, original: r.hostname,
+                                  hostname: r.hostname, ip: r.ip, device_type: r.device_type,
+                                  same_device: false,
+                                  new_device_id: state.device_ids && Object.hasOwn(state.identity_issues ?? {}, r.hostname)
+                                    ? "" : undefined});
+                                setAction("host-plan");
+                              }}>編集</Button>
+                          </td>}
                         </tr>
                       ))}
                     </tbody>
@@ -809,7 +864,15 @@ export function ProjectInventory({
                   )}
                 {plan && (
                   <>
-                    <Title headingLevel="h2">公開前の構成案</Title>
+                    <Title headingLevel="h2" id="inventory-diff">公開前の構成案</Title>
+                    {correction && <Alert isInline variant="info" title="機器の訂正内容">
+                      <p>ホスト名　{correction.before.hostname} → {correction.after.hostname}</p>
+                      <p>管理 IP　{correction.before.ip} → {correction.after.ip}</p>
+                      <p>接続方式　{correction.before.device_type} → {correction.after.device_type}</p>
+                      <p>公開後の機器 ID　{correction.device_id ?? "未確定"}</p>
+                      {correction.before.hostname !== correction.after.hostname &&
+                        <p>下の差分では旧名の除外と新名の追加として表示されます。</p>}
+                    </Alert>}
                     <p>
                       Project 全体: {plan.rows.length} 台 / Fabric:{" "}
                       {plan.fabrics.length} / plan: {plan.id}
@@ -832,6 +895,11 @@ export function ProjectInventory({
                     {plan.warnings.map((w: string) => (
                       <Alert key={w} isInline variant="warning" title={w} />
                     ))}
+                    {Object.entries(plan.device_registry?.unresolved ?? {}).length > 0 &&
+                      <details><summary>機器 ID が未確定のホストと理由</summary>
+                        <ul>{Object.entries(plan.device_registry.unresolved).map(([host, why]) =>
+                          <li key={host}>{host}　{String(why)}</li>)}</ul>
+                      </details>}
                     <div className="account-table-scroll">
                       <table className="account-table">
                         <thead>
@@ -951,7 +1019,7 @@ export function ProjectInventory({
                   </Button>
                 )}
                 {action && (
-                  <Form className="account-create" onSubmit={submit}>
+                  <Form className="account-create" id="inventory-confirm" onSubmit={submit}>
                     <Title headingLevel="h2">操作内容の確認</Title>
                     <p>
                       対象: {state.name}（Project 全体） / 操作:{" "}
@@ -961,12 +1029,45 @@ export function ProjectInventory({
                             "link-identity": "CLI Project の関連付け",
                             initialize: "台帳領域の初期化",
                             plan: "構成案の作成",
+                            "host-plan": "機器の編集・構成案の作成",
                             publish: "構成案の公開",
                             sync: "IAM 管理範囲の同期",
                           } as any
                         )[action]
                       }
                     </p>
+                    {action === "host-plan" && edit && <>
+                      <Title headingLevel="h3">{edit.original} を編集</Title>
+                      <p>公開までは既存の台帳が使われます。接続情報の訂正後は SSH 接続先と関連定義を確認して再収集してください。</p>
+                      <FormGroup label="ホスト名" fieldId="edit-hostname" isRequired>
+                        <TextInput id="edit-hostname" isRequired aria-label="ホスト名" value={edit.hostname}
+                          onChange={(_, hostname) => setEdit({...edit, hostname})} />
+                      </FormGroup>
+                      <FormGroup label="管理 IP" fieldId="edit-ip" isRequired>
+                        <TextInput id="edit-ip" isRequired aria-label="管理 IP" value={edit.ip}
+                          onChange={(_, ip) => setEdit({...edit, ip})} />
+                      </FormGroup>
+                      <FormGroup label="接続方式" fieldId="edit-platform">
+                        <FormSelect id="edit-platform" aria-label="接続方式" value={edit.device_type}
+                          onChange={(_, device_type) => setEdit({...edit, device_type})}>
+                          {[...new Set<string>([...state.device_types, state.rows.find((r: any) => r.hostname === edit.original).device_type])]
+                            .map(t => <FormSelectOption key={t} value={t} label={t}/>)}
+                        </FormSelect>
+                      </FormGroup>
+                      {edit.new_device_id !== undefined && <>
+                        <Alert isInline variant="warning" title={state.identity_issues[edit.original]}>
+                          未使用の ID を入力してください。旧機器の履歴は引き継ぎません。Fabric の所属を直す場合は通常の台帳取込で定義を確認してください。
+                        </Alert>
+                        <FormGroup label="新しい機器 ID" fieldId="edit-device-id" isRequired>
+                          <TextInput id="edit-device-id" aria-label="新しい機器 ID" isRequired maxLength={253}
+                            placeholder="例 lab-project-leaf01" value={edit.new_device_id}
+                            onChange={(_, new_device_id) => setEdit({...edit, new_device_id})} />
+                        </FormGroup>
+                      </>}
+                      <Checkbox id="edit-same-device" label="機器交換ではなく、同じ機器の登録内容を訂正します"
+                        isChecked={edit.same_device} onChange={(_, same_device) => setEdit({...edit, same_device})}/>
+                      {error && <Alert isInline variant="danger" title={error} />}
+                    </>}
                     {action === "link-identity" &&
                       identityConfirmation?.registration_changes.length > 0 && (
                         <Checkbox
@@ -1014,6 +1115,7 @@ export function ProjectInventory({
                     <Button
                       type="submit"
                       isDisabled={
+                        (action === "host-plan" && !edit?.same_device) ||
                         action === "link-identity" &&
                         identityConfirmation?.registration_changes.length > 0 &&
                         !adoptMetadata

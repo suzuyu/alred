@@ -35,6 +35,16 @@ Python 3.11、uv、Node.js 22、npm を用意してください。生成済み W
 バージョンとヘルプが表示され、WebUI の画面取得、ログイン、ログアウト、終了の試験が成功することを確認します。
 画面資材を変更した場合は、PyInstaller を実行する前に WebUI を再生成してください。
 
+## WebUI の再配布
+
+ソースには [LICENSE](./LICENSE)、[第三者表示](./THIRD_PARTY_LICENSES.txt)、`frontend/licenses/` と各ファイルの表示を残してください。改変したファイルには変更した旨を明示し、適用される著作権・帰属表示を保持してください。
+
+Packet Runner のコードと猫のアニメーションは ChatGPT を利用して制作しました。猫の画像（`frontend/src/waiting/runner/run.png`）は生成した GIF の 8 コマを横に並べたものです。許諾できる権利の範囲で、コード、画像、その埋め込み版に本体と同じ Apache License 2.0 を適用します。React などの第三者コンポーネントには各ライセンスが適用されます。
+
+WebUI のビルドでは使用したパッケージの版とライセンス本文を `static/THIRD_PARTY_LICENSES.txt` にまとめ、ルートの LICENSE と合わせた `static/assets/LICENSE.txt` を生成します。画面を含む wheel や単体バイナリを再構成する場合もこれらを含め、「alred 情報」から閲覧できることを確認してください。単体バイナリにはルートの LICENSE と第三者表示も収録します。ネイティブライブラリの配布条件は下記を参照してください。
+
+API リファレンスは `swagger-ui` のブラウザー向け ES モジュールを esbuild で組み立てます。DOMPurify も lock から解決し、配布版の検証時に両部品の版を JavaScript のビルド記録と照合します。依存を更新したときは、固定した依存一覧と最終バイナリの SBOM の両方を診断してください。
+
 ## 隔離ビルド
 
 標準は glibc 2.17 向けです。追加で Docker、GNU readelf、curl、sha256sum が必要です。
@@ -77,13 +87,17 @@ SBOM では上流が宣言したライセンス、ビルドイメージ内の RP
 
 標準 glibc 2.17 版では、パッケージ・ランタイム・収録ネイティブファイルの版またはライセンスが欠けると、SBOM 検証は対象の識別子を表示して失敗します。CPython 標準拡張の版は収録元の CPython の版です。`acknowledgement: declared` は上流のライセンス宣言を示します。拡張に含まれる第三者コードの条件は、該当するソースの表示も確認してください。[CPython のライセンスと第三者表示](https://docs.python.org/3.11/license.html)
 
-標準の glibc 2.17 版では、ビルド時に CPython・OpenSSL・Expat のソースを SHA-256 で照合します。SBOM の `libssl.so`・`libcrypto.so` には標準ライブラリが使う OpenSSL の版、`libexpat.so` には XML パーサーが使う Expat の版を記録します。`cryptography` の wheel に同梱される OpenSSL の版は `_rust.abi3.so` の `alred:bundled-openssl-version` で確認できます。これらの共有ライブラリは、配布バイナリ内の実体と SHA-256 が一致することも検証します。
+標準の glibc 2.17 版では、CPython、libffi 3.8.3、OpenSSL、Expat、cffi、cryptography の固定ソースを SHA-256 で照合します。
+[OpenSSL の勧告](https://openssl-library.org/news/secadv/20261222.txt)に対応するため、3.5.10 に上流の修正 2 件を適用し、実測版を `3.5.10+alred.20261222` として区別します。
+cryptography は Rust と maturin をビルダー内で取得して上流の Cargo.lock からビルドし、CPython と同じ OpenSSL を動的に読み込みます。ビルドには Rust の配布サイトと crates.io への接続も必要です。
+SBOM の `libssl.so.3`、`libcrypto.so.3`、`ossl-modules/legacy.so` と `_rust.abi3.so` の `alred:bundled-openssl-version` が同じ修正済み版であること、`_ctypes` と `_cffi_backend` が同じ `libffi.so.8` を使うことを検証します。
+この構成は標準バイナリに適用されます。個別の Python 環境で PyPI から導入した wheel の OpenSSL は別途確認してください。
 
 隔離ビルドの最後に、ホストから OSV に配布物の Python・npm パッケージ名と版を照合します。該当情報、通信障害、照合漏れがあればビルド手順は失敗で終了します。修正・再ビルド後に同じ手順を実施してください。既存候補の再診断は `python3 scripts/audit_release.py <配布バイナリ>` で実施できます。CPython、ネイティブライブラリ、事前バンドル済み JavaScript の内部部品は、ビルド証跡と上流の修正情報を別途照合してください。
 
-標準版に同梱する圧縮ライブラリは bzip2 1.0.8 と liblzma 5.8.5 です。GNU Readline は除外します。libgcc と libuuid の対応ソース（CentOS のパッチと spec を含む）、検証用 SHA-256、GPL 本文、GCC の例外条項、libuuid の一部に適用する LGPL 本文、および各ライブラリの表示は[ネイティブライブラリの配布資料](./packaging/linux/NATIVE_LICENSES.txt)に記載しています。配布者は当該 SRPM のコピーを保管し、配布期間中はダウンロード可能な状態を維持してください。
+標準版に同梱する圧縮ライブラリは bzip2 1.0.8、liblzma 5.8.5、zlib 1.4 です。いずれもソースの SHA-256 を照合し、配布物に入ったライブラリで旧形式の展開と往復圧縮を確認します。GNU Readline は除外します。libgcc と libuuid の対応ソース（CentOS のパッチと spec を含む）、検証用 SHA-256、GPL 本文、GCC の例外条項、libuuid の一部に適用する LGPL 本文、および各ライブラリの表示は[ネイティブライブラリの配布資料](./packaging/linux/NATIVE_LICENSES.txt)に記載しています。配布者は当該 SRPM のコピーを保管し、配布期間中はダウンロード可能な状態を維持してください。
 
-CPython、2 系統の OpenSSL、PyInstaller の bootloader・実行時 hook、および Python 依存の著作権・許諾文は、配布版と同じタグのソースから参照できます。標準バイナリにも同じ資料を収録しています。[ランタイムの配布資料](./packaging/linux/RUNTIME_NOTICES.txt) ／ [第三者ソフトウェアの案内](./THIRD_PARTY_LICENSES.txt)
+CPython、OpenSSL、PyInstaller の bootloader・実行時 hook、および Python 依存の著作権・許諾文は、配布版と同じタグのソースから参照できます。標準バイナリにも同じ資料を収録しています。[ランタイムの配布資料](./packaging/linux/RUNTIME_NOTICES.txt) ／ [第三者ソフトウェアの案内](./THIRD_PARTY_LICENSES.txt)
 
 ## Python wheel で CLI と WebUI を検証する
 

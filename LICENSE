@@ -174,3 +174,11 @@ incurred by, or claims asserted against, such Contributor by reason
 of your accepting any such warranty or additional liability.
 
 END OF TERMS AND CONDITIONS
+
+Application to alred (outside the license terms)
+------------------------------------------------
+To the extent that the contributors can grant these rights, the Apache
+License, Version 2.0 above covers Packet Runner as part of alred, including
+its game and animation code, the cat sprite (frontend/src/waiting/runner/run.png),
+and copies embedded in JavaScript, HTML, or built distributions.
+Third-party components remain subject to their respective licenses.

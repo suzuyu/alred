@@ -12,7 +12,7 @@ ENV PKG_CONFIG_PATH=/opt/openssl/lib64/pkgconfig:/opt/openssl/lib/pkgconfig
 RUN yum install -y \
         bzip2-devel \
         gdbm-devel \
-        libffi-devel \
+        patch \
         ncurses-devel \
         perl \
         perl-IPC-Cmd \
@@ -25,12 +25,22 @@ RUN yum install -y \
     && yum clean all \
     && rm -rf /var/cache/yum
 
+# OpenSSL advisory 2026-12-22. Only the second patch's CHANGES.md
+# entry targets a newer tree. Apply its complete source and test changes.
 ARG OPENSSL_VERSION=3.5.10
 ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 RUN curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
     && echo "${OPENSSL_SHA256}  openssl-${OPENSSL_VERSION}.tar.gz" | sha256sum -c - \
     && tar -xzf "openssl-${OPENSSL_VERSION}.tar.gz" \
     && cd "openssl-${OPENSSL_VERSION}" \
+    && curl -fsSL https://github.com/openssl/openssl/commit/7b8b76968ed09e0d9b9e4a920f269c4b639953f9.patch -o x509.patch \
+    && echo "2c2a48ed62307c0bddde95ee08f51b8becbd80cf54f42a602cc11a90a202bc7c  x509.patch" | sha256sum -c - \
+    && patch -p1 --fuzz=0 --batch --forward < x509.patch \
+    && curl -fsSL https://github.com/openssl/openssl/commit/efa1372d949a1ceb61063aa4cd9fb89caeca1257.patch -o dtls.patch \
+    && echo "507437f7344d6bcf6b4255c9e8d16f4799b0e75f205561f2881d042990d016ae  dtls.patch" | sha256sum -c - \
+    && sed -n '/^diff --git a\/ssl\/ssl_local.h /,$p' dtls.patch > dtls-code.patch \
+    && patch -p1 --fuzz=0 --batch --forward < dtls-code.patch \
+    && sed -i 's/^BUILD_METADATA=$/BUILD_METADATA=alred.20261222/' VERSION.dat \
     && ./Configure \
         --prefix="${OPENSSL_PREFIX}" \
         --openssldir="${OPENSSL_PREFIX}" \
@@ -71,6 +81,17 @@ RUN curl -fsSL "https://github.com/libexpat/libexpat/releases/download/R_$(echo 
 
 ENV LD_LIBRARY_PATH=/opt/expat/lib:${LD_LIBRARY_PATH}
 ENV CPPFLAGS="-I/opt/expat/include ${CPPFLAGS}"
+RUN curl -fsSL https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz -o /tmp/ffi.tar.gz \
+    && echo "ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2  /tmp/ffi.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/ffi.tar.gz -C /tmp \
+    && cd /tmp/libffi-3.8.3 \
+    && ./configure --prefix=/opt/libffi --libdir=/opt/libffi/lib --disable-static --disable-docs \
+    && make -j"$(nproc)" install \
+    && cd / && rm -rf /tmp/libffi-3.8.3 /tmp/ffi.tar.gz
+
+ENV PKG_CONFIG_PATH=/opt/libffi/lib/pkgconfig:${PKG_CONFIG_PATH}
+ENV LD_LIBRARY_PATH=/opt/libffi/lib:${LD_LIBRARY_PATH}
+ENV CPPFLAGS="-I/opt/libffi/include ${CPPFLAGS}"
 ARG PYTHON_VERSION=3.11.18
 ARG PYTHON_SHA256=5f62711b12470fd435f83f1451c1b1ef4a179aebc715c716874b0967567d814e
 RUN curl -fsSLO "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tgz" \
@@ -84,19 +105,48 @@ RUN curl -fsSLO "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PY
         --with-ensurepip=install \
         --with-openssl="${OPENSSL_PREFIX}" \
         --with-openssl-rpath=auto \
-        LDFLAGS="-L/opt/expat/lib -Wl,-rpath,/opt/expat/lib -L${OPENSSL_PREFIX}/lib64 -L${OPENSSL_PREFIX}/lib -Wl,-rpath,${PYTHON_PREFIX}/lib" \
+        LDFLAGS="-L/opt/libffi/lib -Wl,-rpath,/opt/libffi/lib -L/opt/expat/lib -Wl,-rpath,/opt/expat/lib -L${OPENSSL_PREFIX}/lib64 -L${OPENSSL_PREFIX}/lib -Wl,-rpath,${PYTHON_PREFIX}/lib" \
     && make -j"$(nproc)" \
     && make install \
-    && "${PYTHON_BIN}" -c "import pyexpat, sqlite3, ssl, sys; assert pyexpat.EXPAT_VERSION == 'expat_${EXPAT_VERSION}'; assert ssl.OPENSSL_VERSION.split()[1] == '${OPENSSL_VERSION}'; assert sys.version.split()[0] == '${PYTHON_VERSION}'; assert sqlite3.sqlite_version == '3.54.1'" \
+    && "${PYTHON_BIN}" -c "import pyexpat, sqlite3, ssl, sys; assert pyexpat.EXPAT_VERSION == 'expat_${EXPAT_VERSION}'; assert ssl.OPENSSL_VERSION.split()[1] == '${OPENSSL_VERSION}+alred.20261222'; assert sys.version.split()[0] == '${PYTHON_VERSION}'; assert sqlite3.sqlite_version == '3.54.1'" \
+    && "${PYTHON_BIN}" -c "import ctypes, _ctypes; f = ctypes.CDLL(_ctypes.__file__).ffi_get_version; f.restype = ctypes.c_char_p; assert f() == b'3.8.3'" \
     && cd /work \
     && rm -rf "Python-${PYTHON_VERSION}" "Python-${PYTHON_VERSION}.tgz"
 
 COPY packaging/linux/requirements-build.lock /tmp/alred-requirements-build.lock
 
-RUN "${PYTHON_BIN}" -m pip install --no-cache-dir --upgrade pip \
-    && "${PYTHON_BIN}" -m pip install --no-cache-dir \
-        --only-binary cryptography -r /tmp/alred-requirements-build.lock \
-    && "${PYTHON_BIN}" -c "from cryptography.hazmat.backends.openssl.backend import backend; assert backend.openssl_version_text().split()[1] == '4.1.1'"
+# Build the locked sdist against the same patched shared OpenSSL as _ssl.
+RUN set -eu; cd /tmp; \
+    for component in cargo rust-std rustc; do \
+        case "$component" in \
+            cargo) sha=f0a81f7ea2e3238e85fadb3b9f5bc03111ed368697a04dd350567f6ed836d638 ;; \
+            rust-std) sha=27c6ff8ce7d6a968dc98c74e0c214a92a1e7b61d7c2b027189040bc649a4bdc1 ;; \
+            rustc) sha=e8e8f0a79da23a7526aea34f2da59e96ea8f51e4ef5e5a3831f71f41e63a495e ;; \
+        esac; \
+        pkg="$component-1.100.1-x86_64-unknown-linux-gnu"; \
+        curl -fsSLo rust.tar.xz "https://static.rust-lang.org/dist/2026-11-27/$pkg.tar.xz"; \
+        echo "$sha  rust.tar.xz" | sha256sum -c -; \
+        tar -xJf rust.tar.xz; \
+        "$pkg/install.sh" --prefix=/opt/rust --disable-ldconfig; \
+        rm -rf "$pkg" rust.tar.xz; \
+    done
+
+RUN set -eu; \
+    export PATH="/opt/rust/bin:$PATH" OPENSSL_DIR=/opt/openssl OPENSSL_STATIC=0; \
+    export OPENSSL_LIB_DIR=/opt/openssl/lib64 OPENSSL_INCLUDE_DIR=/opt/openssl/include; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir --upgrade pip; \
+    echo 'maturin==1.17.0 --hash=sha256:cb2693312e57dd97d291f8c6bad9527959ae887aeb121432367be487d45c0f07' >/tmp/maturin.txt; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir --only-binary=:all: --require-hashes -r /tmp/maturin.txt; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir -c /tmp/alred-requirements-build.lock pycparser setuptools; \
+    curl -fsSL https://files.pythonhosted.org/packages/eb/56/b1ba7935a17738ae8453301356628e8147c79dbb825bcbc73dc7401f9846/cffi-2.0.0.tar.gz -o /tmp/cffi-2.0.0.tar.gz; \
+    echo "44d1b5909021139fe36001ae048dbdde8214afa20200eda0f64c068cac5d5529  /tmp/cffi-2.0.0.tar.gz" | sha256sum -c -; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir --no-build-isolation --no-deps /tmp/cffi-2.0.0.tar.gz; \
+    curl -fsSL https://files.pythonhosted.org/packages/e5/a7/3c9b78fd33e9c264b88fb9233dba784eb3516c892386b404f93e4cb5c68b/cryptography-51.0.1.tar.gz -o /tmp/cryptography-51.0.1.tar.gz; \
+    echo "1f763c5bcb70bd3edcf94ba085ea576de3e1f8ca77703b7c06838a67762d7483  /tmp/cryptography-51.0.1.tar.gz" | sha256sum -c -; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir --no-build-isolation --no-deps /tmp/cryptography-51.0.1.tar.gz; \
+    "${PYTHON_BIN}" -m pip install --no-cache-dir --no-binary=cffi,cryptography -r /tmp/alred-requirements-build.lock; \
+    "${PYTHON_BIN}" -c "import ctypes, _cffi_backend; f = ctypes.CDLL(_cffi_backend.__file__).ffi_get_version; f.restype = ctypes.c_char_p; assert f() == b'3.8.3'"; \
+    "${PYTHON_BIN}" -c "import ssl; from cryptography.hazmat.backends.openssl.backend import backend; assert backend.openssl_version_text() == ssl.OPENSSL_VERSION"
 
 # Keep the CentOS libbz2 SONAME used by CPython's _bz2 extension.
 ARG BZIP2_VERSION=1.0.8
@@ -121,5 +171,32 @@ RUN set -eu; \
     ./configure --prefix=/opt/compression --libdir=/opt/compression/lib --disable-static --disable-nls --disable-doc; \
     make -j"$(nproc)" -C src/liblzma install; \
     cd /; rm -rf "/tmp/bzip2-${BZIP2_VERSION}" "/tmp/xz-${XZ_VERSION}" /tmp/bzip2.tar.gz /tmp/xz.tar.gz
+
+# Replace the build host's libz at runtime while keeping its libz.so.1 ABI.
+ARG ZLIB_VERSION=1.4
+ARG ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+RUN set -eu; \
+    cd /tmp; \
+    curl -fsSLo zlib.tar.gz "https://www.zlib.net/zlib-${ZLIB_VERSION}.tar.gz"; \
+    echo "${ZLIB_SHA256}  zlib.tar.gz" | sha256sum -c -; \
+    tar -xzf zlib.tar.gz; \
+    cd "zlib-${ZLIB_VERSION}"; \
+    ./configure --prefix=/opt/compression; \
+    make -j"$(nproc)"; \
+    make test; \
+    install -m755 "libz.so.${ZLIB_VERSION}" /opt/compression/lib/libz.so.1; \
+    cd /; rm -rf "/tmp/zlib-${ZLIB_VERSION}" /tmp/zlib.tar.gz; \
+    "${PYTHON_BIN}" -c "import zlib; assert zlib.ZLIB_RUNTIME_VERSION == '${ZLIB_VERSION}'"
+
+# DT_RPATH takes precedence over the archive's LD_LIBRARY_PATH. Strip the
+# builder paths before inventorying these files, including the smoke interpreter.
+RUN set -eu; \
+    for elf in "$PYTHON_BIN" "$PYTHON_PREFIX/lib/libpython3.11.so.1.0" \
+        "$PYTHON_PREFIX"/lib/python3.11/lib-dynload/*.so \
+        "$PYTHON_PREFIX"/lib/python3.11/site-packages/_cffi_backend.*.so \
+        /opt/sqlite/lib/libsqlite3.so; do \
+        patchelf --remove-rpath "$elf"; \
+    done; \
+    "$PYTHON_BIN" -c 'import _cffi_backend, ctypes, pyexpat, sqlite3, ssl'
 
 CMD ["/bin/bash"]

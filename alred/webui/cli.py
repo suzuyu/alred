@@ -20,14 +20,22 @@ def foreground_server(config):
     from time import monotonic
     import uvicorn
 
-    if os.name != "posix" or not getattr(sys, "frozen", False):
-        return uvicorn.Server(config)
+    from .shutdown import ShutdownGuard
 
-    class FrozenServer(uvicorn.Server):
+    frozen = os.name == "posix" and getattr(sys, "frozen", False)
+
+    class ForegroundServer(uvicorn.Server):
+        async def shutdown(self, sockets=None):
+            guard = self.config.app
+            if isinstance(guard, ShutdownGuard):
+                with guard.drain(self.server_state.tasks):
+                    return await super().shutdown(sockets)
+            return await super().shutdown(sockets)
+
         last_interrupt = None
 
         def handle_exit(self, sig, frame):
-            if sig == signal.SIGINT:
+            if frozen and sig == signal.SIGINT:
                 # The terminal and the one-file bootloader can deliver the same
                 # interrupt to this process. Two deliveries tell Uvicorn to skip
                 # lifespan shutdown. Preserve a later, deliberate second Ctrl+C.
@@ -37,7 +45,7 @@ def foreground_server(config):
                 self.last_interrupt = now
             super().handle_exit(sig, frame)
 
-    return FrozenServer(config)
+    return ForegroundServer(config)
 
 
 def add_parser(subparsers):
@@ -92,6 +100,13 @@ def add_parser(subparsers):
     commands = parser.add_subparsers(dest="webui_command")
     from .backup_cli import add_parser as backups
     backups(commands)
+    environment = commands.add_parser("environment", help="Inspect or schedule an environment change while stopped")
+    environment.add_argument("action", choices=["list", "adopt", "rollback", "cancel"])
+    environment.add_argument("--target", help="Restoration ID or original")
+    environment.add_argument("--revision", type=int, help="Current environment revision")
+    environment.add_argument("--reason")
+    environment.add_argument("--confirm", action="store_true")
+    environment.set_defaults(func=run_environment)
     jobs = commands.add_parser(
         "jobs", help="Inspect and explicitly purge completed WebUI job downloads"
     )
@@ -160,6 +175,11 @@ def add_parser(subparsers):
             command.add_argument("--format", choices=["csv", "jsonl"], default="csv")
             command.add_argument("--output", required=True)
         command.set_defaults(func=run_cli)
+
+
+def run_environment(args):
+    from .environment_api import offline
+    return offline(args)
 
 
 def run_jobs_cli(args):
@@ -245,7 +265,10 @@ def run(args):
         private_directory(settings.state)
         from .config import require_restoration_ready
         require_restoration_ready(settings.state)
-        with StateLock(settings.state / "server.lock"):
+        from .environments import startup
+        base = settings
+        with startup(base) as launch:
+            settings = launch.settings
             store = Store(settings.state)
             initialized = store.initialized()
             if initialized and settings.initial_password_file:
@@ -258,7 +281,7 @@ def run(args):
                 from .store import password_policy
 
                 password_policy(password)
-            cert, key, fingerprint = prepare_tls(settings)
+            cert, key, fingerprint = prepare_tls(base)
             family = socket.AF_INET6 if ":" in settings.host else socket.AF_INET
             with socket.socket(family, socket.SOCK_STREAM) as sock:
                 if os.name == "posix":
@@ -270,17 +293,29 @@ def run(args):
                 app = create_app(settings, store)
                 from contextlib import asynccontextmanager
 
+                from .shutdown import ShutdownGuard
+
+                guard = ShutdownGuard(app)
                 shutdown_complete = False
+                shutdown_error = None
 
                 @asynccontextmanager
                 async def lifespan(_):
-                    nonlocal shutdown_complete
+                    nonlocal shutdown_complete, shutdown_error
                     import asyncio
-                    from contextlib import suppress
 
-                    async def maintain_once():
+                    stopping = asyncio.Event()
+                    guard.wake = stopping.set
+
+                    async def pause(seconds):
                         try:
-                            more = await asyncio.to_thread(store.maintenance)
+                            await asyncio.wait_for(stopping.wait(), timeout=seconds)
+                        except asyncio.TimeoutError:
+                            pass
+
+                    async def maintain_once(*, startup=False):
+                        try:
+                            more = await asyncio.to_thread(store.maintenance, startup=startup)
                             return 1 if more else 3600
                         except (sqlite3.Error, WebUIError) as exc:
                             if isinstance(exc, WebUIError) and not exc.code.startswith(
@@ -294,8 +329,10 @@ def run(args):
                             return 60
 
                     async def maintenance(delay):
-                        while True:
-                            await asyncio.sleep(delay)
+                        while not stopping.is_set():
+                            await pause(delay)
+                            if stopping.is_set():
+                                break
                             delay = await maintain_once()
 
                     from .job_worker import Supervisor
@@ -304,7 +341,7 @@ def run(args):
                     await asyncio.to_thread(supervisor.reconcile)
 
                     async def dispatch_jobs():
-                        while True:
+                        while not stopping.is_set():
                             try:
                                 await asyncio.to_thread(supervisor.tick)
                             except (sqlite3.Error, WebUIError, OSError):
@@ -312,16 +349,17 @@ def run(args):
                                     "WEBUI_JOB_STORAGE: job の受付・実行管理を保留しました。",
                                     file=sys.stderr,
                                 )
-                            await asyncio.sleep(1)
+                            await pause(1)
 
+                    delay = await maintain_once(startup=True)
+                    launch.commit()
                     jobs_task = asyncio.create_task(dispatch_jobs())
-                    delay = await maintain_once()
                     maintenance_task = asyncio.create_task(maintenance(delay))
 
                     async def syslog_sender():
                         from .syslog import dispatch
 
-                        while True:
+                        while not stopping.is_set():
                             try:
                                 await asyncio.to_thread(dispatch, store)
                             except sqlite3.Error:
@@ -329,20 +367,21 @@ def run(args):
                                     "WEBUI_SYSLOG_STORAGE: syslog queue の処理に失敗しました。",
                                     file=sys.stderr,
                                 )
-                            await asyncio.sleep(1)
+                            await pause(1)
 
-                    import threading
-                    retention_stop = threading.Event()
+                    retention_stop = guard.stopping
 
                     async def retention_scheduler():
                         from .storage_management import tick
+                        from .recovery_state import cleanup as cleanup_recovery
                         from ..operation import OperationError
                         while not retention_stop.is_set():
                             try:
+                                await asyncio.to_thread(cleanup_recovery, store)
                                 await asyncio.to_thread(tick, store, retention_stop.is_set)
                             except (sqlite3.Error, WebUIError, OSError, OperationError, ValueError):
                                 print("WEBUI_STORAGE_RETENTION: 保存データの定期整理を保留しました。", file=sys.stderr)
-                            await asyncio.to_thread(retention_stop.wait, 60)
+                            await pause(60)
 
                     retention_task = asyncio.create_task(retention_scheduler())
                     sender_task = asyncio.create_task(syslog_sender())
@@ -388,23 +427,29 @@ def run(args):
                     try:
                         yield
                     finally:
+                        # Cancelling to_thread does not stop a running SQLite
+                        # operation. Wake the schedulers and drain their work.
+                        stopping.set()
                         retention_stop.set()
-                        await retention_task
-                        jobs_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await jobs_task
-                        await asyncio.to_thread(supervisor.close)
-                        sender_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await sender_task
-                        maintenance_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await maintenance_task
+                        try:
+                            await asyncio.gather(jobs_task, retention_task, sender_task, maintenance_task)
+                        finally:
+                            try:
+                                await asyncio.to_thread(supervisor.close)
+                            except (sqlite3.Error, WebUIError) as exc:
+                                code = getattr(exc, "sqlite_errorcode", None)
+                                reason = f"SQLite code: {code}" if code is not None else getattr(exc, "code", "SQLite")
+                                shutdown_error = WebUIError(
+                                    "WEBUI_JOB_STORAGE",
+                                    f"ジョブの停止記録を保存できませんでした（{reason}）。"
+                                    "再起動後に実行履歴を確認してから再操作してください。",
+                                )
+                                print(f"{shutdown_error.code}: {shutdown_error}", file=sys.stderr)
                         shutdown_complete = True
 
                 app.router.lifespan_context = lifespan
                 config = uvicorn.Config(
-                    app,
+                    guard,
                     host=settings.host,
                     port=settings.port,
                     loop="asyncio",
@@ -424,6 +469,10 @@ def run(args):
                     # Uvicorn re-raises SIGINT after completing lifespan shutdown.
                     if not shutdown_complete:
                         raise
+                if shutdown_error:
+                    return 2
+                if launch.prior and not launch.committed:
+                    raise WebUIError("WEBUI_ENVIRONMENT", "起動が完了しませんでした。前環境で再起動してください。")
         return 0
     except (WebUIError, LockError) as exc:
         print(f"{exc.code}: {exc}", file=sys.stderr)

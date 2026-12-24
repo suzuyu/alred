@@ -86,6 +86,13 @@ def capture(folder, members, metadata, *, check, policy=DEFAULT):
                 with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=1) as original:
                     with sqlite3.connect(target) as copied:
                         original.backup(copied, pages=256, progress=progress, sleep=0.05)
+                        if item["path"] == "web/accounts.sqlite3" and copied.execute("SELECT 1 FROM sqlite_master WHERE name='ai_settings'").fetchone():
+                            from .webui.ai_store import scrub
+                            copied.execute("PRAGMA secure_delete=ON")
+                            scrub(copied)
+                            copied.commit()
+                            copied.execute("VACUUM")
+                            copied.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 _integrity(target)
             else:
                 fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

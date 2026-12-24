@@ -1,5 +1,5 @@
 import { build } from "esbuild";
-import { mkdir, writeFile, readFile, rm, copyFile } from "node:fs/promises";
+import { mkdir, writeFile, readFile, rm, copyFile, readdir } from "node:fs/promises";
 const out = "../alred/webui/static";
 const contract = JSON.parse(
   await readFile("../alred/webui/data/ui-contract.json", "utf8"),
@@ -8,6 +8,9 @@ await rm(out + "/assets", { recursive: true, force: true });
 const result = await build({
   entryPoints: ["src/main.tsx"],
   bundle: true,
+  format: "esm",
+  splitting: true,
+  chunkNames: "part-[hash]",
   minify: true,
   metafile: true,
   outdir: out + "/assets",
@@ -19,6 +22,9 @@ const result = await build({
     ".ttf": "file",
     ".eot": "file",
     ".svg": "file",
+    ".png": "file",
+    ".html": "text",
+    ".txt": "text",
   },
   define: {
     "process.env.NODE_ENV": '"production"',
@@ -27,21 +33,28 @@ const result = await build({
   legalComments: "external",
 });
 const entries = Object.entries(result.metafile.outputs);
-const js = entries.find(([p, v]) => v.entryPoint)?.[0];
+const js = entries.find(([p, v]) => v.entryPoint === "src/main.tsx")?.[0];
 const css = entries.find(([p]) => p.endsWith(".css"))?.[0];
 await mkdir(out, { recursive: true });
 await mkdir(out + "/assets/swagger", { recursive: true });
-for (const file of [
-  "swagger-ui-bundle.js",
-  "swagger-ui.css",
-  "swagger-ui-bundle.js.LICENSE.txt",
-  "LICENSE",
-  "NOTICE",
-]) {
-  await copyFile(
-    "node_modules/swagger-ui-dist/" + file,
-    out + "/assets/swagger/" + file,
-  );
+// Use the browser module so the sanitizer is resolved from the lockfile.
+const swagger = await build({
+  stdin: {
+    contents: 'import SwaggerUI from "swagger-ui"; window.SwaggerUIBundle = SwaggerUI;',
+    resolveDir: process.cwd(),
+  },
+  bundle: true,
+  platform: "browser",
+  format: "iife",
+  minify: true,
+  legalComments: "external",
+  metafile: true,
+  outfile: out + "/assets/swagger/swagger-ui-bundle.js",
+});
+const outputs = { ...result.metafile.outputs, ...swagger.metafile.outputs };
+await copyFile("node_modules/swagger-ui/dist/swagger-ui.css", out + "/assets/swagger/swagger-ui.css");
+for (const file of ["LICENSE", "NOTICE"]) {
+  await copyFile("node_modules/swagger-ui/" + file, out + "/assets/swagger/" + file);
 }
 for (const file of ["api-reference.js", "api-reference.css"]) {
   await copyFile("src/" + file, out + "/assets/swagger/" + file);
@@ -52,60 +65,58 @@ await writeFile(
   out + "/index.html",
   `<!doctype html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>alred</title><link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/assets/${css.split("/").pop()}"></head><body><div id="root"></div><script type="module" src="/assets/${js.split("/").pop()}"></script></body></html>`,
 );
-const deps = [
-  "@patternfly/react-core",
-  "@patternfly/react-styles",
-  "@patternfly/react-icons",
-  "@patternfly/patternfly",
-  "react",
-  "react-dom",
-  "scheduler",
-  "react-is",
-  "tslib",
-  "@patternfly/react-tokens",
-  "tabbable",
-  "attr-accept",
-  "file-selector",
-  "js-tokens",
-  "loose-envify",
-  "prop-types",
-  "react-dropzone",
-  "focus-trap",
-  "@xyflow/react",
-  "@xyflow/system",
-  "classcat",
-  "zustand",
-  "use-sync-external-store",
-  "d3-drag",
-  "d3-dispatch",
-  "d3-selection",
-  "d3-interpolate",
-  "d3-color",
-  "d3-zoom",
-  "d3-transition",
-  "d3-ease",
-  "d3-timer",
-  "swagger-ui-dist",
-];
+// Derive notices and the release inventory from the same shipped inputs.
+const packages = new Set();
+for (const { inputs } of Object.values(outputs)) {
+  for (const [input, use] of Object.entries(inputs)) {
+    const match = input.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//);
+    if (use.bytesInOutput && match) packages.add(match[1].slice("node_modules/".length));
+  }
+}
+const components = [];
 let notices = "alred WebUI bundled dependency licenses\n";
-notices +=
-  "\n--- Swagger UI distribution NOTICE / bundled dependency licenses ---\n" +
-  (await readFile("node_modules/swagger-ui-dist/NOTICE", "utf8")) +
-  "\n" +
-  (await readFile(
-    "node_modules/swagger-ui-dist/swagger-ui-bundle.js.LICENSE.txt",
-    "utf8",
-  ));
-for (const dep of deps) {
-  for (const file of ["LICENSE", "LICENSE.txt", "LICENSE.md"]) {
-    try {
-      notices +=
-        `\n--- ${dep} ---\n` +
-        (await readFile("node_modules/" + dep + "/" + file, "utf8"));
-      break;
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
+notices += await readFile(out + "/assets/swagger/swagger-ui-bundle.js.LEGAL.txt", "utf8");
+const extraMIT = await readFile("licenses/Swagger-dependencies-MIT.txt", "utf8");
+const sharedNotices = new Map();
+for (const directory of [...packages].sort()) {
+  const root = "node_modules/" + directory;
+  const pkg = JSON.parse(await readFile(root + "/package.json", "utf8"));
+  const { name, version } = pkg;
+  const license = pkg.license ?? pkg.licenses?.[0]?.type;
+  const files = await readdir(root);
+  const file = files.find((f) => /^license(?:-MIT)?(?:\.txt|\.md)?$/i.test(f));
+  let text;
+  if (file) {
+    text = await readFile(root + "/" + file, "utf8");
+  } else if (name === "@patternfly/chatbot" && version === "6.7.0") {
+    text = await readFile("licenses/PatternFly-Chatbot-MIT.txt", "utf8");
+  } else if (name.startsWith("@swagger-api/apidom-") && files.includes("LICENSES")) {
+    const dir = root + "/LICENSES/";
+    const names = (await readdir(dir)).sort();
+    if (!names.includes("Apache-2.0.txt") || !files.includes("NOTICE")) {
+      throw new Error("Incomplete ApiDOM notices for " + name);
     }
+    text = await Promise.all(names.map((f) => readFile(dir + f, "utf8"))).then((v) => v.join("\n"));
+  } else if (name === "short-unique-id" && version === "5.3.2" && license === "Apache-2.0") {
+    text = "Copyright (c) 2018-2025 Short Unique ID Contributors\n" +
+      (await readFile("node_modules/swagger-ui/LICENSE", "utf8"));
+  } else if (license === "MIT" && ["format@0.2.2", "toggle-selection@1.0.6"].includes(name + "@" + version)) {
+    text = extraMIT;
+  }
+  if (!license || !text?.trim()) throw new Error("Missing license for " + name + " " + version);
+  components.push({ name, version, license });
+  notices += `\n--- ${name} ${version} (${license}) ---\n`;
+  if (files.includes("NOTICE")) text = (await readFile(root + "/NOTICE", "utf8")) + "\n" + text;
+  if (!sharedNotices.has(text)) {
+    sharedNotices.set(text, name + " " + version);
+    notices += text;
+  } else {
+    notices += "Same license and notices as " + sharedNotices.get(text) + ".\n";
+  }
+}
+for (const name of ["swagger-ui", "dompurify"]) {
+  if (!components.some((pkg) => pkg.name === name)) {
+    throw new Error("Missing Swagger UI dependency: " + name);
   }
 }
 for (const file of [
@@ -125,24 +136,14 @@ notices +=
   (await readFile("licenses/RedHatFont-OFL.txt", "utf8"));
 await writeFile(out + "/THIRD_PARTY_LICENSES.txt", notices);
 
+await writeFile(
+  out + "/assets/LICENSE.txt",
+  (await readFile("../LICENSE", "utf8")) + "\n" + notices,
+);
+
 // The release build keeps its input and output inventory outside the shipped UI.
 if (process.env.ALRED_WEB_INVENTORY) {
   const { createHash } = await import("node:crypto");
-  const { readdir } = await import("node:fs/promises");
-  const packages = new Set(["swagger-ui-dist"]);
-  for (const { inputs } of Object.values(result.metafile.outputs)) {
-    for (const [input, use] of Object.entries(inputs)) {
-      const match = input.match(/^(.*node_modules\/(?:@[^/]+\/)?[^/]+)\//);
-      if (use.bytesInOutput && match) packages.add(match[1].slice("node_modules/".length));
-    }
-  }
-  const components = [];
-  for (const directory of [...packages].sort()) {
-    const { name, version, license } = JSON.parse(
-      await readFile("node_modules/" + directory + "/package.json", "utf8"),
-    );
-    components.push({ name, version, license });
-  }
   const files = {};
   async function capture(relative) {
     for (const entry of await readdir(out + "/" + relative, { withFileTypes: true })) {
@@ -153,5 +154,5 @@ if (process.env.ALRED_WEB_INVENTORY) {
     }
   }
   await capture("");
-  await writeFile(process.env.ALRED_WEB_INVENTORY, JSON.stringify({ components, files, outputs: result.metafile.outputs }));
+  await writeFile(process.env.ALRED_WEB_INVENTORY, JSON.stringify({ components, files, outputs }));
 }

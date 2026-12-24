@@ -9,12 +9,14 @@ import {
 type Request = (path: string, body?: object) => Promise<any>;
 
 export function DeviceAccess({
+  reauthenticating,
   project,
   scope,
   request,
   onChange,
   manage,
 }: {
+  reauthenticating: boolean;
   project: string;
   scope: string;
   request: Request;
@@ -38,14 +40,19 @@ export function DeviceAccess({
   current.current = request;
   changed.current = onChange;
   useEffect(() => {
-    const ticket = ++generation.current;
-    let timer: number;
     setReservation(false);
     setValue(null);
     setError("");
     setBusy(false);
     mutating.current = false;
     changed.current("none");
+  }, [project, scope]);
+  useEffect(() => {
+    const ticket = ++generation.current;
+    let timer: number;
+    // The server has rotated the cookie, but the response can take minutes.
+    // Pause polling without changing the selected mode in other forms.
+    if (reauthenticating) return;
     async function poll() {
       const version = sequence.current;
       try {
@@ -73,7 +80,7 @@ export function DeviceAccess({
       ++generation.current;
       window.clearTimeout(timer);
     };
-  }, [project, scope]);
+  }, [project, scope, reauthenticating]);
   async function change(mode: string) {
     if (mode === "write") {
       setReservation(true);
@@ -138,7 +145,7 @@ export function DeviceAccess({
       <FormSelect
         id="header-device-access"
         value={value?.mode || "none"}
-        isDisabled={!project || !value || busy}
+        isDisabled={reauthenticating || !project || !value || busy}
         onChange={(_, mode) => void change(mode)}
       >
         <FormSelectOption
@@ -156,7 +163,8 @@ export function DeviceAccess({
           isDisabled={!value?.can_write}
         />
       </FormSelect>
-      {(value?.can_write || lease || error) && (
+      {project && reauthenticating && <small>変更予約：再認証後に更新</small>}
+      {!reauthenticating && (value?.can_write || lease || error) && (
         <Button
           variant="link"
           className={
@@ -170,7 +178,7 @@ export function DeviceAccess({
           変更予約：{reservationLabel}
         </Button>
       )}
-      {value?.can_write && (
+      {!reauthenticating && value?.can_write && (
         <Button variant="link" onClick={() => setReservation(true)}>
           変更予約を管理
         </Button>

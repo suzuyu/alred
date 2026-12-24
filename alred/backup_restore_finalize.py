@@ -136,7 +136,7 @@ def conditions(folder):
     with sqlite3.connect(database.as_uri()+'?mode=ro', uri=True) as db:
         metadata = dict(db.execute('SELECT key,value FROM metadata'))
         marker = json.loads(read_private(folder/'web/initialized.json'))
-        if metadata.get('schema_version') not in {'9','10'} or marker != dict(schema_version=int(metadata['schema_version']), database_id=metadata.get('database_id')):
+        if metadata.get('schema_version') not in {'9','10','11','12','13'} or marker != dict(schema_version=int(metadata['schema_version']), database_id=metadata.get('database_id')):
             fail('復元 DB と初期化 identity が一致しません。')
         if (db.execute('PRAGMA foreign_key_check').fetchall()
                 or not db.execute('SELECT 1 FROM users WHERE initial_admin=1 AND enabled=1').fetchone()

@@ -14,8 +14,8 @@ def read(db, user_id):
 
 
 def access(store, token, value=None):
-    with store.transaction() as db:
-        actor, failure = store._session(db, token)
+    with store.read_snapshot() if value is None else store.transaction() as db:
+        actor, failure = store._session(db, token, readonly=value is None)
         if failure:
             raise failure
         current = read(db, actor["user_id"])

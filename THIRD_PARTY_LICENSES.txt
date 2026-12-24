@@ -45,12 +45,13 @@ Licenses: pyzipper MIT and Python Software Foundation; pycryptodomex public doma
 Used for standard WinZip AES-256 AE-2 streaming backup envelopes.
 Full notices are included in alred/webui/data/PYTHON_LICENSES.txt.
 
-swagger-ui-dist
----------------
-Version: 5.33.0 (frontend/package-lock.json)
+swagger-ui
+----------
+Version: 5.36.0 (frontend/package-lock.json)
 License: Apache-2.0; bundled dependency notices are distributed with the assets.
 Used for the offline, authenticated, read-only API reference.
-See alred/webui/static/assets/swagger/LICENSE, NOTICE and swagger-ui-bundle.js.LICENSE.txt.
+See alred/webui/static/assets/swagger/LICENSE, NOTICE and swagger-ui-bundle.js.LEGAL.txt.
+See alred/webui/static/THIRD_PARTY_LICENSES.txt for bundled dependencies.
 
 Expat (standard Linux binary)
 -----------------------------
@@ -84,3 +85,8 @@ For CPython, OpenSSL, the PyInstaller bootloader and runtime hooks, and Python
 wheel dependencies, see packaging/linux/RUNTIME_NOTICES.txt in the release source
 or RUNTIME_NOTICES.txt inside the standard binary. The file also indexes the
 Python notices already included elsewhere in the binary.
+
+WebUI MCP transport (Linux)
+mcp, mcp-types, httpcore2, httpx2, opentelemetry-api, PyJWT,
+python-multipart, sse-starlette and truststore.
+Exact versions and license notices: alred/webui/data/PYTHON_LICENSES.txt.

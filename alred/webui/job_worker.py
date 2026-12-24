@@ -75,13 +75,20 @@ def checkpoint(jobs, ident, claim, *, start=False, on_activity=None):
             raise Stopped()
         if on_activity is not None:
             on_activity(db)
-        return dict(row)
+        record = dict(row)
+        if start:
+            from .exception_evidence import eligible_job
+            if eligible_job(json.loads(row["payload"])):
+                from .exception_application import frozen
+                record["check_rules"] = frozen(jobs, db, row["project"], time.time())
+        return record
 
 
 def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_activity=None):
     lease = None
     progress = None
     journal = None
+    publish_answer = None
     try:
         row = checkpoint(jobs, ident, claim, start=True)
         if row is None:
@@ -96,7 +103,14 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
         folder = jobs.folder(ident, payload)
         private_directory(folder)
         offline = payload.get("kind") in {"route-diff", "health-snapshot"}
-        if payload.get('kind') == 'overlay-auto':
+        if payload.get("kind") == "ai-turn":
+            from .ai_turns import execute
+            def ai_check():
+                if checkpoint(jobs, ident, claim, on_activity=on_activity) is None:
+                    raise Cancelled()
+            publish_answer = execute(jobs, ident, ai_check)
+            result, data = {}, None
+        elif payload.get('kind') == 'overlay-auto':
             from .overlay_auto import execute
             if runtime_source is not None:
                 from ..runtime_config import load_runtime_config
@@ -310,14 +324,15 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
         elif offline:
             from .offline_analysis import execute
             last_check = [0.0]
-            def check(storage=True):
-                if payload.get("input_source") != "device" and time.monotonic() - last_check[0] < 0.25:
+            def check(*, archive=False):
+                # ZIP creation controls its own polling and forces a final check.
+                if not archive and payload.get("input_source") != "device" and time.monotonic() - last_check[0] < 0.25:
                     return
                 last_check[0] = time.monotonic()
                 try:
                     if checkpoint(jobs, ident, claim, on_activity=on_activity) is None:
                         raise Cancelled()
-                    if storage:
+                    if not archive:
                         require_capacity(jobs.store, path=folder, additional_bytes=8 * 1024**2)
                     if payload.get("input_source") == "device":
                         from .device_collection import verify_inputs
@@ -333,7 +348,7 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                     if payload.get("input_source") == "device":
                         raise CollectionStopped(getattr(exc, "code", "collection_stopped")) from None
                     raise
-            check.archive = lambda: check(storage=False)
+            check.archive = lambda: check(archive=True)
             if payload.get("input_source") == "device":
                 credentials = credentials or jobs.credentials.take(ident)
                 from .device_execution import secret_execution
@@ -396,6 +411,9 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        if "check_rules" in row:
+            from .exception_application import evaluate as evaluate_rules, publish as publish_rules
+            assessments = evaluate_rules(jobs, row, payload, folder, result)
         # A completed file is not published until authorization/cancel is checked atomically.
         with jobs.store.transaction() as db:
             current = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
@@ -410,6 +428,10 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
             elif not jobs.eligible(db, current):
                 jobs.transition(db, current, "unknown" if payload.get("mutation") else "failed", error="permission_changed")
             else:
+                if "check_rules" in row:
+                    publish_rules(jobs, db, row, payload, result, assessments)
+                if publish_answer is not None:
+                    publish_answer(db)
                 jobs.transition(db, current, "succeeded", result=result)
         lease.release()
         return 0
@@ -459,6 +481,14 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                 and row["state"] in ACTIVE
                 and row["claim_hash"] == hashlib.sha256(claim.encode()).hexdigest()
             ):
+                if json.loads(row["payload"]).get("kind") == "ai-turn":
+                    from .ai_provider import InvalidDecision
+
+                    if isinstance(exc, InvalidDecision):
+                        db.execute(
+                            "UPDATE ai_activity SET detail=json_set(detail,'$.invalid_decision',?) WHERE id=?",
+                            (exc.issue, ident),
+                        )
                 jobs.transition(
                     db, row, "unknown" if json.loads(row["payload"]).get("mutation") and not (location_not_started or managed_not_started or isinstance(exc, RollbackPublicationError)) else "failed", result={"managed_preflight": {"not_started": True}} if managed_not_started else None, error="WEBUI_EVIDENCE_VALIDATION" if isinstance(exc, EvidencePackageError) else getattr(exc, "code", "WEBUI_JOB_STORAGE")
                 )
@@ -499,6 +529,13 @@ def exited_state(row):
             and payload.get("action") in {"after", "verify-rollback"}):
         return "failed"
     return "unknown"
+
+
+SHUTDOWN_STORAGE_SECONDS = 10
+WORKER_GRACE_SECONDS = 10
+
+
+_QUEUED = " FROM jobs WHERE state='queued' AND json_extract(payload,'$.auto_parent') IS NULL"
 
 
 class Supervisor:
@@ -549,17 +586,19 @@ class Supervisor:
         with self.mutex:
             return self._tick()
 
+    def _record_exit(self, db, ident, *, exited=True):
+        row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+        if row["state"] in ACTIVE:
+            self.jobs.transition(
+                db, row, exited_state(row) if exited else "unknown",
+                error="worker_exited_without_result" if exited else "shutdown_grace_exceeded",
+            )
+
     def _tick(self):
         for ident, child in list(self.children.items()):
             if child.poll() is not None:
                 with self.jobs.store.transaction() as db:
-                    row = db.execute(
-                        "SELECT * FROM jobs WHERE id=?", (ident,)
-                    ).fetchone()
-                    if row["state"] in ACTIVE:
-                        self.jobs.transition(
-                            db, row, exited_state(row), error="worker_exited_without_result"
-                        )
+                    self._record_exit(db, ident)
                 del self.children[ident]
         if not self.stopping and time.monotonic() >= self.cleanup_at:
             from .temporary_analysis import cleanup
@@ -569,10 +608,12 @@ class Supervisor:
             self.cleanup_at = time.monotonic() + 60
         if self.stopping or len(self.children) >= 2:
             return
+        # The read is only a hint. Select the current head again under BEGIN IMMEDIATE.
+        with self.jobs.store.read_snapshot() as db:
+            if not db.execute("SELECT 1" + _QUEUED + " LIMIT 1").fetchone():
+                return
         with self.jobs.store.transaction() as db:
-            row = db.execute(
-                "SELECT * FROM jobs WHERE state='queued' AND json_extract(payload,'$.auto_parent') IS NULL ORDER BY created,id LIMIT 1"
-            ).fetchone()
+            row = db.execute("SELECT *" + _QUEUED + " ORDER BY created,id LIMIT 1").fetchone()
             if not row:
                 return
             require_capacity(self.jobs.store, additional_bytes=64 * 1024**2)
@@ -656,29 +697,51 @@ class Supervisor:
         with self.mutex:
             return self._close()
 
+    def _shutdown_write(self, update, deadline):
+        # Only replay local state changes. Store closes the failed transaction
+        # before retry, including when a reader blocked COMMIT.
+        while True:
+            remaining = max(0, deadline - time.monotonic())
+            try:
+                with self.jobs.store.transaction("shutdown", timeout=min(1, remaining)) as db:
+                    update(db)
+                return
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0) & 255
+                remaining = deadline - time.monotonic()
+                if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or remaining <= 0:
+                    raise
+                time.sleep(min(0.05, remaining))
+
+    def _request_stop(self, db):
+        for row in db.execute(
+            "SELECT * FROM jobs WHERE state IN ('queued','running')"
+        ).fetchall():
+            self.jobs.transition(
+                db, row, "cancelled" if row["state"] == "queued" else "cancel_requested",
+                error="service_stopping",
+            )
+
     def _close(self):
         self.stopping = True
         with self.jobs.credentials.mutex:
             self.jobs.credentials.items.clear()
-        with self.jobs.store.transaction() as db:
-            for row in db.execute(
-                "SELECT * FROM jobs WHERE state IN ('queued','running')"
-            ).fetchall():
-                self.jobs.transition(
-                    db,
-                    row,
-                    "cancelled" if row["state"] == "queued" else "cancel_requested",
-                    error="service_stopping",
-                )
-        deadline = time.monotonic() + 10
-        while self.children and time.monotonic() < deadline:
-            self.tick()
+        deadline = time.monotonic() + SHUTDOWN_STORAGE_SECONDS
+        self._shutdown_write(self._request_stop, deadline)
+        if not self.children:
+            return
+        started = time.monotonic()
+        pending = set(self.children)
+        while pending:
+            pending = {ident for ident in pending if self.children[ident].poll() is None}
+            if not pending or time.monotonic() - started >= WORKER_GRACE_SECONDS:
+                break
             time.sleep(0.05)
         # Never signal a reused/unverified PID. Children beyond the grace period self-stop at checkpoints.
-        with self.jobs.store.transaction() as db:
+        def finish(db):
             for ident in self.children:
-                row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
-                if row["state"] in ACTIVE:
-                    self.jobs.transition(
-                        db, row, "unknown", error="shutdown_grace_exceeded"
-                    )
+                self._record_exit(db, ident, exited=ident not in pending)
+
+        self._shutdown_write(finish, deadline + (time.monotonic() - started))
+        for ident in self.children.keys() - pending:
+            del self.children[ident]

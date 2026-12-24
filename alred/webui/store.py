@@ -18,6 +18,7 @@ import threading
 import time
 import unicodedata
 
+from .ai_store import SCHEMA as AI_SCHEMA
 from .job_schema import SCHEMA as JOB_SCHEMA
 from .syslog import SCHEMA as SYSLOG_SCHEMA
 from .audit_usage import SCHEMA as AUDIT_USAGE_SCHEMA
@@ -74,7 +75,7 @@ CREATE TABLE dci_members (dci_id TEXT NOT NULL REFERENCES scopes(id), member_id 
     + ";"
     + JOB_SCHEMA
     + ";".join(AUDIT_USAGE_SCHEMA)
-    + ";"
+    + ";" + AI_SCHEMA
 )
 
 
@@ -150,12 +151,16 @@ class Store:
     def __init__(self, state: Path, clock=time.time):
         self.state, self.path, self.clock = state, state / "accounts.sqlite3", clock
         self.hash_slots = threading.BoundedSemaphore(2)
+        self.mcp_audit_lock = threading.Lock()
         self.dummy_hash = HASHER.hash(secrets.token_urlsafe(32))
         self.maintenance_at = 0
 
     @contextmanager
     def read_connection(self):
         """Release the SQLite reader between queries, including during file I/O."""
+        from .shutdown import poll_checkpoint
+
+        poll_checkpoint()
         connection = sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             connection.row_factory = sqlite3.Row
@@ -174,7 +179,7 @@ class Store:
     def transaction(self, component="store", *, timeout=5):
         from .storage_error import transaction_diagnostic
         began = time.monotonic()
-        acquired = None
+        acquired = ending = None
         outcome, code = "begin_failed", None
         connection = None
         try:
@@ -187,6 +192,7 @@ class Store:
             try:
                 yield connection
             except BaseException as exc:
+                ending = time.monotonic()
                 code = getattr(exc, "sqlite_errorcode", None)
                 try:
                     connection.rollback()
@@ -195,6 +201,7 @@ class Store:
                     code = getattr(rollback_error, "sqlite_errorcode", code)
                 raise
             else:
+                ending = time.monotonic()
                 outcome = "commit_failed"
                 connection.commit()
                 outcome = "commit"
@@ -202,12 +209,13 @@ class Store:
             code = getattr(exc, "sqlite_errorcode", code)
             raise
         finally:
+            closing = time.monotonic()
             try:
                 if connection is not None:
                     connection.close()
             finally:
                 finished = time.monotonic()
-                transaction_diagnostic(component, began, acquired, finished, outcome, code)
+                transaction_diagnostic(component, began, acquired, finished, outcome, code, ending, closing)
 
     def initialized(self):
         marker = self.state / "initialized.json"
@@ -231,7 +239,7 @@ class Store:
                 metadata = dict(db.execute("SELECT key,value FROM metadata"))
                 if (
                     metadata.get("schema_version")
-                    not in {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}
+                    not in {"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"}
                     or not db.execute(
                         "SELECT 1 FROM users WHERE initial_admin=1"
                     ).fetchone()
@@ -281,7 +289,26 @@ class Store:
                 version = 9
             if version == 9:
                 self._migrate_schema_nine()
-            expected["schema_version"] = 10
+                version = 10
+            if version == 10:
+                self._migrate_schema_ten()
+                version = 11
+            if version == 11:
+                self._migrate_schema_eleven()
+                version = 12
+            from . import exception_store
+            if version == 12:
+                self._backup_schema(12)
+                with self.transaction() as db:
+                    if db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] != "12":
+                        raise ValueError("Schema changed during migration")
+                    exception_store.install(db)
+                    db.execute("UPDATE metadata SET value='13' WHERE key='schema_version'")
+                    self.audit(db, None, "schema.migrate", "success", "12->13")
+            else:
+                with self.transaction() as db:
+                    exception_store.validate(db)
+            expected["schema_version"] = 13
             if marker_data != expected:
                 atomic_private(marker, json.dumps(expected).encode())
         except (sqlite3.Error, ValueError, KeyError) as exc:
@@ -471,8 +498,17 @@ class Store:
             for statement in JOB_SCHEMA.split(";"):
                 if statement.strip():
                     db.execute(statement)
-            names = ",".join(columns)
-            db.execute(f"INSERT INTO jobs(rowid,{names}) SELECT rowid,{names} FROM jobs_v8")
+            # An original v8 table lacks retention columns. Earlier upgrade
+            # steps may also have initialized the full table from JOB_SCHEMA.
+            target = [r[1] for r in db.execute("PRAGMA table_info(jobs)")]
+            if columns == target:
+                db.execute("""INSERT INTO jobs(rowid,id,actor,project,request_key,request_hash,payload,state,revision,created,updated,claim_hash,manager,worker,result,error,expires_at,purge_pending,purged_at)
+                              SELECT rowid,id,actor,project,request_key,request_hash,payload,state,revision,created,updated,claim_hash,manager,worker,result,error,expires_at,purge_pending,purged_at FROM jobs_v8""")
+            elif columns == target[:target.index("expires_at")]:
+                db.execute("""INSERT INTO jobs(rowid,id,actor,project,request_key,request_hash,payload,state,revision,created,updated,claim_hash,manager,worker,result,error)
+                              SELECT rowid,id,actor,project,request_key,request_hash,payload,state,revision,created,updated,claim_hash,manager,worker,result,error FROM jobs_v8""")
+            else:
+                raise ValueError("Unexpected schema 8 jobs columns")
             db.execute("DROP TABLE jobs_v8")
             if db.execute("PRAGMA foreign_key_check").fetchone():
                 raise ValueError("Invalid migrated reference")
@@ -500,6 +536,31 @@ class Store:
             db.execute("UPDATE metadata SET value='10' WHERE key='schema_version'")
             self.audit(db, None, 'schema.migrate', 'success', '9->10')
 
+    def _migrate_schema_ten(self):
+        self._backup_schema(10)
+        with self.transaction() as db:
+            if db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] != "10":
+                raise ValueError("Schema changed during migration")
+            from .ai_store import migrate
+            migrate(db)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("Invalid AI migration")
+            db.execute("UPDATE metadata SET value='11' WHERE key='schema_version'")
+            self.audit(db,None,"schema.migrate","success","10->11")
+
+    def _migrate_schema_eleven(self):
+        from .ai_store import migrate_management
+
+        self._backup_schema(11)
+        with self.transaction() as db:
+            if db.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()[0] != "11":
+                raise ValueError("Schema changed during migration")
+            migrate_management(db)
+            if db.execute("PRAGMA foreign_key_check").fetchone():
+                raise ValueError("Invalid AI management migration")
+            db.execute("UPDATE metadata SET value='12' WHERE key='schema_version'")
+            self.audit(db, None, "schema.migrate", "success", "11->12")
+
     def initialize(self, password):
         password_policy(password)
         encoded = HASHER.hash(password)
@@ -513,11 +574,15 @@ class Store:
         identity = secrets.token_hex(16)
         try:
             db.executescript("BEGIN IMMEDIATE;" + SCHEMA)
+            from . import exception_store
+            exception_store.install(db)
             db.executemany(
                 "INSERT INTO metadata VALUES (?,?)",
                 [
-                    ("schema_version", "10"),
+                    ("schema_version", "13"),
                     ("database_id", identity),
+                    ("ai_auto_save", "1"),
+                    ("ai_history_limits", '{"days":30,"questions":500,"mib":100}'),
                     ("csrf_key", secrets.token_hex(32)),
                 ],
             )
@@ -538,7 +603,7 @@ class Store:
             db.close()
         atomic_private(
             self.state / "initialized.json",
-            json.dumps({"schema_version": 10, "database_id": identity}).encode(),
+            json.dumps({"schema_version": 13, "database_id": identity}).encode(),
         )
 
     def audit(self, db, actor, action, outcome, detail=""):
@@ -558,14 +623,17 @@ class Store:
         if now - self.maintenance_at >= 3600:
             from .audit_settings import maintain
 
+            from .ai_usage import cleanup
+
             more = maintain(self, db)
+            more = cleanup(db, now) or more
             db.execute("DELETE FROM failures WHERE at<=?", (now - 3600,))
             db.execute("DELETE FROM auth_requests WHERE at<=?", (now - 60,))
             return more
         return False
 
-    def maintenance(self):
-        with self.transaction() as db:
+    def maintenance(self, *, startup=False):
+        with self.transaction("startup_maintenance" if startup else "maintenance") as db:
             more = self.maintain(db)
             now = self.clock()
             db.execute(
@@ -577,7 +645,7 @@ class Store:
         return more
 
     def csrf_key(self):
-        with self.transaction() as db:
+        with self.read_snapshot() as db:
             return bytes.fromhex(
                 db.execute(
                     "SELECT value FROM metadata WHERE key='csrf_key'"
@@ -726,7 +794,7 @@ class Store:
         return token
 
     def login(self, name, password, ip):
-        with self.hashing(), self.transaction() as db:
+        with self.hashing(), self.transaction("login") as db:
             user = self.authenticate(db, username(name), password, ip)
             if user:
                 token = self.new_session(db, user)
@@ -811,7 +879,7 @@ class Store:
             if failure.code != "WEBUI_SESSION_EXPIRED":
                 raise failure
             # Revalidate expiry under the writer before revoking and auditing.
-        with self.transaction() as db:
+        with self.transaction("activity" if activity else "store") as db:
             result, failure = self._session(db, token, restricted, activity)
         if failure:
             raise failure
@@ -835,7 +903,7 @@ class Store:
         password_policy(new)
         failure = None
         new_token = None
-        with self.hashing(), self.transaction() as db:
+        with self.hashing(), self.transaction("password") as db:
             user = self.authenticate(db, session["username"], current, ip)
             if not user:
                 failure = WebUIError("WEBUI_LOGIN_FAILED", "本人確認できません。", 401)

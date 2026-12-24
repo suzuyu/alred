@@ -2,6 +2,7 @@
 
 利用する版を選ぶと、変更点、対応範囲、既知の制約、検証結果を確認できます。手元の版は `alred --version` で確認してください。公開済みの配布ファイルは GitHub から取得できます。[GitHub Releases](https://github.com/suzuyu/alred/releases)
 
-- [0.3.0a1 プレリリース候補](./0.3.0a1.md)
+- [0.4.0a1（アルファ版、公開準備中）](./0.4.0a1.md)
+- [0.3.0a1（alpha 版、2026 年 12 月 13 日公開）](./0.3.0a1.md)
 
 <!-- end-public-manual -->

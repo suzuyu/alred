@@ -23,13 +23,18 @@ class CollectionProgress:
         self.thread = threading.Thread(target=self.pump, name='collection-progress', daemon=True)
         self.thread.start()
 
-    def event(self, *, host=None, state=None, command=None, completed=False, phase=None, commands_total=None, commands_total_delta=0):
+    def event(self, *, host=None, state=None, command=None, completed=False, phase=None, commands_total=None, commands_total_delta=0, archive=None):
         with self.mutex:
             if self.failure:
                 raise self.failure
             phase_changed = bool(phase and phase != self.value['phase'])
             if phase:
                 self.value['phase'] = phase
+                if phase != 'archiving':
+                    self.value.pop('archive', None)
+            if archive is not None:
+                phase_changed |= archive['stage'] != self.value.get('archive', {}).get('stage')
+                self.value['archive'] = archive
             if host in self.value['hosts']:
                 item = self.value['hosts'][host]
                 if state:

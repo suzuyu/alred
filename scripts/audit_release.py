@@ -16,8 +16,13 @@ def package_key(ecosystem, name, version):
     return ecosystem, name, version
 
 
-def scan_input(binary, document):
+def scan_input(binary, document, *, tag=None):
     subject = document["metadata"]["component"]
+    if tag is not None and (
+        not re.fullmatch(r"\d+\.\d+\.\d+(?:(?:a|b|rc)\d+)?", tag)
+        or subject.get("version") != tag
+    ):
+        raise ValueError("Release tag does not match the published SBOM version")
     with binary.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if (
@@ -52,9 +57,12 @@ def scan_input(binary, document):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument(
+        "--tag", help="Verify the exact release tag against the SBOM before scanning"
+    )
     args = parser.parse_args()
     document = json.loads(Path(f"{args.binary}.cdx.json").read_text())
-    scan, expected = scan_input(args.binary, document)
+    scan, expected = scan_input(args.binary, document, tag=args.tag)
     with tempfile.TemporaryDirectory() as temp:
         sbom = Path(temp) / "packages.cdx.json"
         sbom.write_text(json.dumps(scan))

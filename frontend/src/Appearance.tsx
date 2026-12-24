@@ -1,6 +1,6 @@
+import { WaitingSettingsButton } from "./waiting/Settings";
 import React, { useEffect, useState } from "react";
 import {
-  MenuToggle,
   Button,
   Alert,
   Popover,
@@ -176,6 +176,7 @@ export function AppearanceMenu({ appearance: a }: { appearance: Appearance }) {
               自分の外観設定を保存
             </Button>
           )}
+          <WaitingSettingsButton close={() => setOpen(false)} />
           {a.systemOverride && (
             <p role="status">OS の高コントラスト設定を優先しています。</p>
           )}
@@ -187,13 +188,12 @@ export function AppearanceMenu({ appearance: a }: { appearance: Appearance }) {
         </div>
       }
     >
-      <MenuToggle
+      <Button
         aria-label="外観設定"
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-controls={open ? "appearance-options" : undefined}
-        isExpanded={open}
-        variant="default"
+        variant="control"
       >
         <svg
           className="appearance-icon"
@@ -214,7 +214,7 @@ export function AppearanceMenu({ appearance: a }: { appearance: Appearance }) {
             </>
           )}
         </svg>
-      </MenuToggle>
+      </Button>
     </Popover>
   );
 }

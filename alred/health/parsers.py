@@ -55,6 +55,7 @@ _INTERFACE_STATUS_ALIASES = {
     "disabled": "disabled",
     "err-disabled": "err-disabled",
     "inactive": "inactive",
+    "noopermem": "noOperMem",
     "sfpabsent": "sfpAbsent",
     "xcvrabsen": "sfpAbsent",
     "xcvrabsent": "sfpAbsent",
@@ -146,8 +147,12 @@ def parser_provenance(
     if device_type == "eos":
         from .eos import VERSION
         return {"parser": f"eos.{identifier}", "parser_version": VERSION}
+    if device_type == "nxos" and identifier in {"running_config", "ospf_neighbors"}:
+        return {"parser": f"nxos.{identifier}", "parser_version": "1.29"}
     if device_type == "nxos" and identifier == "startup_config":
         return {"parser": "nxos.startup_config", "parser_version": "1.0"}
+    if device_type == "nxos" and identifier == "interface_status":
+        return {"parser": "nxos.interface_status", "parser_version": "1.28"}
     if device_type == "nxos" and identifier == "bgp_l2vpn_evpn":
         return {"parser": "nxos.bgp_l2vpn_evpn", "parser_version": "1.28"}
     if device_type == "nxos" and identifier == "modules":
@@ -933,9 +938,9 @@ def _parse_interface_status(output: str) -> tuple[dict[str, Any], dict[str, Any]
             # The Status column alone cannot distinguish an administratively
             # down SVI. ``show interface brief`` owns that classification.
             continue
-        # An absent transceiver can mask either administrative state.
+        # Missing optics or operational members do not establish the admin state.
         admin_state = (
-            "unknown" if status == "sfpAbsent"
+            "unknown" if status in {"sfpAbsent", "noOperMem"}
             else "down" if status == "disabled"
             else "up"
         )
@@ -958,7 +963,7 @@ def _parse_interface_status(output: str) -> tuple[dict[str, Any], dict[str, Any]
 
 
 def _parse_interface_counters_table(
-    output: str,
+    output: str, *, verify_saved: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     text = _require_output(output)
     column_starts: list[int] | None = None
@@ -991,6 +996,11 @@ def _parse_interface_counters_table(
         interval_parts = fields[2].split("/")
         if len(interval_parts) == 1:
             interval_parts *= 2
+        if verify_saved and (
+            interface in interfaces
+            or any(not re.fullmatch(r"[0-9]{1,5}(?:\.0+)?", v) for v in interval_parts)
+        ):
+            raise ParserError("ambiguous saved counter row")
         if len(interval_parts) != 2:
             raise ParserError(f"invalid interface counter interval: {interface}")
         try:
@@ -1205,18 +1215,29 @@ def _parse_ospf_neighbors(
     for index, heading in enumerate(headings):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         block = text[heading.end() : end]
-        total_match = re.search(
-            r"Total number of neighbors:\s*(\d+)",
-            block,
-        )
+        totals = re.findall(r"(?m)^\s*Total number of neighbors:[ \t]*(\d{1,9})\s*$", block)
+        if len(totals) > 1:
+            raise ParserError("Duplicate OSPF neighbor total")
         neighbors: dict[str, Any] = {}
         for line in block.splitlines():
             fields = line.split()
-            if len(fields) < 7:
+            if not fields or fields[:2] == ["Neighbor", "ID"]:
                 continue
-            if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", fields[0]):
+            if line.strip().startswith("Total number of neighbors:"):
+                if not re.fullmatch(r"Total number of neighbors:\s*\d{1,9}", line.strip()):
+                    raise ParserError("Invalid OSPF neighbor total")
                 continue
+            # NX-OS can render FULL/- as a single token or split FULL/ and -.
+            if len(fields) < 6 or fields[0] in neighbors or not fields[1].isdigit():
+                raise ParserError("Invalid or duplicate OSPF neighbor row")
+            try:
+                ipaddress.IPv4Address(fields[0])
+                ipaddress.IPv4Address(fields[-2])
+            except ValueError as exc:
+                raise ParserError("Invalid OSPF neighbor address") from exc
             state = fields[2].split("/", 1)[0].upper()
+            if state not in {"FULL", "DOWN", "ATTEMPT", "INIT", "2WAY", "EXSTART", "EXCHANGE", "LOADING"}:
+                raise ParserError("Unknown OSPF neighbor state")
             neighbors[fields[0]] = {
                 "state": state,
                 "uptime": fields[-3],
@@ -1224,12 +1245,15 @@ def _parse_ospf_neighbors(
                 "interface": fields[-1],
             }
         key = f"{heading.group(1)}@{heading.group(2)}"
+        if key in processes or (totals and int(totals[0]) != len(neighbors)):
+            raise ParserError("Ambiguous or incomplete OSPF neighbor table")
+        if not totals and not neighbors:
+            raise ParserError("Empty OSPF table without a neighbor total")
         processes[key] = {
+            "total_observed": bool(totals),
             "process_id": heading.group(1),
             "vrf": heading.group(2),
-            "reported_total": (
-                int(total_match.group(1)) if total_match else len(neighbors)
-            ),
+            "reported_total": int(totals[0]) if totals else len(neighbors),
             "neighbors": neighbors,
         }
     return {

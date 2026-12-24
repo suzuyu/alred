@@ -477,8 +477,18 @@ def dispatch(store):
 
     if inspect_capacity(store.state, 64 * 1024)["status"] not in {"ok", "warning"}:
         return
-    with store.transaction() as db:
-        ids = [r[0] for r in db.execute("SELECT id FROM syslog_destinations")]
+    now = store.clock()
+    with store.read_snapshot() as db:
+        ids = [
+            row[0] for row in db.execute(
+                """SELECT d.id FROM syslog_destinations d WHERE EXISTS (
+                    SELECT 1 FROM syslog_outbox o
+                    WHERE o.destination=d.id AND o.next_at<=? AND o.lease_until<=?
+                      AND (o.test=1 OR d.enabled=1)
+                )""",
+                (now, now),
+            )
+        ]
     if ids:
         with ThreadPoolExecutor(max_workers=min(4, len(ids))) as pool:
             list(pool.map(lambda ident: deliver_one(store, ident), ids))

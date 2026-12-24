@@ -45,7 +45,7 @@ REVIEWED = {
         ["S506@69:48"],
     ),
     "alred/project.py": (
-        "814c0ad0e350c43970ba253133de449ad375563bf56b6b523a63709504f50061",
+        "e98636c40038ca78cc604775a3edaf1b69e478e9ceb6291069773ae28c8d3d98",
         ["S506@104:40"],
     ),
     "alred/project_collections.py": (
@@ -60,10 +60,6 @@ REVIEWED = {
         "fdced747fcd120cafa5ebc047a835126beedfe390b8ae8becc244515411def8f",
         ["S506@57:40"],
     ),
-    "alred/webui/artifact_views.py": (
-        "f78685200a52c09c689cb6df5cd12b67a86cc5669ce24765150282f949bfb8dc",
-        ["S608@191:35"],
-    ),
     "alred/webui/audit_usage.py": (
         "2b78db30e191be1d20c8d0ed8ac9600c3cb7b23532c2b44c223055468709f6ff",
         ["S608@21:5", "S608@26:5", "S608@37:9"],
@@ -77,8 +73,8 @@ REVIEWED = {
         ["S608@475:24"],
     ),
     "alred/webui/syslog.py": (
-        "bd37b68b8277349a6807e05ec02aea982da32d6cf696cfc4c78a04c60b04cdf0",
-        ["S608@499:13"],
+        "60c39f1b4c2d8135b513aef7de0d2ca34cb6cbee8dac97264c1df296ddc50fa3",
+        ["S608@509:13"],
     ),
 }
 

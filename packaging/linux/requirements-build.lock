@@ -9,7 +9,11 @@ annotated-doc==0.0.5
 annotated-types==0.8.0
     # via pydantic
 anyio==4.15.1
-    # via starlette
+    # via
+    #   httpx2
+    #   mcp
+    #   sse-starlette
+    #   starlette
 argon2-cffi==25.1.0
     # via alred
 argon2-cffi-bindings==26.1.0
@@ -36,12 +40,23 @@ cryptography==51.0.1
     # via
     #   alred
     #   paramiko
+    #   pyjwt
 fastapi==0.141.1
     # via alred
 h11==0.16.0
-    # via uvicorn
+    # via
+    #   httpcore2
+    #   uvicorn
+httpcore2==2.18.1 ; sys_platform != 'emscripten'
+    # via httpx2
+httpx2==2.18.1
+    # via mcp
+httpx2-jsfetch==1.0 ; python_full_version >= '3.12' and sys_platform == 'emscripten'
+    # via httpx2
 idna==3.20
-    # via anyio
+    # via
+    #   anyio
+    #   httpx2
 ijson==3.4.0
     # via alred
 invoke==2.2.1
@@ -49,7 +64,9 @@ invoke==2.2.1
 jinja2==3.1.6
     # via alred
 jsonschema==4.26.0
-    # via alred
+    # via
+    #   alred
+    #   mcp
 jsonschema-specifications==2025.9.1
     # via jsonschema
 macholib==1.16.4 ; sys_platform == 'darwin'
@@ -58,6 +75,10 @@ markdown-it-py==4.0.0
     # via rich
 markupsafe==3.0.3
     # via jinja2
+mcp==2.3.0
+    # via alred
+mcp-types==2.3.0
+    # via mcp
 mdurl==0.1.2
     # via markdown-it-py
 netmiko==4.8.0
@@ -66,6 +87,8 @@ ntc-templates==9.0.0
     # via
     #   alred
     #   netmiko
+opentelemetry-api==1.46.1
+    # via mcp
 packaging==26.2
     # via
     #   pyinstaller
@@ -81,7 +104,11 @@ pycparser==3.0 ; implementation_name != 'PyPy'
 pycryptodomex==3.23.0
     # via pyzipper
 pydantic==2.13.5
-    # via fastapi
+    # via
+    #   alred
+    #   fastapi
+    #   mcp
+    #   mcp-types
 pydantic-core==2.46.5
     # via pydantic
 pygments==2.21.0
@@ -89,12 +116,18 @@ pygments==2.21.0
 pyinstaller==6.21.0
 pyinstaller-hooks-contrib==2026.6
     # via pyinstaller
+pyjwt==2.15.1
+    # via mcp
 pynacl==1.6.2
     # via paramiko
 pyserial==3.5
     # via netmiko
 python-dotenv==1.2.2
     # via alred
+python-multipart==0.0.34
+    # via mcp
+pywin32==312 ; sys_platform == 'win32'
+    # via mcp
 pywin32-ctypes==0.2.3 ; sys_platform == 'win32'
     # via pyinstaller
 pyyaml==6.0.3
@@ -119,16 +152,29 @@ scp==0.15.0
     # via netmiko
 setuptools==84.2.1
     # via pyinstaller
+sse-starlette==3.7.2
+    # via mcp
 starlette==1.7.0
-    # via fastapi
+    # via
+    #   fastapi
+    #   mcp
+    #   sse-starlette
 textfsm==2.1.0
     # via
     #   netmiko
     #   ntc-templates
+truststore==0.10.5 ; sys_platform != 'emscripten'
+    # via
+    #   httpcore2
+    #   httpx2
 typing-extensions==4.16.0
     # via
     #   anyio
     #   fastapi
+    #   httpx2
+    #   mcp
+    #   mcp-types
+    #   opentelemetry-api
     #   pydantic
     #   pydantic-core
     #   referencing
@@ -137,6 +183,9 @@ typing-extensions==4.16.0
 typing-inspection==0.4.4
     # via
     #   fastapi
+    #   mcp
     #   pydantic
 uvicorn==0.53.0
-    # via alred
+    # via
+    #   alred
+    #   mcp
