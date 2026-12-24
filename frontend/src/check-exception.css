@@ -1,0 +1,270 @@
+.exception-dialog {
+  width: min(54rem, 96vw);
+  max-height: 90dvh;
+  margin: auto;
+  padding: 0 1.25rem 1.25rem;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--pf-t--global--background--color--primary--default, Canvas);
+  color: var(--pf-t--global--text--color--regular, CanvasText);
+  overflow-wrap: anywhere;
+}
+.exception-dialog::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.exception-dialog fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+.exception-dialog :is(p, h3, h4, form, label, article, details) {
+  margin-block: 0.7rem;
+}
+.exception-dialog label,
+.exception-dialog article strong,
+.exception-dialog small {
+  display: block;
+}
+.project-targets {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.project-targets fieldset {
+  border: 0;
+  padding: 0;
+}
+.project-targets fieldset, .project-targets label {
+  display: block;
+  min-width: 0;
+  margin-block: .5rem;
+}
+.project-targets :is(input[type="search"], select),
+.exception-dialog :is(input:not([type="checkbox"]), select, textarea) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin-top: 0.25rem;
+  padding: 0.4rem;
+  border: 1px solid #888;
+  border-radius: 0.3rem;
+  color: inherit;
+  background-color: inherit;
+}
+.exception-dialog textarea,
+.exception-dialog label span {
+  white-space: pre-wrap;
+}
+.exception-dialog h2 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  scroll-margin-top: 6rem;
+}
+.exception-dialog article {
+  padding: 0.7rem;
+  border: 1px solid #8887;
+  border-radius: 0.5rem;
+}
+.exception-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
+  gap: 0 1rem;
+}
+.exception-top,
+.exception-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.exception-top {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: inherit;
+  padding: 0.75rem 0;
+  justify-content: space-between;
+  border-bottom: 1px solid #8887;
+}
+.exception-actions label {
+  flex: auto;
+}
+.exception-dialog {
+  scroll-padding-block-start: 6rem;
+}
+
+.exception-actions {
+  margin-block: 0.75rem;
+}
+@media (min-height: 36rem) {
+  .exception-dialog:has(.exception-update) {
+    scroll-padding-block-end: 7rem;
+  }
+  .exception-update {
+    position: sticky;
+    bottom: 0;
+    padding-block: .75rem;
+    border-top: 1px solid #8887;
+    background: var(--pf-t--global--background--color--primary--default, Canvas);
+  }
+}
+.exception-update small {
+  flex: 1 1 14rem;
+}
+.exception-row-actions {
+  min-width: 10rem;
+}
+.exception-row-actions button {
+  display: block;
+  text-align: start;
+  padding-inline: 0;
+}
+.exception-dialog article p {
+  white-space: pre-wrap;
+}
+.exception-dialog [role="status"] li {
+  list-style: disc;
+  margin-inline-start: 1.25rem;
+}
+
+.exception-target {
+  margin-block: 1rem;
+  border: 1px solid #8887;
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+}
+.exception-dialog .exception-result-switch {
+  width: 100%;
+  white-space: normal;
+  margin-bottom: 0.5rem;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.rule-list, .exception-confirm {
+  overflow-wrap: anywhere;
+  margin-block: 1rem;
+}
+.rule-list :is(article, .exception-confirm) {
+  border: 1px solid #8887;
+  border-radius: .6rem;
+  padding: 1rem;
+  margin-block: .75rem;
+}
+.rule-list :is(p, details, label), .exception-confirm label {
+  display: block;
+  margin-block: .6rem;
+}
+.rule-list input:not([type="checkbox"]) {
+  display: block;
+  width: min(100%, 30rem);
+  padding: .4rem;
+  color: inherit;
+  background: inherit;
+  border: 1px solid #888;
+  border-radius: .3rem;
+}
+.rule-list code, .exception-confirm code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.exception-confirm h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  scroll-margin-top: 6rem;
+}
+
+
+.exception-dialog article.exception-match {
+  display: grid;
+  grid-template-columns: minmax(8rem, 1fr) minmax(0, 2.5fr);
+  gap: .35rem 1rem;
+  margin: 0;
+  border: 0;
+  border-top: 1px solid #8887;
+  border-radius: 0;
+  padding: .6rem 0;
+}
+.exception-match > p {
+  margin: 0;
+}
+.exception-match > small,
+.exception-match > p:not(:first-of-type) {
+  grid-column: 2;
+}
+.exception-match > button {
+  justify-self: start;
+  padding: 0;
+}
+@media (max-width: 620px) {
+  .exception-dialog article.exception-match {
+    grid-template-columns: 1fr;
+  }
+  .exception-match > small,
+  .exception-match > p:not(:first-of-type) {
+    grid-column: 1;
+  }
+}
+
+.exception-dialog .exception-filters {
+  align-items: end;
+  margin-bottom: 0;
+}
+.exception-dialog .exception-filters label {
+  margin: 0;
+}
+.exception-dialog .exception-match > .exception-status {
+  font-size: .875rem;
+  font-weight: 500;
+}
+
+.rule-list select {
+  display: block;
+  width: min(100%, 30rem);
+  margin-block: .25rem;
+  padding: .4rem;
+  border: 1px solid #888;
+  border-radius: .3rem;
+  background: var(--pf-t--global--background--color--primary--default);
+  color: inherit;
+}
+.unknown-settings {
+  margin-block: 1rem 1.5rem;
+  padding-block: 1rem;
+  border-block: 1px solid #8887;
+}
+.unknown-settings fieldset {
+  min-width: 0;
+  border: 0;
+  padding: 0;
+}
+
+.rule-switch, .rule-pages, .rule-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .5rem 1rem;
+  margin-block: 1rem;
+}
+.rule-filters { align-items: end; }
+.rule-filters label { flex: 1 1 9rem; min-width: 0; margin: 0; }
+.rule-filters label:first-child, .rule-filters label:last-of-type { flex-basis: 15rem; }
+.rule-table { min-width: 64rem; table-layout: fixed; }
+.rule-table :is(td, th) { padding: .75rem .5rem; }
+.rule-table :is(td, th):nth-child(3), .rule-table :is(td, th):last-child { width: 17%; }
+.rule-table :is(td, th):nth-child(2) { width: 15%; }
+.rule-table small, .rule-table code { display: block; margin-top: .25rem; }
+.rule-table td code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rule-table button:not(.pf-v6-c-button) { background: none; color: inherit; font: inherit; border: 0; cursor: pointer; padding: 0; text-align: start; }
+.rule-table button.rule-open { color: var(--pf-t--global--text--color--link--default); text-decoration: underline; }
+.rule-state { border-radius: .5rem; background: #8882; padding: .15rem .45rem; }
+.rule-state.active { background: #30b56930; }
+.rule-state.suspended, .rule-state.expired { background: #f5a60040; }
+.rule-pages { justify-content: end; }
+.rule-pages label select { display: inline-block; width: auto; margin-left: .5rem; }
+.rule-detail {
+  position: fixed; inset: 0 0 0 auto; margin: 0; max-height: 100dvh; height: 100dvh;
+  width: min(35rem, 100%); max-width: 100%; padding: 1.5rem; border: 0; overflow: auto;
+  background: var(--pf-t--global--background--color--primary--default); color: inherit;
+}
+.rule-detail::backdrop { background: #0006; }
+.rule-detail > button { float: right; }

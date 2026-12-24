@@ -12,7 +12,8 @@ from .offline_analysis import publish
 from .evidence_packages import selected_sources
 from .definition_editor import DEFAULTS, regular, source_lock, parse, validate
 from ..evidence_catalog import prepare, prepare_sources, with_dci_boundaries
-from ..collection_catalog import encoded
+from ..collection_catalog import CatalogError, encoded
+from ..device_identity import identity_issues
 from ..project_collections import ProjectCollections
 
 
@@ -59,6 +60,14 @@ class TopologyGenerations(CollectionExports):
         return plan['package']['size']+(source_bytes(service,plan['supplement']) if 'supplement' in plan else 0)
 
     def plan(self, service, rows, body):
+        issues = identity_issues(service.state["plan"], rows)
+        if issues:
+            host = next(iter(issues))
+            raise CatalogError(
+                "COLLECTION_INDEX_IDENTITY",
+                f"機器 ID 未確定 {len(issues)} 台（{host}）。{issues[host]} "
+                "対象から外すか、機器台帳で対応を確認して公開後に再収集してください。",
+            )
         if self.package:
             from .topology_package import plan
             return plan(service, rows, self.package, supplement=body.supplement_missing)

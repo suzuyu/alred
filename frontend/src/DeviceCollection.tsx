@@ -1,3 +1,4 @@
+import { inspectTargets, type CollectionDraft } from "./CollectionAssist";
 import { CollectionCommands } from "./CollectionCommands";
 import { BastionConnection } from "./BastionConnection";
 import { CollectionCLI } from "./CollectionCLI";
@@ -27,6 +28,7 @@ export function DeviceCollection({
   onCollected,
   overlayWork,
   initialTargets,
+  handoff,
   onAccepted,
   hideResult = false,
 }: {
@@ -40,6 +42,7 @@ export function DeviceCollection({
   onCollected?: (id: string) => void;
   overlayWork?: string;
   initialTargets?: string[];
+  handoff?: CollectionDraft;
   onAccepted?: (id: string) => void;
   hideResult?: boolean;
 }) {
@@ -85,6 +88,8 @@ export function DeviceCollection({
   const [policyError, setPolicyError] = useState("");
   const [policyRefresh, setPolicyRefresh] = useState(0);
   const [policyLoading, setPolicyLoading] = useState(false);
+  const [received, setReceived] = useState(false);
+  const [discarded, setDiscarded] = useState(false);
   const [rows, setRows] = useState<any[]>([]),
     [targets, setTargets] = useState<string[]>([]);
   const [query, setQuery] = useState(""),
@@ -131,6 +136,7 @@ export function DeviceCollection({
     generation.current++;
     let active = true;
     setRows([]);
+    setReceived(false);
     setFabrics([]);
     setFabricFilter([]);
     setTargets([]);
@@ -149,13 +155,26 @@ export function DeviceCollection({
       void request(
         `projects/${projectId}/inventory?scope_id=${encodeURIComponent(scopeId)}`,
       )
-        .then((value) => {
+        .then(async (value) => {
           if (!active) return;
+          if (handoff && !discarded) {
+            const verified = await inspectTargets(
+              request, projectId, scopeId, value, handoff, handoff,
+            );
+            if (!active) return;
+            setRows(value.rows);
+            setFabrics(value.fabrics);
+            setProfiles(verified.profiles);
+            setFabricFilter(verified.groups.map((group) => group.id));
+            setTargets(verified.targets);
+            setReceived(true);
+            return;
+          }
           setRows(value.rows);
           setFabrics(value.fabrics);
           setFabricFilter(value.fabrics.map((f: any) => f.id));
           setTargets(
-            initialTargets ||
+            discarded ? [] : initialTargets ||
               (value.fabrics.length === 1
                 ? value.rows.map((r: any) => r.hostname)
                 : []),
@@ -168,7 +187,7 @@ export function DeviceCollection({
       active = false;
       generation.current++;
     };
-  }, [projectId, scopeId]);
+  }, [projectId, scopeId, discarded]);
   useEffect(() => {
     let active = true;
     setCollectionPolicy(null);
@@ -269,7 +288,7 @@ export function DeviceCollection({
   useEffect(() => {
     setObservationExtra([]);
     setObservationExcluded([]);
-    setObservationAuto(true);
+    setObservationAuto(!handoff);
     setObservationMode("related");
   }, [projectId, scopeId]);
   useEffect(() => {
@@ -407,10 +426,36 @@ export function DeviceCollection({
       if (ticket === generation.current) setBusy(false);
     }
   }
+  if (handoff && !received && !discarded) {
+    return (
+      <section aria-label="機器からの収集">
+        {error ? (
+          <>
+            <Alert isInline variant="danger" title={error} />
+            <Button variant="secondary" onClick={() => setDiscarded(true)}>
+              引き継ぎを破棄して対象を選び直す
+            </Button>
+          </>
+        ) : (
+          <p role="status">台帳と収集権限を再確認しています…</p>
+        )}
+      </section>
+    );
+  }
   return (
     <section aria-label="機器からの収集">
+      {received && handoff && (
+        <Alert
+          isInline
+          variant="info"
+          title="AI Chat から通常点検の対象を引き継ぎました。"
+        >
+          引き継ぎ時の対象は {handoff.groups.length} Fabric、{handoff.targets.length} 台です。
+          機器アクセス、対象、Profile、接続条件を確認してください。関連機器の自動追加は初期 OFF です。
+        </Alert>
+      )}
       <p>
-        選択した Fabric の NX-OS へ SSH 接続し、Fabric ごとに既存の Health
+        選択した Fabric の NX-OS・EOS へ SSH 接続し、Fabric ごとに既存の Health
         collector で収集・判定します。
       </p>
       {!projectId && (

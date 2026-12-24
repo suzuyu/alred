@@ -22,14 +22,12 @@ import sysconfig
 import uuid
 
 
+STANDARD_OPENSSL = "3.5.10+alred.20261222"
+STANDARD_FFI = "3.8.3"
+
 # CentOS 7 files reviewed for the standard binary. Bind file-specific notices
 # to the exact bytes as well as the RPM identity.
 STANDARD_RPMS = {
-    "libffi.so.6": (
-        "libffi-3.0.13-19.el7",
-        "af4ed7088fc6c9dd07628ba47534746412c051a4864189fb9308be5b8c1b2308",
-        "MIT and public domain",
-    ),
     "libgcc_s.so.1": (
         "libgcc-4.8.5-44.el7",
         "8f148d8b7ed050f93064fafca6df434706844cf8346d5feed8ecce8c67f39c68",
@@ -39,11 +37,6 @@ STANDARD_RPMS = {
         "libuuid-2.23.2-65.el7_9.1",
         "f64cda11e1ee1edff303fb180a894f30de1944991a60d7234f88ae6918c062eb",
         "BSD-3-Clause and LGPL (randutils.c)",
-    ),
-    "libz.so.1": (
-        "zlib-1.2.7-21.el7_9",
-        "4e3ca1c7bba1a94c25710fd51a3c4f219f459768cc948dcada941ad1431c0fbb",
-        "Zlib",
     ),
 }
 
@@ -178,6 +171,13 @@ def python_inventory(analysis):
                     item["properties"].append(
                         {"name": "alred:bundled-openssl-license", "value": "Apache-2.0"}
                     )
+            if path.name.startswith("libffi.so.") and path.is_relative_to(
+                "/opt/libffi"
+            ):
+                get_version = ctypes.CDLL(str(path)).ffi_get_version
+                get_version.restype = ctypes.c_char_p
+                item["version"] = get_version().decode("ascii")
+                item["licenses"] = [{"license": {"id": "MIT"}}]
             if path.is_relative_to("/opt/compression/lib"):
                 if path.name.startswith("liblzma.so."):
                     version_fn = ctypes.CDLL(str(path)).lzma_version_string
@@ -185,6 +185,9 @@ def python_inventory(analysis):
                 elif path.name.startswith("libbz2.so."):
                     version_fn = ctypes.CDLL(str(path)).BZ2_bzlibVersion
                     license_id = "bzip2-1.0.6"
+                elif path.name.startswith("libz.so."):
+                    version_fn = ctypes.CDLL(str(path)).zlibVersion
+                    license_id = "Zlib"
                 else:
                     raise ValueError("unknown bundled compression library: " + dest)
                 version_fn.restype = ctypes.c_char_p
@@ -208,9 +211,10 @@ def python_inventory(analysis):
                         }
                     }
                 ]
-            if path.name.startswith(
-                ("libssl.so", "libcrypto.so")
-            ) and path.is_relative_to("/opt/openssl"):
+            if (
+                path.name.startswith(("libssl.so", "libcrypto.so"))
+                and path.is_relative_to("/opt/openssl")
+            ) or path == Path("/opt/openssl/lib64/ossl-modules/legacy.so"):
                 item["version"] = ssl.OPENSSL_VERSION.split()[1]
                 if item["version"].split(".")[0] in {"3", "4"}:
                     item["licenses"] = [
@@ -327,11 +331,43 @@ def bom(binary, evidence, version):
     }
 
 
+def verify_standard_links(links):
+    # DT_NEEDED must refer to the shipped SONAMEs, including in the Rust binding.
+    expected = {"libffi.so.8", "libcrypto.so.3", "libssl.so.3"}
+    for name, needed in links.items():
+        for library in {name, *needed}:
+            if (
+                library.startswith(("libffi.so.", "libcrypto.so.", "libssl.so."))
+                and library not in expected
+            ):
+                raise ValueError("unexpected native library: " + library)
+    if expected.difference(links):
+        raise ValueError("missing shared runtime library")
+    for prefix, required in (
+        ("_ctypes.", {"libffi.so.8"}),
+        ("_cffi_backend.", {"libffi.so.8"}),
+        ("_ssl.", {"libssl.so.3", "libcrypto.so.3"}),
+        ("_hashlib.", {"libcrypto.so.3"}),
+        ("_rust.", {"libcrypto.so.3"}),
+        ("legacy.so", {"libcrypto.so.3"}),
+    ):
+        matches = [needed for name, needed in links.items() if name.startswith(prefix)]
+        if len(matches) != 1 or not required.issubset(matches[0]):
+            raise ValueError("missing dynamic dependency: " + prefix)
+
+
+def verify_search_paths(report, name):
+    for paths in re.findall(rb"\(R(?:UN)?PATH\).*?\[([^\]]+)\]", report):
+        if any(path.startswith(b"/opt/") for path in paths.split(b":")):
+            raise ValueError("builder library path in " + name)
+
+
 def verify_linux_abi(binary, archive):
     suffix = re.fullmatch(r"alred-linux-x86_64-glibc(2)(17|28|34)", binary.name)
     if not suffix:
         raise ValueError("unrecognized Linux artifact target")
     baseline = tuple(map(int, suffix.groups()))
+    links = {}
 
     def inspect(path, name):
         with path.open("rb") as stream:
@@ -339,9 +375,34 @@ def verify_linux_abi(binary, archive):
         if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
             raise ValueError("wrong ELF architecture: " + name)
         report = subprocess.check_output(
-            ["readelf", "--version-info", "--wide", str(path)],
+            ["readelf", "--version-info", "--dynamic", "--wide", str(path)],
             env={**os.environ, "LC_ALL": "C"},
         )
+        if baseline == (2, 17):
+            verify_search_paths(report, name)
+            base = Path(name).name
+            if base == "legacy.so" and (
+                name != "ossl-modules/legacy.so"
+                or STANDARD_OPENSSL.encode("ascii") + b"\0" not in path.read_bytes()
+            ):
+                raise ValueError("unexpected OpenSSL provider: " + name)
+            if base in links and base.startswith(
+                (
+                    "_rust.",
+                    "_ctypes.",
+                    "_cffi_backend.",
+                    "_ssl.",
+                    "_hashlib.",
+                    "libssl.",
+                    "libcrypto.",
+                    "libffi.",
+                )
+            ):
+                raise ValueError("duplicate runtime library: " + base)
+            links[base] = {
+                lib.decode("ascii")
+                for lib in re.findall(rb"\(NEEDED\).*?\[([^\]]+)\]", report)
+            }
         for version in re.findall(rb"Name: GLIBC_(\d+)\.(\d+)", report):
             if tuple(map(int, version)) > baseline:
                 raise ValueError("glibc requirement exceeds target: " + name)
@@ -355,6 +416,8 @@ def verify_linux_abi(binary, archive):
                 if contents.startswith(b"\x7fELF"):
                     path.write_bytes(contents)
                     inspect(path, name)
+    if baseline == (2, 17):
+        verify_standard_links(links)
 
 
 def verify_application_modules(archive, root):
@@ -408,13 +471,24 @@ def verify_standard_runtime(components):
         for item in components
         if item["bom-ref"].startswith("native:")
     }
-    for library in ("libssl.so.", "libcrypto.so.", "libexpat.so."):
-        if not any(
-            name.startswith(library) and item.get("version")
-            for name, item in native.items()
-        ):
-            raise ValueError("missing native runtime version: " + library)
-    for name, version in (("libbz2.so.1", "1.0.8"), ("liblzma.so.5", "5.8.5")):
+    if not any(
+        name.startswith("libexpat.so.") and item.get("version")
+        for name, item in native.items()
+    ):
+        raise ValueError("missing native runtime version: libexpat")
+    for name, version in (
+        ("libssl.so.3", STANDARD_OPENSSL),
+        ("libcrypto.so.3", STANDARD_OPENSSL),
+        ("legacy.so", STANDARD_OPENSSL),
+        ("libffi.so.8", STANDARD_FFI),
+    ):
+        if native.get(name, {}).get("version") != version:
+            raise ValueError("missing or incorrect native runtime version: " + name)
+    for name, version in (
+        ("libbz2.so.1", "1.0.8"),
+        ("liblzma.so.5", "5.8.5"),
+        ("libz.so.1", "1.4"),
+    ):
         if native.get(name, {}).get("version") != version:
             raise ValueError("incorrect compression library version: " + name)
     shipped = {
@@ -429,7 +503,8 @@ def verify_standard_runtime(components):
         name.startswith("_rust.")
         and name.endswith(".so")
         and any(
-            p["name"] == "alred:bundled-openssl-version" and p["value"]
+            p["name"] == "alred:bundled-openssl-version"
+            and p["value"] == STANDARD_OPENSSL
             for p in item.get("properties", [])
         )
         for name, item in native.items()
@@ -456,17 +531,52 @@ def verify_runtime_notices(components, contents):
             "tool:bootloader",
             "native:libssl.so.3",
             "native:libcrypto.so.3",
+            "native:ossl-modules/legacy.so",
             "native:libsqlite3.so",
         }:
             expected.add(f"{ref} {item['version']}")
         for prop in item.get("properties", []):
             if prop["name"] == "alred:bundled-openssl-version":
-                expected.add("embedded:openssl " + prop["value"])
+                expected.add("cryptography:openssl " + prop["value"])
     reviewed = set(re.findall(r"^Component: (.+)$", contents, re.MULTILINE))
     if reviewed != expected:
         raise ValueError(
             "runtime notices need review: " + ", ".join(sorted(reviewed ^ expected))
         )
+
+
+def verify_redistribution(archive, root):
+    for name in ("LICENSE", "THIRD_PARTY_LICENSES.txt"):
+        if (
+            name not in archive.toc
+            or archive.extract(name) != (root / name).read_bytes()
+        ):
+            raise ValueError("redistribution notices mismatch: " + name)
+    ui = "alred/webui/static/"
+    notices = archive.extract(ui + "THIRD_PARTY_LICENSES.txt")
+    if not notices or archive.extract(ui + "assets/LICENSE.txt") != (
+        (root / "LICENSE").read_bytes() + b"\n" + notices
+    ):
+        raise ValueError("missing or inconsistent WebUI license text")
+
+
+def verify_swagger_inventory(web, lock):
+    """Trace the shipped reference page to the exact locked browser inputs."""
+    bundle = "../alred/webui/static/assets/swagger/swagger-ui-bundle.js"
+    inputs = web.get("outputs", {}).get(bundle, {}).get("inputs", {})
+    for name in ("swagger-ui", "dompurify"):
+        packages = {
+            path.rpartition("node_modules/")[0] + "node_modules/" + name
+            for path, use in inputs.items()
+            if use["bytesInOutput"]
+            and path.rpartition("node_modules/")[2].startswith(name + "/")
+            and "node_modules/" in path
+        }
+        versions = [p["version"] for p in web["components"] if p["name"] == name]
+        if len(packages) != 1 or len(versions) != 1:
+            raise ValueError(f"missing or ambiguous Swagger UI dependency: {name}")
+        if lock["packages"].get(packages.pop(), {}).get("version") != versions[0]:
+            raise ValueError(f"Swagger UI dependency version mismatch: {name}")
 
 
 def verify(binary, evidence, version, document):
@@ -484,9 +594,11 @@ def verify(binary, evidence, version, document):
         "python:cryptography",
         "npm:react",
         "npm:@patternfly/react-core",
-        "npm:swagger-ui-dist",
+        "npm:swagger-ui",
+        "npm:dompurify",
         "web:assets/swagger/swagger-ui-bundle.js",
         "web:THIRD_PARTY_LICENSES.txt",
+        "web:assets/LICENSE.txt",
     }
     if required.difference(refs) or len(set(refs)) != len(refs):
         raise ValueError("missing or duplicate shipped components")
@@ -495,6 +607,7 @@ def verify(binary, evidence, version, document):
     from PyInstaller.archive.readers import CArchiveReader
 
     archive = CArchiveReader(str(binary))
+    verify_redistribution(archive, Path(__file__).resolve().parents[1])
     if binary.name.endswith("-glibc217"):
         for member in archive.toc:
             if Path(member).name.startswith(
@@ -556,7 +669,12 @@ def verify(binary, evidence, version, document):
                 or digest(archive.extract(name)) != component["hashes"][0]["content"]
             ):
                 raise ValueError("embedded native library mismatch: " + name)
-    web = read(evidence / "web.json")["files"]
+    inventory = read(evidence / "web.json")
+    verify_swagger_inventory(
+        inventory,
+        read(Path(__file__).resolve().parents[1] / "frontend/package-lock.json"),
+    )
+    web = inventory["files"]
     prefix = "alred/webui/static/"
     if {name[len(prefix) :] for name in archive.toc if name.startswith(prefix)} != set(
         web

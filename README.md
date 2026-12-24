@@ -12,10 +12,13 @@ alred は、ネットワーク機器の設定収集、日常の正常性確認�
 - **接続関係の可視化** — 収集した隣接情報から、どの機器のどのポート同士がつながっているかを構成図で確認できます。
 - **Fabric Overlay の変更管理** — Cisco NX-OS の L2VNI・L3VNI・VRF・ルートリークについて、計画と承認、設定投入、作業前後の検証、切り戻しを行えます。
 - **検証環境の作成** — 収集した構成をもとに、Containerlab 用のトポロジーを生成できます。
+- **AI Chat と MCP** (**現状アルファ版**) — 保存済みの点検結果から異常の原因候補を調べ、判定や参照資料と照合できます。外部クライアントには読み取り専用の MCP を提供します。[初期設定と調査手順](./docs/manual/common/AI_CHAT.md)
 
 正常性確認には Cisco NX-OS と Arista EOS 向けのプロファイルがあります。Fabric Overlay の変更管理は Cisco NX-OS が対象です。
 
 ## 利用を始める
+
+以下は推奨版の導入手順です。評価版を試す場合は [Releases](https://github.com/suzuyu/alred/releases) で公開済みの対象タグを確認し、下の `base` を `https://github.com/suzuyu/alred/releases/download/<tag>` に置き換えます。更新前に[バックアップと復元手順](./docs/manual/common/WEBUI_BACKUP.md)を確認してください。開発中の機能が推奨版に含まれていない場合があります。
 
 Linux x86_64（glibc 2.17 以降）では、空の作業ディレクトリで次を実行してください。GitHub の「Latest」版を `curl` で取得し、SHA-256 の照合後に `~/.local/bin/alred` へインストールします。
 
@@ -41,7 +44,7 @@ curl -fLO "$base/$asset" &&
 | 最初の 1 台から読み取り収集する | [CLI で収集する](./docs/manual/common/TARGET_HOSTS.md#最初の-1-台を読み取り収集する) ／ [WebUI で機器を登録して収集する](./docs/manual/common/WEBUI_GUIDE.md#project-と機器を登録する) |
 | WebUI・CLI の操作を用途から探す | [alred 利用者ガイド](./docs/manual/README.md) |
 | WebUI で機器を登録し、収集結果や変更計画を確認する | [WebUI 利用ガイド](./docs/manual/common/WEBUI_GUIDE.md) |
-| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) |
+| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) ／ [0.3.0a1 から 0.4.0a1 への更新](./docs/manual/common/WEBUI_BACKUP.md#030a1-から-040a1-への更新) |
 | 利用する版の検証範囲と制限を確認する | [リリースノート一覧](./docs/releases/README.md) |
 
 ## 収集したデータでできること
@@ -75,6 +78,18 @@ WebUI で結線を選ぶと、図の下に両端のポートが表示されま�
 「トポロジー」→「VNI-MAP・構成資料」では、L2VNI ごとに所属 VRF、IPv4／IPv6 サブネット、機器ごとの VLAN 配置を一覧できます。下の例は、合成 Config を取り込んだ Fabric で、管理対象の 3 セグメントと観測結果を照合した画面です。
 
 ![VNI-MAP の L2 セグメント一覧。demo-app の WEB、APP、DB のサブネットと VLAN 配置を表示](./docs/manual/common/images/webui-vni-map.png)
+
+## AI Chat でネットワーク障害を調査する
+
+**現状アルファ版**
+
+AI Chat では、障害内容を日本語で質問すると、保存済みの正常性確認結果やログ、設定をもとに、AI が原因候補と次に確認すべき項目を提案します。正常時の記録や対向機器の資料も比較でき、回答の根拠を同じ画面で確認できます。
+
+![AI Chat の調査画面。Spine-01 の OSPF 隣接は FAIL。保存資料の照合では Dead タイマーの実効値が Spine-01 で 40 秒、Leaf-01 で 50 秒](./docs/manual/common/images/webui-ai-chat-ospf.png)
+
+「Spine-01 の OSPF 隣接が消えました」と AI Chat に相談し、構成図で選んだリンクの両端を調べた例です。正常時は両端とも 40 秒だった Dead タイマーを、`Leaf-01 Ethernet1/8` 側だけ誤って **50 秒** に設定した状況を再現しました。
+
+「推定」に挙がった原因候補を、画面下の「保存資料の照合」で確かめられます。この例では、合成データを使ったローカル LLM の実際の回答を現行画面で再表示しています。[正常時と対向機器の資料を使った調査手順](./docs/manual/common/AI_CHAT.md#保存済みの資料を順に調べる)
 
 ## ビルド・セキュリティ・ライセンス
 

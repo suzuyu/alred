@@ -16,6 +16,11 @@ ACTIVE = {"queued", "running", "cancel_requested"}
 TERMINAL = {"succeeded", "failed", "cancelled", "unknown"}
 
 
+def restored_data_available(payload):
+    restoration = payload.get("restoration")
+    return not restoration or restoration.get("data_state") in {"available", "partial"}
+
+
 def has_published_result(row):
     """Partial change evidence is readable only after its manifest was published."""
     if row["state"] == "succeeded":
@@ -46,8 +51,7 @@ class Jobs:
 
     def folder(self, ident, payload):
         from pathlib import Path
-        restoration = payload.get('restoration')
-        if restoration and restoration.get('data_state') not in {'available', 'partial'}:
+        if not restored_data_available(payload):
             raise WebUIError('WEBUI_RESTORE_DATA_UNAVAILABLE', 'この履歴の成果物はバックアップに含まれていないか、復元未対応です。元の履歴は保持しています。', 410)
         if payload.get("input_source") != "device":
             return self.root / ident
@@ -153,6 +157,9 @@ class Jobs:
             "SELECT * FROM users WHERE id=?", (row["actor"],)
         ).fetchone()
         payload = json.loads(row["payload"])
+        if payload.get("kind")=="ai-turn":
+            from .ai_turns import eligible
+            return eligible(self,db,row)
         from .device_collection import execution_allowed
         parent=payload.get('auto_parent')
         if parent:
@@ -320,6 +327,8 @@ class Jobs:
                                        for permission in ('inventory_write', 'secret_read'))
 
     def readable(self, db, actor, payload):
+        if payload.get("kind") == "ai-turn":
+            return False  # AI turns use the session-bound result endpoint.
         if payload.get('kind') == 'lab-transfer':
             # Historical evidence remains readable after route/server revisions
             # change; execution still requires the exact accepted registration.
@@ -337,8 +346,8 @@ class Jobs:
             row["project"] is not None and (actor["system_admin"] or shared_plan)
         )
 
-    def access(self, db, token, ident=None, *, stopping=False):
-        actor, failure = self.store._session(db, token)
+    def access(self, db, token, ident=None, *, stopping=False, readonly=False):
+        actor, failure = self.store._session(db, token, readonly=readonly)
         if failure:
             raise failure
         if ident is None:
@@ -474,6 +483,10 @@ class Jobs:
                 row["id"],
             ),
         )
+        if state in TERMINAL and json.loads(row["payload"]).get("kind") == "ai-turn":
+            from .ai_usage import finish
+            finish(db, row["id"], self.store.clock(), state, error=error)
+            db.execute("UPDATE ai_usage SET state='unknown' WHERE turn=? AND state='reserved'", (row["id"],))
         if row["project"] is None and state in TERMINAL:
             from .temporary_analysis import RETENTION
             deadline = self.store.clock() + RETENTION

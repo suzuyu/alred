@@ -13,12 +13,14 @@ export function CheckEvidence({
   metadata,
   request,
   canReadRaw,
+  label = "根拠",
 }: {
   base: string;
   artifact: string;
   index: number;
   metadata: string;
   canReadRaw: boolean;
+  label?: string;
   request: (path: string) => Promise<any>;
 }) {
   const [open, setOpen] = useState(false);
@@ -82,7 +84,7 @@ export function CheckEvidence({
   if (!canReadRaw)
     return (
       <details>
-        <summary>根拠</summary>
+        <summary>{label}</summary>
         <p>show 結果の原文表示には機密情報の閲覧権限が必要です。</p>
         <details>
           <summary>取得元・解析の詳細</summary>
@@ -92,7 +94,7 @@ export function CheckEvidence({
     );
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)}>
-      <summary>根拠</summary>
+      <summary>{label}</summary>
       {open && (
         <div aria-label="判定に使用した show 結果">
           {error && (

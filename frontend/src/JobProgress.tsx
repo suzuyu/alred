@@ -15,7 +15,41 @@ const states: Record<string, string> = {
   succeeded: "収集完了",
   failed: "収集失敗",
 };
-export function JobProgress({ job, label }: { job: any; label: string }) {
+
+type Archive = {
+  stage: "packing" | "verifying";
+  files_done: number;
+  files_total: number;
+  bytes_done: number;
+  bytes_total: number;
+};
+
+function ArchiveProgress({ archive }: { archive: Archive }) {
+  const { files_done, files_total, bytes_done, bytes_total } = archive;
+  const fraction = bytes_total
+    ? bytes_done / bytes_total
+    : files_done / Math.max(1, files_total);
+  // A trailing empty file still needs an integrity check and ZIP entry.
+  const percent = files_done === files_total ? 100 : Math.min(99, Math.floor(100 * fraction));
+  const [unit, divisor] = bytes_total >= 1024 ** 2
+    ? ["MiB", 1024 ** 2]
+    : bytes_total >= 1024 ? ["KiB", 1024] : ["B", 1];
+  const format = (value: number) =>
+    (value / divisor).toLocaleString("ja-JP", { maximumFractionDigits: 2 });
+  return (
+    <>
+      {archive.stage === "packing" && (
+        <Progress title="ZIP への格納率" value={percent} label={`${percent}%`} />
+      )}
+      <p>
+        格納済み {files_done.toLocaleString("ja-JP")} / {files_total.toLocaleString("ja-JP")} ファイル
+        {" ／ "}処理量（圧縮前） {format(bytes_done)} / {format(bytes_total)} {unit}
+      </p>
+    </>
+  );
+}
+
+export function JobProgress({ job, label, children }: { job: any; label: string; children?: React.ReactNode }) {
   const [now, setNow] = useState(Date.now()),
     [page, setPage] = useState(1);
   const active = ["queued", "running", "cancel_requested"].includes(job.state);
@@ -26,6 +60,15 @@ export function JobProgress({ job, label }: { job: any; label: string }) {
   }, [active]);
   const progress = job.progress,
     rows = Object.entries(progress?.hosts || {}) as [string, any][];
+  const archiving = progress?.phase === "archiving";
+  const archive = archiving && job.state === "running" && progress.archive;
+  let phaseLabel = phases[progress?.phase] || "処理を開始しています";
+  if (job.state === "queued") phaseLabel = "実行待ち";
+  else if (job.state === "cancel_requested")
+    phaseLabel = archiving
+      ? "ZIP 作成の中断待ち"
+      : "中断待ち：送信中のコマンドの応答またはタイムアウトを待っています";
+  else if (archive?.stage === "verifying") phaseLabel = "ダウンロード用 ZIP を検証中";
   const succeeded = rows.filter(([, v]) => v.state === "succeeded").length,
     failed = rows.filter(([, v]) => v.state === "failed").length;
   const start = Date.parse(job.created_at),
@@ -44,15 +87,7 @@ export function JobProgress({ job, label }: { job: any; label: string }) {
           <Title headingLevel="h2">
             <span role="status">実行状態: {label}</span>
           </Title>
-          {active && (
-            <p>
-              {job.state === "queued"
-                ? "実行待ち"
-                : job.state === "cancel_requested"
-                  ? "中断待ち：送信中のコマンドの応答またはタイムアウトを待っています"
-                  : phases[progress?.phase] || "処理を開始しています"}
-            </p>
-          )}
+          {active && <p>{phaseLabel}</p>}
         </div>
       </div>
       <p>
@@ -70,9 +105,13 @@ export function JobProgress({ job, label }: { job: any; label: string }) {
           </>
         )}
       </p>
-      {active && (
+      {archive && <ArchiveProgress archive={archive} />}
+      {active && job.state !== "cancel_requested" && (
         <p>
-          実行状態の変更を受信して更新します。コマンド応答待ちの間は収集状況が変わらない場合があります。画面を閉じても実行は継続します。
+          {archiving
+            ? "格納後に ZIP を検証し、成果物を公開します。"
+            : "実行状態の変更を受信して更新します。コマンド応答待ちの間は収集状況が変わらない場合があります。"}
+          画面を閉じても実行は継続します。
         </p>
       )}
       {!!rows.length && (
@@ -88,6 +127,11 @@ export function JobProgress({ job, label }: { job: any; label: string }) {
             実行予定総数」です。 エラー結果も応答済みに含み、接続確認・SSH
             初期化は数えません。母数が未記録の場合は — と表示します。
           </p>
+        </>
+      )}
+      {children}
+      {!!rows.length && (
+        <>
           <div className="account-table-scroll">
             <table className="account-table" aria-label="機器ごとの収集状況">
               <thead>

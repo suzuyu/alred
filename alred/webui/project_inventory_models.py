@@ -114,6 +114,9 @@ class ProjectInventoryReply(Reply):
     pending: str | bool | None
     can_manage: bool
     rows: list[InventoryRow]
+    identity_issues: dict[str, str] = Field(default_factory=dict)
+    device_ids: dict[str, str] | None = None
+    device_types: list[str] | None = None
     fabrics: list[InventoryFabric]
     dci_domains: list[InventoryDci] = Field(default_factory=list)
     # Optional values are serialized only when supplied by server-side IAM.

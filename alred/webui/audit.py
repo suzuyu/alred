@@ -296,13 +296,13 @@ def local_db(state):
     db.execute("PRAGMA foreign_keys=ON")
     try:
         metadata = dict(db.execute("SELECT key,value FROM metadata"))
-        if metadata.get("schema_version") != "10" or marker != {
-            "schema_version": 10,
+        if metadata.get("schema_version") != "13" or marker != {
+            "schema_version": 13,
             "database_id": metadata.get("database_id"),
         }:
             raise WebUIError(
                 "WEBUI_AUDIT_STATE",
-                "対応する初期化済み schema 10 の管理データを指定してください。",
+                "対応する初期化済み schema 13 の管理データを指定してください。",
             )
         return db
     except BaseException:

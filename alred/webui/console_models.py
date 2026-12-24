@@ -19,10 +19,19 @@ class HostCollectionProgress(Reply):
     commands_total: int | None = Field(default=None, ge=0)
 
 
+class ArchiveProgress(Reply):
+    stage: Literal['packing', 'verifying']
+    files_done: int = Field(ge=0)
+    files_total: int = Field(ge=0)
+    bytes_done: int = Field(ge=0)
+    bytes_total: int = Field(ge=0)
+
+
 class CollectionProgressReply(Reply):
     phase: Literal['connecting', 'collecting', 'analyzing', 'archiving', 'publishing']
     updated_at: float
     hosts: dict[str, HostCollectionProgress]
+    archive: ArchiveProgress | None = None
 
 
 class ConsoleEvent(Reply):

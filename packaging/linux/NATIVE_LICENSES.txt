@@ -70,9 +70,11 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
 NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-libffi 3.0.13 (CentOS 7)
+libffi 3.8.3
+https://github.com/libffi/libffi/releases/download/v3.8.3/libffi-3.8.3.tar.gz
+SHA-256: ec4eced49619165c5a18a66b00a0a501250e74eb1b0e7b6547c8beabf95a98e2
 
-libffi - Copyright (c) 1996-2012  Anthony Green, Red Hat, Inc and others.
+libffi - Copyright (c) 1996-2026  Anthony Green, Red Hat, Inc and others.
 See source files for details.
 Copyright (C) 2007, 2009, 2010 Free Software Foundation, Inc
 Copyright (C) 2008  Free Software Foundation, Inc.
@@ -99,6 +101,16 @@ Copyright (c) 2011 Plausible Labs Cooperative, Inc.
 Copyright (c) 2011, 2012  Anthony Green
 Copyright (c) 2012  Anthony Green
 Copyright (c) 2013  The Written Word, Inc.
+Copyright (c) 1996, 1998, 2024, 2025, 2026  Red Hat, Inc.
+Copyright (c) 2014 Red Hat, Inc.
+Copyright (c) 2011, 2012, 2021, 2025, 2026  Anthony Green
+Copyright (c) 2011, 2018, 2022, 2026  Anthony Green
+Copyright (c) 2018, 2026 Anthony Green
+Copyright (c) 2019, 2022, 2026 Anthony Green
+Copyright (c) 2020 Madhavan T. Venkataraman
+Copyright (c) 2022, 2026 Anthony Green
+Copyright (c) 2022 Oracle and/or its affiliates.
+Copyright (c) 2026  Anthony Green
 The allocator in src/dlmalloc.c was released to the public domain by Doug Lea.
 
 Permission is hereby granted, free of charge, to any person obtaining
@@ -664,12 +676,12 @@ necessary.  Here is a sample; alter the names:
 
 That's all there is to it!
 
-zlib 1.2.7 (CentOS 7)
+zlib 1.4
+https://www.zlib.net/zlib-1.4.tar.gz
 
-/* zlib.h -- interface of the 'zlib' general purpose compression library
-  version 1.2.7, May 2nd, 2012
+Copyright notice:
 
-  Copyright (C) 1995-2012 Jean-loup Gailly and Mark Adler
+ (C) 1995-2026 Jean-loup Gailly and Mark Adler
 
   This software is provided 'as-is', without any express or implied
   warranty.  In no event will the authors be held liable for any damages
@@ -689,12 +701,6 @@ zlib 1.2.7 (CentOS 7)
 
   Jean-loup Gailly        Mark Adler
   jloup@gzip.org          madler@alumni.caltech.edu
-
-
-  The data format used by the zlib library is described by RFCs (Request for
-  Comments) 1950 to 1952 in the files http://tools.ietf.org/html/rfc1950
-  (zlib format), rfc1951 (deflate format) and rfc1952 (gzip format).
-*/
 
 libgcc_s (GCC 4.8.5, CentOS 7)
 Copyright Free Software Foundation, Inc.

@@ -9,6 +9,7 @@ import shlex
 
 from . import backup_web_targets as targets
 from .backup_engine import estimate
+from .backup_barrier import maintenance, runtime_blocker
 from .backup_snapshot import fail
 from .webui.config import private_directory, atomic_private, read_private
 
@@ -32,6 +33,7 @@ def fingerprint(selection):
     # Excluded transient paths may appear/disappear; the selection policy and
     # included members are pinned instead of cache-directory existence.
     value['metadata']=dict(value['metadata']);value['metadata'].pop('excluded',None)
+    value['metadata'].pop('product_version', None)
     return hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()
 
 
@@ -65,7 +67,7 @@ def make(settings, options, output_directory, *, config_file=None, check=lambda:
     return dict(record,metadata=accepted['metadata'],project_count=len(accepted['projects']),
                 cli_plan=shlex.join(command),cli_create=shlex.join(create_command),
                 observations=[row for p in accepted['projects'] if p['collection'] for row in p['collection']['observations']],
-                executed=False)
+                blocker=runtime_blocker(accepted['runtime_roots']),executed=False)
 
 
 def load(settings, ident):
@@ -78,6 +80,14 @@ def load(settings, ident):
 
 
 def execute(settings, ident, passphrase, *, config_file=None, check=lambda:None, phase=lambda value:None, backup_job_id=None):
+    try:
+        with maintenance(settings.state):
+            return _execute(settings,ident,passphrase,config_file,check,phase,backup_job_id)
+    except BlockingIOError:
+        fail('別のバックアップ・復元処理が実行中です。')
+
+
+def _execute(settings,ident,passphrase,config_file,check,phase,backup_job_id):
     record=load(settings,ident)
     config=str(Path(config_file).absolute()) if config_file else None
     if record['config_file']!=config:
@@ -100,10 +110,13 @@ def execute(settings, ident, passphrase, *, config_file=None, check=lambda:None,
         try:
             result=targets.create(accepted,output,passphrase,check=check,phase=phase,backup_job_id=backup_job_id)
             result['phase']='COMPLETED'
+            result['product_version']=accepted['metadata']['product_version']
             atomic_private(receipt,(json.dumps(result,sort_keys=True)+'\n').encode())
             return result
         except BaseException as exc:
             status=dict(phase='UNKNOWN' if output.exists() else 'FAILED',output=str(output),error=getattr(exc,'code','BACKUP_FAILED'))
+            if getattr(exc,'reason',None) in ('lock','hold','both'):
+                status['blocker'] = exc.reason
             try: atomic_private(receipt,(json.dumps(status)+'\n').encode())
             except OSError as write_error: exc.add_note('backup 試行記録の保存失敗: '+type(write_error).__name__)
             raise

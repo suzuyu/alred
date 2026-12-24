@@ -1,3 +1,4 @@
+import { SavedConfigSearch } from "./SavedConfigSearch";
 import { CollectionExport } from "./CollectionExport";
 import { DeviceLog } from "./DeviceLog";
 import { DeviceConfig } from "./DeviceConfig";
@@ -181,6 +182,17 @@ export function DeviceDirectory({
         Config の表示・取得・Git 履歴は機器詳細から確認できます。
         収集ログも機器詳細から表示・取得できます。正常性確認の結果は「収集・正常性確認」または「実行履歴」から確認できます。
       </p>
+      {change && (
+        <details>
+          <summary>保存済み Config を検索</summary>
+          <SavedConfigSearch
+            key={JSON.stringify([project, scope, generation])}
+            project={project}
+            scope={scope}
+            request={change}
+          />
+        </details>
+      )}
       <div className="health-check-filters">
         <FormGroup label="機器を検索" fieldId="device-directory-search">
           <TextInput

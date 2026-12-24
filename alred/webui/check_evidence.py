@@ -4,11 +4,14 @@ import codecs
 from pathlib import Path
 import ijson
 
+from .config import WebUIError
 from .artifact_views import resolve, verified, invalid, TEXT_BYTES
 
 
-def _sources(jobs, token, ident, artifact_id, index):
+def _sources(jobs, token, ident, artifact_id, index, generation=None):
     _, _, manifest, entry, path = resolve(jobs, token, ident, artifact_id)
+    if generation is not None and generation != entry["sha256"]:
+        raise WebUIError("WEBUI_FINDINGS_STALE", "保存結果を選び直してください。", 409)
     if path.name != "health-result.json":
         invalid("正常性確認の結果を選択してください。")
     refs, current, number, found = [], None, -1, False
@@ -81,19 +84,23 @@ def _sources(jobs, token, ident, artifact_id, index):
     return dict(sources=output, truncated=clipped)
 
 
-def sources(jobs, token, ident, artifact_id, index):
+def sources(jobs, token, ident, artifact_id, index, generation=None):
     try:
-        return _sources(jobs, token, ident, artifact_id, index)
+        return _sources(jobs, token, ident, artifact_id, index, generation)
     except (ijson.JSONError, UnicodeError):
         invalid("判定元の JSON を読み取れません。原本を確認してください。")
 
 
-def body(jobs, token, ident, artifact_id, index, source_index, offset=0):
-    choices = sources(jobs, token, ident, artifact_id, index)["sources"]
+def body(
+    jobs, token, ident, artifact_id, index, source_index, offset=0, generation=None
+):
+    choices = sources(jobs, token, ident, artifact_id, index, generation)["sources"]
     if source_index >= len(choices) or not choices[source_index]["artifact"]:
         invalid("判定元の show 結果を公開済み成果物から特定できません。")
     choice = choices[source_index]
     _, _, _, entry, path = resolve(jobs, token, ident, choice["artifact"]["id"])
+    if entry["sha256"] != choice["artifact"]["sha256"]:
+        invalid("判定元の世代が変わりました。")
     start, end = choice["start_line"], choice["end_line"]
     if end is not None and end < start:
         invalid("判定元の行範囲が不正です。")

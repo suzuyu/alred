@@ -1,7 +1,9 @@
 """Lossless saved collection contracts; authorization stays in the services."""
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..config_search import MatchMode
 
 
 class Reply(BaseModel):
@@ -23,6 +25,9 @@ class SavedResultItem(Reply):
     profiles: list[str]
     target_count: int = Field(ge=0)
     hosts: list[str]
+    fabric_ids: list[str] = Field(default_factory=list, exclude_if=lambda items: not items)
+    check_fabric_states: bool = Field(default=False, exclude_if=lambda v: not v)
+    inspection_fabrics: list[str] = Field(default_factory=list, exclude_if=lambda items: not items)
     input_source: Literal["device", "upload", "cli"]
     available: bool
     assessment: Assessment | Literal["FABRIC別"] | None
@@ -190,3 +195,43 @@ class HealthLogComparisonReply(Reply):
     project: str
     scope: str | None
     items: list[HealthLogAvailable | HealthLogUnavailable]
+
+
+class ConfigSearchBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    scope_id: str = Field(min_length=1, max_length=256)
+    term: str = Field(min_length=1, max_length=256)
+    mode: MatchMode = "command"
+    case_sensitive: bool = False
+
+    @field_validator("term")
+    @classmethod
+    def single_line(cls, value: str) -> str:
+        if not value.strip() or not value.isprintable():
+            raise ValueError("検索語は 1 行で指定してください。")
+        return value
+
+
+class ConfigCheckItem(Reply):
+    hostname: str
+    status: Literal["configured", "modifier_only", "no_match", "missing", "unknown"]
+    collected_at: str | None = None
+    record_id: str | None = None
+    newer_unsuccessful: bool = False
+    positive: int | None = Field(default=None, ge=0)
+    modifier: int | None = Field(default=None, ge=0)
+    first_positive: int | None = Field(default=None, ge=1)
+    first_modifier: int | None = Field(default=None, ge=1)
+
+
+class ConfigCheckReply(Reply):
+    current: str
+    version: Literal["stp-lines-1"]
+    items: list[ConfigCheckItem]
+
+
+class ConfigSearchReply(Reply):
+    current: str
+    version: Literal["config-lines-1"]
+    items: list[ConfigCheckItem]

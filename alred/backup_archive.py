@@ -13,10 +13,14 @@ import zlib
 
 from .archive_headers import bounded_headers
 from .backup_crypto import capacity, destination, source
-from .backup_snapshot import fail, relative, _integrity, private_parents
+from .backup_snapshot import BackupSnapshotError, fail, relative, _integrity, private_parents
 from .runtime_capacity import DEFAULT
 
 MAX_MANIFEST = 16 * 1024**2
+
+
+class ExpansionLimit(BackupSnapshotError):
+    """The expanded archive exceeds the configured limit."""
 
 
 def validate_manifest(value):
@@ -93,7 +97,7 @@ def inspect_archive(archive_path, output_folder, *, maximum_bytes, check, policy
                         data = uncompressed.read(min(count, limit - self.read_bytes + 1))
                         self.read_bytes += len(data)
                         if self.read_bytes > limit:
-                            fail('展開サイズが上限を超えています。')
+                            raise ExpansionLimit('展開サイズが上限を超えています。')
                         return data
                 reader = Reader()
                 with tarfile.open(fileobj=reader, mode='r|', tarinfo=bounded_headers(fail)) as tar:
@@ -106,7 +110,7 @@ def inspect_archive(archive_path, output_folder, *, maximum_bytes, check, policy
                         fail('backup manifest の JSON が不正です。')
                     total = validate_manifest(manifest)
                     if total > maximum_bytes:
-                        fail('復元予定サイズが上限を超えています。')
+                        raise ExpansionLimit('復元予定サイズが上限を超えています。')
                     capacity(temporary, total + 2 * 1024**2, policy)
                     expected = {entry['path']: entry for entry in manifest['files']}
                     seen = set()

@@ -35,12 +35,12 @@ def summary(value):
 
 def branding(store):
     """Only non-secret UI identity is available before authentication."""
-    with store.transaction() as db:
+    with store.read_snapshot() as db:
         return public(read(db))
 
 
 def image(store):
-    with store.transaction() as db:
+    with store.read_snapshot() as db:
         value = read(db)
     if value['favicon_preset'] == 'custom':
         return base64.b64decode(value['favicon_png']), 'image/png'
@@ -48,8 +48,8 @@ def image(store):
 
 
 def view(store, token):
-    with store.transaction() as db:
-        _, failure = store._session(db, token)
+    with store.read_snapshot() as db:
+        _, failure = store._session(db, token, readonly=True)
         if failure:
             raise failure
         return public(read(db))

@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import stat
+from time import monotonic, sleep
 
 from .config import WebUIError, private_directory
 from ..runtime_locks import LockRoot, LockError, alive
@@ -151,7 +152,25 @@ def worker_stopped(row):
     return not row["worker"] or alive(json.loads(row["worker"])) is False
 
 
+def _wait_for_worker_exit(jobs, ident, token):
+    # A terminal result is visible before the supervisor reaps its worker.
+    # Never hold a DB snapshot or a retention lease while it finishes.
+    with jobs.store.read_snapshot() as db:
+        _, row = jobs.access(db, token, ident, stopping=True, readonly=True)
+        if row["project"] is not None or row["state"] not in TERMINAL or not row["worker"]:
+            return
+        owner = json.loads(row["worker"])
+    deadline = monotonic() + 1
+    while alive(owner) is True:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(0.05, remaining))
+
+
 def purge(jobs, ident, token=None, confirm_job=None):
+    if token is not None and confirm_job == ident:
+        _wait_for_worker_exit(jobs, ident, token)
     # Commit deletion intent before touching bytes. Retrying a pending deletion is safe.
     with jobs.store.transaction() as db:
         if token is not None:

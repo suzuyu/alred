@@ -1,6 +1,6 @@
 """Native HTTP attachments with bounded memory and renewed authorization."""
 import json
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import time
@@ -11,6 +11,7 @@ from starlette.background import BackgroundTask
 from .config import WebUIError
 from .large_files import FileSource, CHUNK, MAX_MANIFEST, opened, digest_file, fail
 from .download_policy import read as policy_read
+from .storage_error import timed_stage
 
 
 def resolve(jobs, token, ident, artifact_id=None):
@@ -28,7 +29,10 @@ def resolve(jobs, token, ident, artifact_id=None):
         if payload.get('kind') in KINDS:
             export_allowed(jobs, db, actor, payload)
         root = jobs.folder(ident, payload)
+        projected = ident in getattr(jobs, 'visible', {})
         if artifact_id is None:
+            if projected:
+                raise WebUIError('WEBUI_JOB_NOT_FOUND', '成果物がありません。', 404)
             from .restored_paths import require_archive
             require_archive(payload)
             if result.get('zip_maintenance', {}).get('status') == 'pending':
@@ -42,6 +46,8 @@ def resolve(jobs, token, ident, artifact_id=None):
             if not result.get('artifacts_sha256'):
                 raise WebUIError('WEBUI_JOB_NOT_FOUND', '成果物がありません。', 404)
             manifest = json.loads(checked_bytes(root / 'artifacts.json', result['artifacts_sha256'], MAX_MANIFEST))
+            if hasattr(jobs, 'project_manifest'):
+                manifest = jobs.project_manifest(ident, manifest)
             item = next((f for f in manifest['files'] if f['id'] == artifact_id), None)
             if not item:
                 raise WebUIError('WEBUI_JOB_NOT_FOUND', '成果物がありません。', 404)
@@ -55,7 +61,7 @@ def resolve(jobs, token, ident, artifact_id=None):
     maximum = policy['max_artifact_bytes' if artifact_id is not None else 'max_archive_bytes']
     if maximum and source.size > maximum:
         raise WebUIError('WEBUI_DOWNLOAD_LIMIT', 'ファイルが管理者の設定上限を超えています。', 413)
-    return source, dict(filename=filename, size=source.size, source_bytes=result.get('source_bytes'), warning_bytes=policy['warning_bytes'], size_warning=source.size >= policy['warning_bytes'])
+    return source, dict(filename=filename, size=source.size, source_bytes=None if projected else result.get('source_bytes'), warning_bytes=policy['warning_bytes'], size_warning=source.size >= policy['warning_bytes'])
 
 
 def download(jobs, token, ident, artifact_id=None, *, info=False):
@@ -64,12 +70,13 @@ def download(jobs, token, ident, artifact_id=None, *, info=False):
         return metadata
     @contextmanager
     def download_stream():
-        if artifact_id is None:
-            from ..runtime_locks import LockRoot
-            with LockRoot(jobs.lock_path).acquire(['output:job:' + ident], 'artifact-download'):
-                with opened(source.path) as stream:
-                    yield stream
-        else:
+        with ExitStack() as stack:
+            if artifact_id is None:
+                from ..runtime_locks import LockRoot
+                with timed_stage("archive_lock"):
+                    stack.enter_context(LockRoot(jobs.lock_path).acquire(
+                        ['output:job:' + ident], 'artifact-download'
+                    ))
             with opened(source.path) as stream:
                 yield stream
     manager = download_stream()
@@ -88,11 +95,12 @@ def download(jobs, token, ident, artifact_id=None, *, info=False):
             if time.monotonic() - last[0] >= 1:
                 authorize()
                 last[0] = time.monotonic()
-        if os.fstat(stream.fileno()).st_size != source.size or digest_file(stream, check) != source.sha256:
-            fail()
+        with timed_stage("download_hash"):
+            if os.fstat(stream.fileno()).st_size != source.size or digest_file(stream, check) != source.sha256:
+                fail()
         stream.seek(0)
         authorize()
-        with jobs.store.transaction() as db:
+        with jobs.store.transaction("download_start") as db:
             actor, _ = jobs.access(db, token, ident)
             jobs.store.audit(db, actor['user_id'], 'job.download.start', 'success', ident)
     except BaseException:
@@ -110,7 +118,7 @@ def download(jobs, token, ident, artifact_id=None, *, info=False):
             check()
             if total != source.size:
                 fail()
-            with jobs.store.transaction() as db:
+            with jobs.store.transaction("download_complete") as db:
                 actor, _ = jobs.access(db, token, ident)
                 jobs.store.audit(db, actor['user_id'], 'job.download.complete', 'success', ident)
         finally:

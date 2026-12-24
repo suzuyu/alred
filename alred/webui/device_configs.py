@@ -187,3 +187,86 @@ def read_config(
             project,
         )
     return result
+
+
+def search_configs(inventory, jobs, token, project, scope, query):
+    """Search only the same sanitized Config visible in the device directory."""
+    from ..collection_publication import saved_status
+    from ..config_search import VERSION, search_lines
+    from ..runtime_locks import LockError
+    from .reference_access import authorized
+
+    with authorized(jobs, token) as auth:
+        visible = inventory.read(token, project, scope)
+        names = sorted(row["hostname"] for row in visible["rows"])
+        if len(names) > 1000:
+            raise WebUIError(
+                "WEBUI_INPUT", "検索範囲を 1,000 台以内に絞ってください。", 413
+            )
+        with jobs.store.transaction() as db:
+            auth.check(db)
+            _, registered = inventory.registered(db, project)
+        # Do not keep the Web management DB locked during Config verification.
+        try:
+            service = ProjectCollections(registered.root)
+            if service.state["current"] != visible["current"]:
+                raise WebUIError(
+                    "WEBUI_CONFLICT", "台帳が変更されました。再検索してください。", 409
+                )
+            auth.project_state(registered, service.state)
+            snapshot = saved_status(service, names)
+            items = []
+            remaining = 32 * 1024**2
+            for host in names:
+                state = snapshot[host]
+                item = dict(hostname=host, status="unknown")
+                items.append(item)
+                if "error" in state:
+                    continue
+                latest = state["config"]["latest"]
+                if not latest:
+                    item["status"] = "missing"
+                    continue
+                try:
+                    record = service.catalog.load(latest["id"], verify_content=False)
+                    if (
+                        record["device_id"] != service.device(host)
+                        or record["hostname"] != host
+                        or record["kind"] != "config"
+                        or record["status"] != "success"
+                        or record["collected_at"] != latest["collected_at"]
+                    ):
+                        continue
+                    size = record["object"]["size"]
+                    if size > 4 * 1024**2:
+                        continue
+                    remaining -= size
+                    if remaining < 0:
+                        raise WebUIError(
+                            "WEBUI_INPUT",
+                            "Config が合計 32 MiB を超えます。範囲を絞ってください。",
+                            413,
+                        )
+                    raw = service.catalog.content(record["id"])
+                    view = project_config(raw, hostname=host, mode="sanitized")
+                    item.update(
+                        search_lines(view, hostname=host, query=query),
+                        record_id=latest["id"],
+                        collected_at=latest["collected_at"],
+                        newer_unsuccessful=state["config"]["last_attempt"] != latest,
+                    )
+                except (ConfigBodyError, CatalogError, OSError, UnicodeError):
+                    # An unreadable record must not contribute a negative result.
+                    continue
+        except OSError as exc:
+            raise WebUIError(
+                "WEBUI_CONFIG_STORAGE", "Config 保存先を確認してください。", 409
+            ) from exc
+        except (CatalogError, ProjectError, LockError) as exc:
+            raise WebUIError(exc.code, str(exc), 409) from exc
+        with jobs.store.transaction() as db:
+            actor = auth.check(db)
+            jobs.store.audit(
+                db, actor["user_id"], "device.config.search", "success", project
+            )
+        return dict(current=visible["current"], version=VERSION, items=items)

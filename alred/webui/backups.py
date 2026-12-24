@@ -5,7 +5,6 @@ import os
 import json
 from pathlib import Path
 import secrets
-import re
 import sys
 import shlex
 import sqlite3
@@ -29,18 +28,17 @@ def policy(store,db):
     return json.loads(row[0]) if row else dict(revision=1,directory=str(store.state.parent/'backups'),auto_delete=False)
 
 
-def listing(store,token):
+def listing(store,token,limit=1000,offset=0,query='',inspect=False):
     with store.transaction() as db:
         actor,error=store._administrator(db,token,'backup.read')
         if error: raise error
         config=policy(store,db)
         store.audit(db,actor['user_id'],'backup.read','success')
-    items=[]
-    folder=store.state/'backup-plans'
-    for item in sorted(folder.glob('*.result.json'))[-1000:]:
-        value=json.loads(read_private(item,maximum=65536))
-        items.append(dict(value,plan_id=item.name.removesuffix('.result.json')))
-    return dict(policy=config,items=items,all_projects=True)
+    from .backup_listing import receipts
+    if inspect and limit > 20: fail("実体照合は 20 件以内で指定してください。",422)
+    items,total=receipts(store,limit,offset,query,inspect)
+    maintenance.administrator(store,token)
+    return dict(policy=config,items=items,total=total,offset=offset,all_projects=True)
 
 
 def configure(store,token,body,ip):
@@ -99,7 +97,8 @@ def submit(jobs,settings,token,body,ip):
         db.execute("INSERT INTO jobs(id,actor,project,request_key,request_hash,payload,state,created,updated) VALUES(?,?,NULL,?,?,?,'queued',?,?)",
                    (ident,actor['user_id'],body.request_key,fingerprint,json.dumps(payload),now,now))
         return jobs.public(db.execute('SELECT * FROM jobs WHERE id=?',(ident,)).fetchone()),dict(job=ident,plan=body.plan_id)
-    with jobs.credentials.mutex:
+    from .recovery_state import exclusive
+    with exclusive(jobs.store), jobs.credentials.mutex:
         response=jobs.store._admin_mutation(token,body.current_password,body.reason,ip,'backup.create.accept',operation)
         if response[1]['state']=='queued': jobs.credentials.put(response[1]['id'],{'backup_passphrase':value})
         return response
@@ -155,15 +154,11 @@ def execute(jobs,folder,payload,claim,credentials):
 
 @contextmanager
 def download(store,token,settings,ident):
-    from .large_files import CHUNK, FileSource, digest_file, fail as invalid_file, opened
+    from .large_files import CHUNK, digest_file, fail as invalid_file, opened
     maintenance.administrator(store,token)
-    record=backup_requests.load(settings,ident)
-    receipt=json.loads(read_private(store.state/'backup-plans'/(ident+'.result.json'),maximum=65536))
-    target=Path(receipt.get('output',''))
-    if (receipt.get('phase')!='COMPLETED' or not receipt.get('verified_files') or target.parent!=Path(record['output_directory'])
-            or not re.fullmatch(r'alred-backup-[0-9]{8}T[0-9]{6}Z-(?:management|management-config|management-latest|full)-'+ident+r'\.tar\.gz\.zip', target.name) or type(receipt.get('encrypted_bytes')) is not int):
-        fail('検証済み backup 出力がありません。')
-    value = FileSource(target, receipt.get('sha256', ''), receipt['encrypted_bytes'])
+    from .backup_listing import stored
+    value = stored(settings,ident)
+    target = value.path
     with opened(target) as stream:
         def signature():
             info = os.fstat(stream.fileno())

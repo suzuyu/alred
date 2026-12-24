@@ -1,6 +1,51 @@
 """Config-backed NX-OS OSPF applicability; preserve original command evidence."""
 
+from collections import defaultdict
 import re
+
+from .interface_state import physical_interface_identity
+
+
+def _p2p_interfaces(text):
+    """Extract explicit, unambiguous default VRF Ethernet bindings only."""
+    ports = defaultdict(list)
+    disabled = set()
+    section = process = None
+    for line in text.splitlines():
+        value = line.strip()
+        if not value:
+            continue
+        if not line[0].isspace():
+            section = None
+            if value.startswith("interface "):
+                port = physical_interface_identity(value[10:])
+                if port:
+                    section = []
+                    ports[port].append(section)
+            process = re.fullmatch(r"router ospf (\S+)", value)
+        elif section is not None:
+            section.append(value)
+        elif process and value in {"passive-interface default", "shutdown"}:
+            disabled.add(process[1])
+
+    result = []
+    for name, sections in sorted(ports.items()):
+        if len(sections) != 1:
+            continue
+        body = sections[0]
+        networks = [v for v in body if v.startswith("ip ospf network ")]
+        bindings = [v for v in body if v.startswith("ip router ospf ")]
+        if (
+            networks != ["ip ospf network point-to-point"]
+            or len(bindings) != 1
+            or any(v.startswith(("shutdown", "ip ospf passive", "vrf ", "inherit ",
+                                 "no ip ospf network", "no ip router ospf")) for v in body)
+        ):
+            continue
+        match = re.fullmatch(r"ip router ospf ([\w.-]+) area [0-9.]+", bindings[0])
+        if match and match[1] not in disabled:
+            result.append(dict(process=match[1], interface=name))
+    return result
 
 
 def parse_ospf_config(text):
@@ -32,6 +77,7 @@ def parse_ospf_config(text):
         feature_enabled=feature_enabled,
         processes=sorted(set(processes)),
         adjacency_configured=adjacency_configured,
+        p2p_interfaces=_p2p_interfaces(text),
     )
 
 

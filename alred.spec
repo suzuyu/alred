@@ -12,7 +12,7 @@ datas += collect_data_files("ntc_templates")
 datas += copy_metadata("ntc_templates")
 datas += copy_metadata("textfsm")
 datas += [("pyproject.toml", ".")]
-datas += [("THIRD_PARTY_LICENSES.txt", ".")]
+datas += [("LICENSE", "."), ("THIRD_PARTY_LICENSES.txt", ".")]
 standard_linux = Path("/opt/compression/lib/libbz2.so.1").is_file()
 if standard_linux:
     datas.append(("packaging/linux/NATIVE_LICENSES.txt", "."))

@@ -46,8 +46,13 @@ def carry(db, actor, new_token):
 
 
 def get(jobs, token, project, scope=None, mode=None):
-    with jobs.store.transaction() as db:
-        actor = jobs.access(db, token)
+    with jobs.store.read_snapshot() if mode is None else jobs.store.transaction() as db:
+        if mode is None:
+            actor, failure = jobs.store._session(db, token, readonly=True)
+            if failure:
+                raise failure
+        else:
+            actor = jobs.access(db, token)
         scopes, grants = jobs.iam._graph(db, actor['user_id'])
         selected = scope or project
         visible = {s['id'] for s in jobs.store.scopes(actor['user_id'], db=db)}

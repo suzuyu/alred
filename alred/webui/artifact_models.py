@@ -63,6 +63,7 @@ class ArtifactSummary(Reply):
     health_views: HealthViews | None
     fabric_results: list[FabricResult] | None = None
     paged: bool | None = None
+    scoped_batch: Literal[True] | None = None
     saved_result: Literal[True] | None = None
     can_read_raw: bool | None = None
     can_export_raw: bool | None = None
@@ -97,6 +98,7 @@ class Table(Reply):
     has_next: bool | None = None
     cells_truncated: bool | None = None
     paged: bool | None = None
+    exception_refs: list[str] | None = None
     row_indices: list[int] | None = None
     summary: ChecklistCounts | None = None
     filters: ChecklistFilters | None = None

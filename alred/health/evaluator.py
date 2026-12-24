@@ -11,7 +11,7 @@ from typing import Any, Callable, Mapping
 from .eos import evaluate as evaluate_eos_observation
 from .roles import overlay_profile_scope
 from .ntp_state import NtpEvidenceError, ntp_state_view
-from .interface_state import interface_state_view
+from .interface_state import interface_state_view, physical_interface_identity
 
 from ..logging_check import classify_logging_record
 from ..schema import SCHEMA_VERSION, validate_document
@@ -1537,6 +1537,16 @@ def _evaluate_ospf(
     _effective_profile: Mapping[str, Any],
 ) -> dict[str, Any]:
     ospf, evidence = _ospf_observation(snapshot, host)
+    record = snapshot["hosts"][host]
+    source = record["sources"].get("running_config", {})
+    expected = []
+    if source.get("status") == "success" and source.get("parse_status") == "parsed":
+        expected = record["common"].get("ospf_config", {}).get("p2p_interfaces", [])
+    if expected:
+        evidence += _source_evidence(snapshot, host, "running_config")
+    if expected and (not ospf or not ospf.get("applicable", True)):
+        return _unknown(definition, host, "OSPF P2P configured but neighbor table unavailable",
+                        evidence, resource="routing/ospf")
     if ospf is None:
         if "ospf_neighbors" in snapshot["hosts"][host]["sources"]:
             return _unknown(
@@ -1571,21 +1581,49 @@ def _evaluate_ospf(
         for neighbor_id, neighbor in process["neighbors"].items()
         if neighbor["state"] != "FULL"
     ]
-    result = "FAIL" if non_full else "PASS"
+    observed = {
+        (key, physical_interface_identity(n["interface"]))
+        for key, process in ospf["processes"].items()
+        for n in process["neighbors"].values()
+        if n.get("interface")
+    }
+    missing, unknown, missing_ports = [], [], []
+    for binding in expected:
+        key = binding["process"] + "@default"
+        interface = binding["interface"]
+        if (key, interface) in observed:
+            continue
+        process = ospf["processes"].get(key)
+        complete = (process and process.get("total_observed")
+                    and process["reported_total"] == len(process["neighbors"]))
+        if complete:
+            missing.append(f"{key}/{interface}")
+            missing_ports.append(interface)
+        else:
+            unknown.append(f"{key}/{interface}")
+    messages = []
+    if non_full:
+        messages.append("Non-FULL OSPF neighbors: " + ", ".join(non_full))
+    if missing:
+        messages.append("Missing OSPF P2P neighbors: " + ", ".join(missing))
+    if unknown:
+        messages.append("Unverified OSPF P2P interfaces: " + ", ".join(unknown))
+    if not (non_full or missing) and (unknown or not any(
+        process["neighbors"] for process in ospf["processes"].values()
+    )):
+        return _unknown(definition, host, "; ".join(messages) or "No OSPF neighbors to verify",
+                        evidence, resource="routing/ospf")
+    result = "FAIL" if non_full or missing else "PASS"
     return _check(
         check_id=definition["id"],
         profile=definition["profile"],
         host=host,
         result=result,
         classification="normal" if result == "PASS" else "target_not_ready",
-        message=(
-            "All observed OSPF neighbors are FULL"
-            if not non_full
-            else "Non-FULL OSPF neighbors: " + ", ".join(non_full)
-        ),
+        message="; ".join(messages) or "All observed OSPF neighbors are FULL",
         evidence=evidence,
         resource="routing/ospf",
-        after=ospf,
+        after={**ospf, "missing_p2p_interfaces": missing_ports} if missing_ports else ospf,
     )
 
 

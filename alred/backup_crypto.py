@@ -20,6 +20,14 @@ class BackupCryptoError(ValueError):
     code = 'BACKUP_ENCRYPTION'
 
 
+class InsufficientCapacity(BackupCryptoError):
+    """A protected volume cannot accommodate the working copy."""
+
+
+class DecryptionLimit(BackupCryptoError):
+    """The single member exceeds the configured plaintext limit."""
+
+
 def fail(message):
     raise BackupCryptoError(message)
 
@@ -33,7 +41,7 @@ def password(value):
 def capacity(path, additional, policy=DEFAULT):
     result = inspect_capacity(path, additional, policy)
     if result['status'] not in {'ok', 'warning'}:
-        fail('暗号化・復号の一時領域と保護空きを確保できません。')
+        raise InsufficientCapacity('暗号化・復号の一時領域と保護空きを確保できません。')
 
 
 @contextmanager
@@ -138,6 +146,27 @@ def _directory_bound(stream, size):
     stream.seek(0)
 
 
+@contextmanager
+def envelope(incoming, size, maximum_bytes):
+    """Share the bounded AE-2 metadata check with upload admission."""
+    try:
+        _directory_bound(incoming, size)
+        with pyzipper.AESZipFile(incoming, 'r') as archive:
+            members = archive.infolist()
+            if len(members) != 1:
+                fail('暗号化 archive の member 数が一致しません。')
+            member = members[0]
+            if (member.filename != MEMBER or member.header_offset != 0 or member.wz_aes_version != 2
+                    or member.wz_aes_vendor_id != b'AE' or member.wz_aes_strength != 3
+                    or member.compress_type != pyzipper.ZIP_STORED or not member.flag_bits & 1):
+                fail('AES-256 AE-2／単一 tar.gz member の形式を確認してください。')
+            if member.file_size > maximum_bytes:
+                raise DecryptionLimit('AES-256 AE-2／単一 tar.gz member の形式を確認してください。')
+            yield archive, member
+    except (pyzipper.BadZipFile, EOFError, struct.error, UnicodeDecodeError) as exc:
+        raise BackupCryptoError('passphrase が一致しないか暗号化 archive が破損しています。復元先は公開していません。') from exc
+
+
 def decrypt(input_path, output_path, passphrase, *, maximum_bytes, check=lambda: None, policy=DEFAULT):
     secret = password(passphrase)
     if not isinstance(maximum_bytes, int) or isinstance(maximum_bytes, bool) or maximum_bytes <= 0:
@@ -145,18 +174,8 @@ def decrypt(input_path, output_path, passphrase, *, maximum_bytes, check=lambda:
     try:
         with source(input_path) as (incoming, info):
             if info.st_size > maximum_bytes + 65536:
-                fail('暗号化 archive が復号上限を超えています。')
-            _directory_bound(incoming, info.st_size)
-            with pyzipper.AESZipFile(incoming, 'r') as archive:
-                members = archive.infolist()
-                if len(members) != 1:
-                    fail('暗号化 archive の member 数が一致しません。')
-                member = members[0]
-                if (member.filename != MEMBER or member.header_offset != 0 or member.wz_aes_version != 2
-                        or member.wz_aes_vendor_id != b'AE' or member.wz_aes_strength != 3
-                        or member.compress_type != pyzipper.ZIP_STORED or not member.flag_bits & 1
-                        or member.file_size > maximum_bytes):
-                    fail('AES-256 AE-2／単一 tar.gz member の形式を確認してください。')
+                raise DecryptionLimit('暗号化 archive が復号上限を超えています。')
+            with envelope(incoming, info.st_size, maximum_bytes) as (archive, member):
                 archive.setpassword(secret)
                 with destination(output_path, member.file_size, check, policy) as outgoing:
                     with archive.open(member, 'r') as plain:

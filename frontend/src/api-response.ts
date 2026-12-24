@@ -1,6 +1,10 @@
 declare const __ALRED_UI_API_CONTRACT__: string;
 export const apiContract = __ALRED_UI_API_CONTRACT__;
-export type APIError = Error & { code?: string; status?: number };
+export type APIError = Error & {
+  code?: string;
+  status?: number;
+  retryAfter?: string | null;
+};
 
 export async function readAPIResponse(response: Response) {
   const requestId = response.headers.get("X-Request-ID");
@@ -45,6 +49,7 @@ export async function readAPIResponse(response: Response) {
     throw Object.assign(new Error(message + diagnostic(code)), {
       code,
       status: response.status,
+      retryAfter: response.headers.get("Retry-After"),
     });
   }
   return data;

@@ -5,7 +5,7 @@ from datetime import datetime
 
 from .config import WebUIError
 from .iam import ancestors, roles_for
-from .jobs import missing
+from .jobs import missing, restored_data_available
 from .role_policy import permits
 from .store import iso
 from ..report_export import safe_cell
@@ -64,6 +64,12 @@ class SavedResults:
         if row is None or not self.allowed(db, actor, row):
             missing()
         return actor, row
+
+    def listing_payload(self, ident, payload):
+        return payload
+
+    def listing_metadata(self, payload, result):
+        return {}
 
     def listing(
         self,
@@ -133,7 +139,7 @@ class SavedResults:
                     continue
                 if end is not None and started >= end:
                     continue
-                payload = json.loads(row["payload"])
+                payload = self.listing_payload(row["id"], payload)
                 result = json.loads(row["result"]) if row["result"] else {}
                 if state and row["state"] != state:
                     continue
@@ -168,8 +174,10 @@ class SavedResults:
                         hosts=[device["hostname"] for device in payload["rows"]],
                         input_source=payload.get("input_source", "upload"),
                         available=row["state"] == "succeeded"
-                        and not result.get("purge"),
+                        and not result.get("purge")
+                        and restored_data_available(payload),
                         assessment=result.get("assessment"),
+                        **self.listing_metadata(payload, result),
                     )
                 )
             self.store.audit(
@@ -186,7 +194,7 @@ class SavedResults:
         reply = summary(self, token, ident)
         with self.store.transaction() as db:
             actor, row = self.access(db, token, ident)
-            raw = SavedResults(
+            raw = type(self)(
                 self.jobs, self.project, self.scope, sensitive=True
             ).allowed(db, actor, row)
             payload = json.loads(row["payload"])
@@ -258,11 +266,91 @@ class SavedResults:
     def table(self, token, ident, artifact, **filters):
         from .artifact_views import table_view
 
-        self.report_entry(token, ident, artifact)
-        return table_view(self, token, ident, artifact, transform=safe_cell, **filters)
+        from .check_exceptions import decorate
+        payload, *_ = self.report_entry(token, ident, artifact)
+        reply = table_view(self, token, ident, artifact, transform=safe_cell, **filters)
+        return decorate(self, token, ident, payload, reply)
 
     def require_raw(self, token, ident):
         self.sensitive = True
         with self.store.transaction() as db:
             self.access(db, token, ident)
         return self
+
+
+class ScopedResults(SavedResults):
+    """Project a batch for browsing only. Never grant access to the parent ZIP."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.visible = {}
+
+    def allowed(self, db, actor, row):
+        payload = json.loads(row["payload"])
+        groups = payload.get("fabric_groups")
+        if not groups or self.scope == self.project:
+            return super().allowed(db, actor, row)
+        scopes, grants = self.iam._graph(db, actor["user_id"])
+        if self.scope not in scopes or scopes[self.scope]["kind"] not in {"infrastructure", "fabric"}:
+            return super().allowed(db, actor, row)
+        # A UI filter must never substitute for any of the original job grants.
+        if not SavedResults(self.jobs, self.project, sensitive=self.sensitive).allowed(db, actor, row):
+            return False
+        bindings = dict(db.execute(
+            "SELECT external_key,scope_id FROM inventory_scopes WHERE project_id=? AND kind='fabric'",
+            (self.project,),
+        ))
+        fixed = {s for alternatives in payload["required_scopes"] for s in alternatives}
+        selected = set()
+        for group in groups:
+            key = group["id"]
+            scope = bindings.get(key)
+            if scope not in fixed or scope not in scopes or self.scope not in ancestors(scopes, scope):
+                continue
+            roles = roles_for(scopes, grants, scope)
+            if roles and (not self.sensitive or permits(db, self.project, roles, "secret_read")):
+                selected.add(key)
+        if not selected or self.visible.setdefault(row["id"], selected) != selected:
+            return False
+        return True
+
+    def listing_payload(self, ident, payload):
+        selected = self.visible.get(ident)
+        if selected is None:
+            return payload
+        groups = [g for g in payload["fabric_groups"] if g["id"] in selected]
+        return dict(payload, fabric_groups=groups, rows=[r for g in groups for r in g["rows"]], projected=True)
+
+    def listing_metadata(self, payload, result):
+        ids = [g["id"] for g in payload.get("fabric_groups") or []]
+        if not ids:
+            key = payload.get("shared_fabric_id")
+            if not key:
+                fabrics = {f for r in payload["rows"] for f in r.get("fabric_ids", [])}
+                if len(fabrics) == 1:
+                    key = next(iter(fabrics))
+            ids = [key] if key else []
+        return dict(fabric_ids=ids, check_fabric_states=bool(payload.get("projected") or result.get("fabric_failed")))
+
+    def project_manifest(self, ident, manifest):
+        selected = self.visible.get(ident)
+        if selected is None:
+            return manifest
+        from .large_files import fail
+        results = [r for r in manifest["fabric_results"] if r["id"] in selected]
+        if len(results) != len(selected) or {r["id"] for r in results} != selected:
+            fail()
+        for r in results:
+            if r["state"] == "succeeded" and not r["result_path"].startswith(f"fabrics/{r['id']}/operations/"):
+                fail()
+        prefixes = tuple(f"fabrics/{key}/operations/" for key in selected)
+        return dict(manifest, fabric_results=results, files=[
+            f for f in manifest["files"] if f["path"].startswith(prefixes)
+        ])
+
+    def summary(self, token, ident):
+        reply = super().summary(token, ident)
+        if ident in self.visible:
+            reply.update(before=None, archive_available=False, archive_state=None,
+                         archive_bytes=None, source_bytes=None, cli_message=None, scoped_batch=True)
+        return reply

@@ -1,3 +1,8 @@
+import {WaitingProvider} from "./waiting/Waiting";
+import {WaitingSettings} from "./waiting/Settings";
+import {ActivityCenter, type Activity} from "./ActivityCenter";
+import type { CollectionDraft } from "./CollectionAssist";
+import {LatestInspection} from "./InspectionVerdicts";
 import { WorkPolicy } from "./WorkPolicy";
 import { OverlayWorkspace } from "./OverlayWorkspace";
 import { overlayWorkId } from "./overlayWorkNavigation";
@@ -10,7 +15,10 @@ import { EvidenceImport } from "./EvidenceImport";
 import { DirectChanges } from "./DirectChanges";
 import { OverlayDiagnostics } from "./OverlayDiagnostics";
 import { LogDiagnostics } from "./LogDiagnostics";
-import { SavedResults } from "./SavedResults";
+import { AiManagement, useAiAccess } from "./AiManagement";
+import { ManualHelp } from "./ManualHelp";
+import { ChatContext, useChatPanel } from "./AiChat";
+import { RuleManagement, SavedResults } from "./SavedResults";
 import { DefinitionEditor } from "./DefinitionEditor";
 import { DeviceAccess } from "./DeviceAccess";
 import { DownloadSettings } from "./DownloadSettings";
@@ -39,6 +47,8 @@ import {
 } from "@patternfly/react-core";
 import "@patternfly/react-core/dist/styles/base.css";
 import "./style.css";
+import "@patternfly/chatbot/dist/css/main.css";
+import "./ai.css";
 import { AppearanceMenu, useAppearance } from "./Appearance";
 import { AccountMenu } from "./AccountMenu";
 import { Accounts } from "./Accounts";
@@ -90,8 +100,10 @@ function App() {
     ui_contract: "",
     runtime_kind: "",
   });
+  const [notification, setNotification] = useState<Activity>();
   const sessionGeneration = useRef(0);
   const pendingReauthentication = useRef(0);
+  const [reauthenticating, setReauthenticating] = useState(false);
   const incompatible = useRef("");
   const [compatibilityError, setCompatibilityError] = useState("");
   const [user, setUser] = useState<User | null>(null),
@@ -115,6 +127,7 @@ function App() {
     id: string;
     phase: string;
   } | null>(null);
+  const [fromBackup, setFromBackup] = useState(false);
   const [page, setPage] = useState("overview"),
     [menu, setMenu] = useState(
       () => window.matchMedia("(min-width: 961px)").matches,
@@ -145,6 +158,12 @@ function App() {
       live = false;
     };
   }, [user?.username, user?.must_change_password, page]);
+  const [handoff, setHandoff] = useState<CollectionDraft>();
+  const [handoffSerial, setHandoffSerial] = useState(0);
+  // OfflineAnalysis consumes the draft only on its first mount.
+  useEffect(() => {
+    if (handoff) setHandoff(undefined);
+  }, [handoff]);
   const [offlineMode, setOfflineMode] = useState("auto");
   const [temporaryHistory, setTemporaryHistory] = useState(false);
   const temporaryAnalysis =
@@ -153,6 +172,7 @@ function App() {
     (["offline-health", "route-diff"].includes(page) && temporaryAnalysis) ||
     (page === "jobs" && temporaryHistory);
   const [iamSection, setIAMSection] = useState<IAMPage>("members");
+  const [aiSettingsOpen, setAiSettingsOpen] = useState(false);
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
   const contentRef = useRef<HTMLElement>(null);
   const [replanSeed, setReplanSeed] = useState<any>(null);
@@ -197,12 +217,20 @@ function App() {
   }, []);
   const navigate = (target: string, section?: IAMPage) => {
     if (busy || user?.must_change_password) return;
+    if (target === "ai-chat") {
+      chat.page();
+      if (window.matchMedia("(max-width: 960px)").matches) setMenu(false);
+      return;
+    }
+    chat.hide();
+    setNotification(undefined);
     if (target !== "overlay-work") {
       const url = new URL(location.href);
       url.searchParams.delete("overlay_work");
       history.replaceState(null, "", url);
     }
     if (target === "overlay-plan") setReplanSeed(null);
+    setFromBackup(target === "runtime-locks" && page === "backups");
     setPage(target);
     if (section) setIAMSection(section);
     setError("");
@@ -219,7 +247,7 @@ function App() {
       itemId={section || id}
       to={`#${section ? `iam-${section}` : id}`}
       preventDefault
-      isActive={page === id && (!section || iamSection === section)}
+      isActive={chat.embeddedOpen ? id === "ai-chat" : page === id && (!section || iamSection === section)}
       aria-disabled={busy || user?.must_change_password || undefined}
       onClick={() => navigate(id, section)}
     >
@@ -238,6 +266,7 @@ function App() {
     setConfirm("");
   };
   const clearSession = () => {
+    setNotification(undefined);
     sessionGeneration.current += 1;
     setUser(null);
     setDeviceAccess("none");
@@ -260,9 +289,11 @@ function App() {
     revision?: number,
   ) {
     if (incompatible.current) throw Error(incompatible.current);
+    const binary = body instanceof File;
     const rotatesSession = Boolean(body && "current_password" in body);
     if (rotatesSession) {
       pendingReauthentication.current += 1;
+      setReauthenticating(true);
       sessionGeneration.current += 1;
     }
     const generation = sessionGeneration.current;
@@ -276,17 +307,21 @@ function App() {
             : {}),
           ...(revision !== undefined ? { "If-Match": `"${revision}"` } : {}),
           ...(body
-            ? { "Content-Type": "application/json", "X-CSRF-Token": token }
+            ? { "Content-Type": binary?"application/octet-stream":"application/json", "X-CSRF-Token": token }
             : {}),
         },
         ...(body
           ? {
               method: "POST",
-              body: JSON.stringify(body),
+              body: binary?body:JSON.stringify(body),
             }
           : {}),
       });
-      return await readAPIResponse(response);
+      const result = await readAPIResponse(response);
+      if (body && path !== "auth/activity" && !path.startsWith("activity?") &&
+        (response.status===202 || result?.turn_id || result?.state || result?.job_id || path.endsWith("/survey")))
+        window.dispatchEvent(new Event("alred-activity"));
+      return result;
     } catch (error) {
       const failure = error as APIError;
       if (failure.code === "WEBUI_UI_VERSION_MISMATCH") {
@@ -305,6 +340,7 @@ function App() {
     } finally {
       if (rotatesSession) {
         pendingReauthentication.current -= 1;
+        if (!pendingReauthentication.current) setReauthenticating(false);
         // Requests started during rotation also belong to the previous session.
         sessionGeneration.current += 1;
       }
@@ -528,7 +564,58 @@ function App() {
       </FormSelect>
     </label>
   );
+  useEffect(()=>setNotification(undefined),[project,infra,fabric]);
   const selected = scopes.find((s) => s.id === (fabric || infra || project));
+  function activityScope(id: string) {
+    if (id === project)
+      return {
+        label: "Project 全体",
+        select: () => {
+          setInfra("");
+          setFabric("");
+        },
+      };
+    const target = scopes.find((s) => s.id === id);
+    if (!target) return;
+    const leaf = target.kind === "fabric" || target.kind === "dci";
+    const parent = leaf ? scopes.find((s) => s.id === target.parent) : target;
+    if (parent?.kind !== "infrastructure" || parent.parent !== project) return;
+    return {
+      label: leaf ? parent.name + " ／ " + target.name : parent.name + " 全体",
+      select: () => {
+        setInfra(parent.id);
+        setFabric(leaf ? target.id : "");
+      },
+    };
+  }
+  const aiAccess=useAiAccess(user && !user.must_change_password?user.username:"",project,fabric||infra||project,csrf,page,path=>api(path));
+  const chat = useChatPanel(
+    project,
+    fabric || infra || project,
+    api,
+    user && !user.must_change_password ? user.username : "",
+    JSON.stringify([page, sessionGeneration.current]),
+    {
+      collect: (draft) => {
+        if (
+          busy || user?.must_change_password || draft.project !== project ||
+          draft.scope !== (fabric || infra || project)
+        ) return;
+        if (
+          page === "offline-health" &&
+          !window.confirm("現在の収集画面の入力を破棄して、依頼した対象に切り替えますか？ 実行中の Job は停止しません。")
+        ) return;
+        setOfflineMode("project");
+        setHandoff(draft);
+        setHandoffSerial((n) => n + 1);
+        setExpandedGroup("analysis");
+        navigate("offline-health");
+      },
+      saved: () => { setExpandedGroup("analysis"); navigate("saved-results"); },
+      providers: user?.system_admin ? () => navigate("ai-providers") : undefined,
+      grants: aiAccess?.owner ? () => navigate("ai-grants") : undefined,
+    },
+  );
   if (compatibilityError)
     return (
       <main className="login">
@@ -554,9 +641,19 @@ function App() {
       </main>
     );
   return (
-    <>
+    <WaitingProvider identity={user && !user.must_change_password ? user.username : null}
+      dark={appearance.dark}
+      request={async (path, body, revision) => {
+        const reply = await api(path, body, csrf, revision);
+        if (reply.csrf_token && reply.user) {
+          sessionGeneration.current += 1;
+          setUser(reply.user);
+          setCsrf(reply.csrf_token);
+        }
+        return reply;
+      }}>
       <Masthead
-        className={`app-masthead ${user && menu ? "navigation-open" : "navigation-collapsed"}`}
+        className={`app-masthead ${user && menu && !chat.hideMenu ? "navigation-open" : "navigation-collapsed"}`}
         display={{ default: "inline" }}
       >
         <MastheadMain className="app-brand">
@@ -564,9 +661,14 @@ function App() {
             <Button
               variant="plain"
               aria-label="メニューを開閉"
-              aria-expanded={menu}
+              aria-expanded={menu && !chat.hideMenu}
               aria-controls="main-navigation"
-              onClick={() => setMenu(!menu)}
+              onClick={() => {
+                if (chat.hideMenu) {
+                  chat.page();
+                  setMenu(true);
+                } else setMenu(!menu);
+              }}
             >
               <svg
                 className="appearance-icon"
@@ -603,6 +705,7 @@ function App() {
                 <>
                   <strong>一時解析・Project 未使用</strong>
                   <DeviceAccess
+                    reauthenticating={reauthenticating}
                     key={`${user.username}-${project}`}
                     project={project}
                     scope={fabric || infra || project}
@@ -666,6 +769,7 @@ function App() {
                     ),
                   )}
                   <DeviceAccess
+                    reauthenticating={reauthenticating}
                     key={`${user.username}-${project}`}
                     project={project}
                     scope={fabric || infra || project}
@@ -690,6 +794,23 @@ function App() {
           )}
 
           <div className="header-actions">
+            {user && !user.must_change_password && !reauthenticating && <ActivityCenter
+              key={JSON.stringify([project,user.username,sessionGeneration.current])}
+              resolveScope={activityScope}
+              project={project} scope={fabric||infra||project} request={api} disabled={busy}
+              open={async item=>{
+                if(item.target==="ai"){
+                  const draft=await api("ai/turns/"+item.id+"/resume");
+                  if(draft.project!==project || (draft.scope!==(fabric||infra||project) && !(["free","help","improve"].includes(draft.purpose) && draft.scope===project)))
+                    throw Error("調査時の範囲を選択してください。");
+                  chat.resume({...draft,scope:fabric||infra||project});
+                } else {
+                  navigate(item.target==="approval"?"overlay-approve":"jobs");
+                  setTemporaryHistory(item.temporary);
+                  setNotification({...item});
+                }
+              }} />}
+            {chat.toggle}
             <AppearanceMenu appearance={appearance} />
             {user && (
               <AccountMenu
@@ -761,12 +882,20 @@ function App() {
         </main>
       ) : (
         <div className="layout">
-          {menu && (
+          {menu && !chat.hideMenu && (
             <Nav id="main-navigation" aria-label="メインメニュー">
               <NavList>
                 {navItem("overview", "概要")}
                 {navItem("inventory", "機器一覧")}
                 {navItem("jobs", "実行履歴")}
+                {(chat.available || aiAccess?.history || aiAccess?.usage) && (
+                  <NavExpandable title="AI アシスタント" groupId="ai" isExpanded={expandedGroup === "ai"}
+                    isActive={chat.embeddedOpen} onExpand={(_, expanded) => setExpandedGroup(expanded ? "ai" : null)}>
+                    {chat.available && navItem("ai-chat", "AI Chat")}
+                    {(chat.available || aiAccess?.history) && navItem("ai-history", "会話履歴")}
+                    {(chat.available || aiAccess?.usage) && navItem("ai-usage", "自分の利用状況")}
+                  </NavExpandable>
+                )}
                 <NavExpandable
                   title="収集・診断・比較"
                   groupId="analysis"
@@ -886,6 +1015,7 @@ function App() {
                   isExpanded={expandedGroup === "iam"}
                   isActive={[
                     "iam",
+                    "check-exceptions",
                     "audit",
                     "batch-access",
                     "role-policy",
@@ -902,11 +1032,15 @@ function App() {
                   {navItem("role-policy", "基本ロール")}
                   {navItem("work-policy", "作業ポリシー")}
                   {navItem("iam", "機器台帳", "inventory")}
+                  {navItem("check-exceptions", "チェックルールの管理")}
                   {navItem("allocation-settings", "IP・VNI・VLAN 管理")}
                   {user.system_admin &&
                     navItem("iam", "Project 管理", "projects")}
                   {user.system_admin &&
                     navItem("iam", "全アカウント", "accounts")}
+                  {aiAccess?.owner && navItem("ai-grants", "AI 個別委任")}
+                  {(user.system_admin || aiAccess?.grants.mcp || aiAccess?.clients) && navItem("ai-clients","MCP 接続")}
+                  {user.system_admin && navItem("ai-audit","AI 利用履歴")}
                   {user.system_admin && navItem("audit", "監査ログ")}
                 </NavExpandable>
                 {user.system_admin && (
@@ -919,6 +1053,8 @@ function App() {
                       "ssh-bastion",
                       "clab-servers",
                       "clab-images",
+                      "ai-providers",
+                      "ai-policy",
                       "backups",
                       "audit-settings",
                       "download-settings",
@@ -938,7 +1074,13 @@ function App() {
                     {navItem("ssh-bastion", "SSH 接続先・踏み台")}
                     {navItem("clab-servers", "Containerlab 実行サーバー")}
                     {navItem("clab-images", "Container image 管理")}
-                    {navItem("backups", "バックアップ")}
+                    <NavExpandable title="AI 設定" groupId="ai-settings" isExpanded={aiSettingsOpen}
+                      isActive={["ai-providers", "ai-policy"].includes(page)}
+                      onExpand={(_, expanded) => setAiSettingsOpen(expanded)}>
+                      {navItem("ai-providers", "推論先とモデル")}
+                      {navItem("ai-policy", "利用制限・開示")}
+                    </NavExpandable>
+                    {navItem("backups", "バックアップ・復元")}
                     {navItem("download-settings", "ダウンロード設定")}
                     {navItem("audit-settings", "監査ログの保存設定")}
                     {navItem("syslog", "syslog 送信先")}
@@ -950,7 +1092,20 @@ function App() {
               </NavList>
             </Nav>
           )}
-          <main className="content" ref={contentRef} tabIndex={-1}>
+          <ChatContext.Provider value={chat.rows}>
+          <main className="content" hidden={chat.embeddedOpen} ref={contentRef} tabIndex={-1}>
+            {page.startsWith("ai-") && !user.must_change_password && <AiManagement
+              key={JSON.stringify([page,user.username,project,infra,fabric])}
+              page={page} admin={user.system_admin} access={aiAccess} project={project} scope={fabric||infra||project}
+              scopeName={selected?.name || ""} resume={chat.resume} navigate={navigate}
+              request={async(path,body,revision)=>{
+                const generation=sessionGeneration.current;
+                const rotate=body && "current_password" in body;
+                const reply=await api(path,body,csrf,revision);
+                if(sessionGeneration.current!==generation+(rotate?2:0)) throw Error("ログイン状態が変わりました。再表示してください。");
+                if(reply.user && reply.csrf_token){setUser(reply.user);setCsrf(reply.csrf_token)}
+                return reply;
+              }} />}
             {page === "work-policy" && !user.must_change_password && (
               <WorkPolicy scope={infra || project} request={operationRequest} />
             )}
@@ -1070,6 +1225,7 @@ function App() {
                 inventoryScopeId={fabric || infra || project}
                 systemAdmin={user.system_admin}
                 definitionRequest={async (path, body, revision) => {
+                  if (path.includes("/check-exceptions/")) return operationRequest(path, body);
                   const result = await api(path, body, csrf, revision);
                   if (body && "current_password" in body) {
                     accept(result, "iam");
@@ -1217,6 +1373,7 @@ function App() {
               user.system_admin &&
               !user.must_change_password && (
                 <Backups
+                  onLocks={() => navigate("runtime-locks")}
                   request={(path, body) => api(path, body)}
                   manage={async (path, body: any) => {
                     const reply = await api(path, body, csrf, body.revision);
@@ -1312,6 +1469,15 @@ function App() {
                 }}
               />
             )}
+            {page === "check-exceptions" && !user.must_change_password && (
+              <RuleManagement
+                key={project}
+                project={project}
+                request={(path) => api(path)}
+                change={operationRequest}
+                create={() => navigate("saved-results")}
+              />
+            )}
             {["saved-results", "latest-results"].includes(page) &&
               !user.must_change_password && (
                 <SavedResults
@@ -1319,8 +1485,12 @@ function App() {
                   project={project}
                   scope={fabric || infra || project}
                   latest={page === "latest-results"}
+                  openRules={() => {
+                    setExpandedGroup("iam");
+                    navigate("check-exceptions");
+                  }}
                   request={(path) => api(path)}
-                  change={(path, body) => api(path, body)}
+                  change={operationRequest}
                 />
               )}
             {page === "imports" && !user.must_change_password && (
@@ -1338,6 +1508,7 @@ function App() {
             {["overlay-workflows", "overlay-approve"].includes(page) &&
               !user.must_change_password && (
                 <OverlayWorkflows
+                  focus={notification}
                   mode={page === "overlay-approve" ? "approve" : "work"}
                   key={project + infra + fabric}
                   project={project}
@@ -1471,7 +1642,8 @@ function App() {
             {["offline-health", "route-diff"].includes(page) &&
               !user.must_change_password && (
                 <OfflineAnalysis
-                  key={page}
+                  key={page + handoffSerial}
+                  handoff={handoff}
                   administrator={user.system_admin}
                   deviceAccess={deviceAccess}
                   temporary={temporaryAnalysis}
@@ -1499,6 +1671,7 @@ function App() {
               )}
             {page === "jobs" && !user.must_change_password && (
               <Jobs
+                focus={notification}
                 temporaryOnly={temporaryHistory}
                 onTemporaryOnlyChange={setTemporaryHistory}
                 projectId={project}
@@ -1509,6 +1682,11 @@ function App() {
               user.system_admin &&
               !user.must_change_password && (
                 <>
+                  {fromBackup && (
+                    <Button variant="link" onClick={() => navigate("backups")}>
+                      バックアップの再見積もりに戻る
+                    </Button>
+                  )}
                   <RuntimeLocks
                     get={(path) => api(path)}
                     change={async (body) => {
@@ -1586,6 +1764,7 @@ function App() {
               <Card isGlass={appearance.glass}>
                 <CardBody>
                   <Title headingLevel="h1">概要</Title>
+                  {project&&!user.must_change_password&&<LatestInspection key={JSON.stringify([project,infra,fabric])} project={project} scope={fabric||infra||project} request={operationRequest}/>}
                   <ProjectChangeNotice
                     projectId={project}
                     get={(path) => api(path)}
@@ -1685,7 +1864,12 @@ function App() {
                       ? "単独バイナリ"
                       : "ソース実行"}
                   </p>
-                  <p>ライセンス: Apache-2.0</p>
+                  <p>
+                    ライセンス: Apache-2.0{" "}
+                    <a href="/assets/LICENSE.txt" target="_blank" rel="noreferrer">
+                      本文と WebUI の第三者表示
+                    </a>
+                  </p>
                   <p>
                     認証は 1 時間の未操作、またはログインから 24
                     時間で期限切れになります。
@@ -1695,6 +1879,8 @@ function App() {
               </Card>
             )}
           </main>
+          </ChatContext.Provider>
+          {chat.view}
         </div>
       )}
       <footer>
@@ -1714,8 +1900,10 @@ function App() {
             alred 情報
           </Button>
         )}
+        {user && !user.must_change_password && <ManualHelp api={api} footer />}
       </footer>
-    </>
+    <WaitingSettings />
+    </WaitingProvider>
   );
 }
 createRoot(document.getElementById("root")!).render(<App />);

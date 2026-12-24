@@ -2,14 +2,14 @@
 
 from .artifact_views import resolve, verified
 from .artifact_sources import path_for
-from .saved_results import SavedResults
+from .saved_results import ScopedResults
 from .config import WebUIError
 from ..project_collections import ProjectCollections, parse_manifest
 from ..health_log_comparison import resolve_pair
 
 
 def selection(inventory, jobs, token, project, ident, scope, fabric):
-    reader = SavedResults(jobs, project, scope, sensitive=True)
+    reader = ScopedResults(jobs, project, scope, sensitive=True)
     payload, _, manifest, _, _ = resolve(reader, token, ident)
     if payload.get("purpose") != "after":
         raise WebUIError(
@@ -17,7 +17,7 @@ def selection(inventory, jobs, token, project, ident, scope, fabric):
         )
     prefix = "operations/"
     if payload.get("fabric_groups"):
-        if fabric not in {g["id"] for g in payload["fabric_groups"]}:
+        if fabric not in {g["id"] for g in manifest["fabric_results"]}:
             raise WebUIError(
                 "HEALTH_LOG_COMPARISON", "比較する Fabric を選択してください。", 409
             )

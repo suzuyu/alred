@@ -1,3 +1,8 @@
+import { AskRow } from "./AiChat";
+import { ManualHelp } from "./ManualHelp";
+import { RuleAssessment, useAssessmentSummary } from "./CheckRuleControls";
+import { CheckExceptionPreview } from "./CheckExceptionPreview";
+import { SavedInsights } from "./SavedInsights";
 import { VniResources } from "./VniResources";
 import { CheckEvidence } from "./CheckEvidence";
 import { HealthLogComparison } from "./HealthLogComparison";
@@ -17,7 +22,7 @@ import {
 } from "@patternfly/react-core";
 
 type Request = (path: string, body?: object) => Promise<any>;
-type Artifact = { id: string; path: string; size: number; category?: string };
+type Artifact = { id: string; sha256: string; path: string; size: number; category?: string };
 const labels = {
   checklist: "Checklist",
   devices: "機器一覧",
@@ -39,25 +44,25 @@ export function HealthResult({
   const [tab, setTab] = useState<View>("checklist");
   const [fabric, setFabric] = useState("");
   if (value.fabric_results) {
-    const chosen =
-      value.fabric_results.find((r: any) => r.id === fabric) ||
-      value.fabric_results[0];
+    const results = value.latestFabric
+      ? value.fabric_results.filter((r: any) => r.id === value.latestFabric)
+      : value.fabric_results;
+    const chosen = results.find((r: any) => r.id === fabric) || results[0];
     return (
       <section aria-label="Fabric 別の収集結果">
         <Title headingLevel="h2">Fabric 別の収集結果</Title>
         <p>
           判定は Fabric
-          ごとに独立しています。全体を一つの正常性判定にはまとめません。一括 ZIP
-          は、選択中の Fabric に限らず今回の全 Fabric を含みます。
+          ごとに独立しています。全体を一つの正常性判定にはまとめません。{value.scoped_batch ? "選択範囲内の結果のみ表示しています。一括 ZIP は基盤と機器範囲を「すべて」に戻して取得してください。" : "一括 ZIP は、選択中の Fabric に限らず今回の全 Fabric を含みます。"}
         </p>
-        {value.fabric_results.some((r: any) => r.state !== "succeeded") && (
+        {results.some((r: any) => r.state !== "succeeded") && (
           <Alert
             isInline
             variant="warning"
-            title={`${value.fabric_results.filter((r: any) => r.state !== "succeeded").length} Fabric の収集に失敗しました。成功した Fabric の結果は確認できます。`}
+            title={`${results.filter((r: any) => r.state !== "succeeded").length} Fabric の収集に失敗しました。成功した Fabric の結果は確認できます。`}
           />
         )}
-        <FormSelect
+        {!value.latestFabric && <FormSelect
           aria-label="結果の Fabric"
           value={chosen?.id || ""}
           onChange={(_, v) => setFabric(v)}
@@ -69,7 +74,7 @@ export function HealthResult({
               label={`${r.name} / ${r.state === "succeeded" ? "収集結果あり" : "収集失敗"}`}
             />
           ))}
-        </FormSelect>
+        </FormSelect>}
         {chosen?.state === "succeeded" ? (
           <HealthResult
             key={chosen.id}
@@ -78,6 +83,7 @@ export function HealthResult({
             value={{
               ...value,
               fabric_results: null,
+              exceptionSiblings: value.fabric_results,
               comparison_fabric: chosen.id,
               health_views: chosen.health_views,
               data: chosen.data,
@@ -268,6 +274,17 @@ function HealthPanel({
   view: View;
   vniMode?: "resources" | "state" | "diff";
 }) {
+  const [exceptionMode, setExceptionMode] = useState("original");
+  const [origin, setOrigin] = useState<string[] | null>(null);
+  const [bulk,setBulk] = useState(false);
+  const [picked, setPicked] = useState<{ref: string; group: string}[]>([]);
+  const [checklistRevision, setChecklistRevision] = useState(0);
+  function refreshChecklist() {
+    // Row references belong to the session that fetched this page.
+    setPicked([]);
+    setTable(null);
+    setChecklistRevision((n) => n + 1);
+  }
   const [checkInfo, setCheckInfo] = useState<any>(null);
   const [checkFilters, setCheckFilters] = useState(["", "", ""]);
   const [table, setTable] = useState<any>(null),
@@ -281,12 +298,43 @@ function HealthPanel({
   const [query, setQuery] = useState(""),
     [page, setPage] = useState(0);
   const generation = useRef(0);
+  const [located, locate] = useState<number | null>(null);
+  const target = useRef<HTMLTableRowElement>(null);
+  const pendingFocus = useRef(false);
+  useEffect(() => {
+    if (pendingFocus.current && !busy && target.current) {
+      pendingFocus.current = false;
+      target.current.focus();
+      target.current.scrollIntoView({ block: "center" });
+    }
+  }, [table, busy, located, checkFilters, origin, exceptionMode]);
   const views = value.health_views;
   const reports =
     views[view === "vni" && vniMode === "diff" ? "vni_diff" : view] || {};
   const csv = reports.csv as Artifact | undefined;
   const tableFile =
     view === "checklist" ? (reports.json as Artifact | undefined) : csv;
+  const canPreview = view === "checklist" && value.exceptionAccess && value.can_read_raw && tableFile;
+  const assessmentRoot = canPreview
+    ? value.resource_base.split("/saved-results/")[0] + "/check-exceptions"
+    : view === "checklist" && value.inspectionProject && tableFile
+      ? `projects/${encodeURIComponent(value.inspectionProject)}/check-exceptions`
+      : "";
+  const assessmentPost = canPreview ? value.exceptionAccess.post : request;
+  const assessmentBody = {
+    ident, artifact: tableFile?.id, generation: tableFile?.sha256,
+    scope_id: canPreview ? value.exceptionAccess.scope : value.inspectionProject,
+  };
+  const summary = useAssessmentSummary(assessmentRoot, assessmentPost, assessmentBody);
+  const statusFilter = summary?.operational
+    ? (["WARN","FAIL"].includes(checkFilters[2]) ? "op."+checkFilters[2] : checkFilters[2])
+    : checkFilters[2].startsWith("op.") ? "" : checkFilters[2];
+  useEffect(() => {
+    if (summary && !summary.available && checkFilters[2].startsWith("op.")) {
+      setCheckFilters(([host, profile]) => [host, profile, ""]);
+      setPage(0);
+    }
+  }, [summary, checkFilters[2]]);
   useEffect(() => {
     let active = true;
     let timer: number;
@@ -296,7 +344,7 @@ function HealthPanel({
       setTable(null);
       timer = window.setTimeout(() => {
         void request(
-          `${value.resource_base || `jobs/${ident}`}/artifacts/${tableFile.id}?table=true&page=${page}&query=${encodeURIComponent(query)}&host=${encodeURIComponent(checkFilters[0])}&profile=${encodeURIComponent(checkFilters[1])}&status=${encodeURIComponent(checkFilters[2])}`,
+          `${value.resource_base || `jobs/${ident}`}/artifacts/${tableFile.id}?table=true&page=${page}&query=${encodeURIComponent(query)}&host=${encodeURIComponent(checkFilters[0])}&profile=${encodeURIComponent(checkFilters[1])}&status=${encodeURIComponent(statusFilter)}`,
         )
           .then((result) => {
             if (active) {
@@ -319,7 +367,7 @@ function HealthPanel({
       active = false;
       window.clearTimeout(timer);
     };
-  }, [ident, tableFile?.id, page, query, ...checkFilters]);
+  }, [ident, tableFile?.id, page, query, ...checkFilters, statusFilter, checklistRevision]);
   useEffect(
     () => () => {
       generation.current++;
@@ -399,7 +447,9 @@ function HealthPanel({
                   ? "before と rollback 後の比較判定です。"
                   : value.purpose === "after"
                     ? "before と after の比較判定です。"
-                    : "この入力ログの単体判定です。"
+                : assessmentRoot
+                  ? "元の判定と、除外ルールを適用した後の要対応を分けて表示します。"
+                  : "この入力ログの単体判定です。"
                 : value.purpose === "after"
                   ? "after 時点の保存済みデータです。比較元 before の情報で補完しません。"
                   : "この実行で生成した保存済みデータです。"}
@@ -507,16 +557,61 @@ function HealthPanel({
             ) : (
               <p>対象ファイルは未生成です。</p>
             ))}
+          {assessmentRoot && <RuleAssessment
+            root={assessmentRoot}
+            post={assessmentPost}
+            body={assessmentBody}
+            summary={summary}
+            allowSimulation={!!canPreview}
+            mode={exceptionMode} setMode={setExceptionMode}
+            locate={(index)=>{pendingFocus.current=true;setQuery("");setCheckFilters(["","",""]);setPage(Math.floor(index/100));locate(index)}}/>}
+          {(!assessmentRoot || exceptionMode==="original") && <>
           {view === "checklist" && (
             <p>
               Checklist CSV は未対応です。Markdown／JSON で全件を取得できます。
             </p>
+          )}
+          {view === "checklist" && tableFile && value.saved_result && value.resource_base && (
+            <>
+            {canPreview && origin !== null && <CheckExceptionPreview {...value.exceptionAccess} siblings={value.exceptionSiblings}
+              get={request} base={value.resource_base} origins={origin} generation={tableFile.sha256} artifact={tableFile.id}
+              changed={() => {
+                refreshChecklist();
+                value.exceptionAccess.changed?.();
+              }}
+              refreshChecklist={refreshChecklist}
+              close={(index) => {
+                setOrigin(null);
+                if (index === undefined) return;
+                pendingFocus.current = true;
+                setQuery("");
+                setCheckFilters(["", "", ""]);
+                setPage(Math.floor(index / 100));
+                locate(index);
+              }} />}
+            <SavedInsights
+              key={ident + "/" + tableFile.id}
+              request={request}
+              base={value.resource_base}
+              artifact={tableFile.id}
+              locate={(index) => {
+                pendingFocus.current = true;
+                setQuery("");
+                setCheckFilters(["", "", ""]);
+                setPage(Math.floor(index / 100));
+                locate(index);
+              }}
+            />
+            </>
           )}
           {view === "checklist" && (
             <ChecklistOverview
               ident={ident}
               result={value.data.result}
               maintenanceReview={Boolean(value.data.maintenance)}
+              showOriginal={!!assessmentRoot}
+              operation={summary?.operational}
+              filterCard={status=>{setCheckFilters(["","",status]);setQuery("");setPage(0)}}
               info={checkInfo}
               filters={checkFilters}
               change={(index, next) => {
@@ -572,6 +667,26 @@ function HealthPanel({
                   {matched} 件（全 {table.total} 件）。100
                   件ずつ表示します。検索は全件を対象とし、ダウンロードは絞り込みに関係なく全件です。
                 </p>
+                {canPreview && (
+                  <div className="exception-actions">
+                    <Button variant="secondary" aria-pressed={bulk} onClick={()=>{setBulk(!bulk);setPicked([])}}>
+                      {bulk ? "一括選択を終了" : "複数行を選択"}
+                    </Button>
+                    {bulk && <Button variant="secondary" isDisabled={!picked.length}
+                      onClick={() => setOrigin(picked.map(item => item.ref))}>
+                      選択した結果から除外ルールを作成（{picked.length} 件）
+                    </Button>}
+                    {picked.length > 0 && <Button variant="link" onClick={() => setPicked([])}>選択を解除</Button>}
+                    <Button variant="link" onClick={() => setOrigin([])}>全件から試算</Button>
+                    {value.exceptionAccess.openRules && (
+                      <Button variant="link" onClick={value.exceptionAccess.openRules}>登録済みルールを管理</Button>
+                    )}
+                    <ManualHelp api={request} topic="check-exceptions" label="試算の使い方" />
+                    <small>同じ Profile・チェックを複数選択できます。試算後に管理者が登録できます。</small>
+                  </div>
+                )}
+                {view === "checklist" && value.exceptionAccess && !value.can_read_raw &&
+                  <p>除外試算には保存資料の詳細閲覧権限が必要です。</p>}
                 {table?.cells_truncated && (
                   <Alert
                     isInline
@@ -594,16 +709,32 @@ function HealthPanel({
                       >
                         <thead>
                           <tr>
+                            {canPreview && bulk && <th scope="col">選択</th>}
                             {columns.map((name, index) => (
                               <th key={index} scope="col">
                                 {name}
                               </th>
                             ))}
+                            {view === "checklist" && <th scope="col">操作</th>}
                           </tr>
                         </thead>
                         <tbody>
-                          {rows.map((row, index) => (
-                            <tr key={index}>
+                          {rows.map((row, index) => {
+                            const ref = canPreview && ["FAIL", "WARN"].includes(row[3]) && table.exception_refs?.[index];
+                            const group = JSON.stringify([row[1],row[2]]);
+                            const checked = picked.some(item => item.ref === ref);
+                            return (
+                            <tr key={index}
+                              tabIndex={-1}
+                              ref={located !== null && table.row_indices?.[index] === located ? target : undefined}
+                              data-located={located !== null && table.row_indices?.[index] === located}
+                            >
+                              {canPreview && bulk && <td>{ref && <input type="checkbox"
+                                aria-label={`${row[0]} ${row[2]} を選択`}
+                                checked={checked}
+                                disabled={!!picked.length && (picked[0].group !== group || (!checked && picked.length >= 1000))}
+                                onChange={() => setPicked(checked ? picked.filter(item => item.ref !== ref) : [...picked, {ref, group}])}
+                              />}</td>}
                               {row.map((cell, col) => (
                                 <td key={col}>
                                   {view === "checklist" && col === 5 ? (
@@ -618,6 +749,15 @@ function HealthPanel({
                                       canReadRaw={value.can_read_raw !== false}
                                       request={request}
                                     />
+                                  ) : view === "checklist" && col === 3 && summary?.available && ["FAIL", "WARN"].includes(cell) ? (
+                                    <>
+                                      {summary.excluded.has(table.row_indices[index]) ? <><strong>除外済み</strong><div>元 {cell}</div></> : <>
+                                        {summary.remaining[table.row_indices[index]]??cell}
+                                        {summary.remaining[table.row_indices[index]]!==cell && <div>元 {cell}</div>}
+                                      </>}
+                                      {summary.partial.has(table.row_indices[index]) && <div>一部除外</div>}
+                                      {summary.held.has(table.row_indices[index]) && <div>保留</div>}
+                                    </>
                                   ) : view === "checklist" &&
                                     col === 3 &&
                                     cell === "NOT_APPLICABLE" ? (
@@ -627,8 +767,12 @@ function HealthPanel({
                                   )}
                                 </td>
                               ))}
+                              {view === "checklist" && <td className="exception-row-actions">
+                                <AskRow id={ident} fabric={value.comparison_fabric} position={table.row_indices[index]} status={row[3]} artifact={tableFile!.id} />
+                                {ref && <Button variant="link" onClick={() => setOrigin([ref])}>除外ルールを作成</Button>}
+                              </td>}
                             </tr>
-                          ))}
+                          );})}
                         </tbody>
                       </table>
                     </div>
@@ -668,6 +812,7 @@ function HealthPanel({
               raw タブで確認できます。
             </p>
           )}
+          </>}
         </>
       )}
       {!tableView && (
@@ -690,6 +835,8 @@ function HealthPanel({
                 />
               )}
             </>
+          ) : value.scoped_batch ? (
+            <p>この範囲では個別の成果物を取得できます。</p>
           ) : (
             <>
               <Button

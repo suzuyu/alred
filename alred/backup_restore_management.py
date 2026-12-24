@@ -8,8 +8,12 @@ import time
 
 from .backup_archive import validate_manifest
 from .backup_crypto import source, capacity
-from .backup_snapshot import fail, relative
+from .backup_snapshot import BackupSnapshotError, fail, relative
 from .webui.config import atomic_private
+
+
+class UnsupportedSchema(BackupSnapshotError):
+    """The source database needs another product version."""
 
 
 def prepare(folder, manifest, project_mapping, *, check=lambda:None):
@@ -17,11 +21,10 @@ def prepare(folder, manifest, project_mapping, *, check=lambda:None):
     try:
         return _prepare(folder, manifest, project_mapping, check=check)
     except (sqlite3.DatabaseError, json.JSONDecodeError, UnicodeError, ServerError) as exc:
-        from .backup_snapshot import BackupSnapshotError
         raise BackupSnapshotError('管理復元の DB／metadata 形式を確認できません。') from exc
 
 
-def _prepare(folder, manifest, project_mapping, *, check):
+def _prepare(folder, manifest, project_mapping, *, check, inspect_only=False):
     validate_manifest(manifest)
     folder = Path(folder).absolute()
     if folder.resolve() != folder or not folder.is_dir():
@@ -46,12 +49,21 @@ def _prepare(folder, manifest, project_mapping, *, check):
     report_path = folder/'restore-management.json'
     if report_path.exists() or report_path.is_symlink():
         fail('この隔離先には管理復元の試行記録があります。検証済み archive から再展開してください。')
-    with sqlite3.connect(database,timeout=1) as db:
+    uri = database.as_uri() + ('?mode=ro' if inspect_only else '?mode=rw')
+    with sqlite3.connect(uri,uri=True,timeout=1) as db:
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
-        db.execute('BEGIN IMMEDIATE')
+        db.execute('BEGIN' if inspect_only else 'BEGIN IMMEDIATE')
         metadata = dict(db.execute('SELECT key,value FROM metadata'))
-        if metadata.get('schema_version') not in {'9','10'} or marker != dict(schema_version=int(metadata['schema_version']),database_id=metadata.get('database_id')):
+        if metadata.get('schema_version') not in {'9','10','11','12','13'}:
+            raise UnsupportedSchema('管理 DB の version が非対応です。')
+        if metadata["schema_version"] == "13":
+            from .webui.exception_store import validate as validate_rules
+            try:
+                validate_rules(db)
+            except ValueError:
+                fail("チェック除外ルールの管理形式を確認できません。")
+        if marker != dict(schema_version=int(metadata['schema_version']),database_id=metadata.get('database_id')):
             fail('管理 DB と初期化 marker の version／identity が一致しません。')
         if not db.execute('SELECT 1 FROM users WHERE initial_admin=1').fetchone() or db.execute('PRAGMA foreign_key_check').fetchall():
             fail('管理 DB の account／参照整合を確認できません。')
@@ -83,6 +95,8 @@ def _prepare(folder, manifest, project_mapping, *, check):
                     or prefix != 'projects/'+project['id'] or project.get('environment') != registrations[scope]['environment']):
                 fail('Project の metadata／Web 登録／復元先が一致しません。')
             remapped.append(dict(scope_id=scope,metadata_id=project['id'],original_root=registrations[scope]['root'],root=str(folder/prefix)))
+        if inspect_only:
+            return dict(schema=int(metadata['schema_version']), project_count=len(remapped))
         sessions = db.execute('SELECT count(*) FROM sessions').fetchone()[0]
         interrupted = [dict(r) for r in db.execute("SELECT id,state FROM jobs WHERE state IN ('queued','running','cancel_requested') ORDER BY id")]
         report = dict(schema_version=1,phase='prepared',sessions_invalidated=sessions,interrupted_jobs=interrupted,
@@ -95,6 +109,14 @@ def _prepare(folder, manifest, project_mapping, *, check):
         check()
         from .backup_restore_external import suspend
         report['external_connections'] = suspend(db, check=check)
+        from .webui.ai_store import scrub
+        scrub(db)
+        if metadata["schema_version"] == "13":
+            from .webui.exception_store import suspend as suspend_rules
+            try:
+                suspend_rules(db)
+            except (KeyError, TypeError, ValueError):
+                fail("チェック除外ルールを復元保留にできません。")
         db.execute('DELETE FROM sessions')
         db.execute("UPDATE metadata SET value=? WHERE key='csrf_key'",(secrets.token_hex(32),))
         db.execute('UPDATE users SET version=version+1')

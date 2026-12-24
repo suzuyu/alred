@@ -1,0 +1,38 @@
+<div class="inner"><button type="button" id="world" aria-label="Packet Runner。タップまたはスペースキーでジャンプ">
+<canvas id="game"></canvas>
+<div class="hud"><section><svg width="32" height="24" viewBox="0 0 32 24" fill="currentColor"><path fill-rule="evenodd" d="M6 2H26V4H28V8H30V14H32V22H25V20H23V18H9V20H7V22H0V14H2V8H4V4H6ZM8 6V9H5V12H8V15H11V12H14V9H11V6ZM20 11V14H23V11ZM24 7V10H27V7Z"/></svg><canvas id="title" width="92" height="10"></canvas></section>
+<div class="stats"><span><i>SCORE</i><b id="score">00000</b></span><span><i>BEST</i><b id="best">00000</b></span></div></div>
+<div class="vital"><span id="hearts"></span><span id="clock"></span><b id="courseCode" hidden></b></div>
+<span id="warning" hidden></span><div class="bonus" hidden><b id="chain"></b><span id="effect"></span><span id="coreMeter" role="meter" aria-label="ボスの残りライフ" aria-valuemin="0" hidden></span></div>
+<div id="arcade" hidden aria-live="polite">
+ <div class="resultBody">
+   <div class="outcome">
+     <span id="recordBanner" role="img" aria-label="NEW RECORD!"><canvas id="recordTitle" height="9" aria-hidden="true"></canvas></span>
+     <canvas id="resultIcon" width="40" height="24" aria-hidden="true"></canvas>
+     <span class="winTitle"><canvas id="crown" width="15" height="11" aria-hidden="true"></canvas><canvas id="outcomeTitle" height="9" aria-hidden="true"></canvas></span>
+     <span class="resultScore"></span>
+     <span class="resultPlace"></span>
+     <span class="resultStats"></span>
+     <span class="resultReason"></span>
+   </div>
+   <div class="highScores">
+     <div class="topTitle"><canvas id="topTitle" height="9" aria-hidden="true"></canvas></div>
+     <div class="courseTag"></div>
+     <div class="entry labels"><span>RANK</span><span>NAME</span><span>TIME</span><span>SCORE</span></div>
+     <div class="entries"></div>
+   </div>
+ </div>
+ <div class="continue"><span>▶</span><b></b></div>
+</div>
+<div id="notice" hidden aria-live="polite"><strong></strong><small></small><span id="why"></span><span id="medal"></span><span class="again"></span></div></button>
+<div id="nameEntry" role="group" aria-label="入賞した記録の名前登録" hidden>
+ <label for="rankName"><strong lang="en">NAME ENTRY</strong><span id="entryStatus" role="status">今回の名前（12文字まで）</span></label>
+ <input id="rankName" type="text" aria-label="ランキングの名前" aria-describedby="entryStatus" placeholder="名前を入力" enterkeyhint="done" autocomplete="off" autocapitalize="off" spellcheck="false">
+ <button type="button" id="submitName">登録</button>
+</div>
+<details id="detail" hidden>
+ <summary><span>得点内訳</span><span id="pointsTotal"></span></summary>
+ <dl id="pointsList"></dl>
+</details>
+<footer><div class="hint"><kbd class="desktop">Space</kbd><span id="help">またはクリックでスタート</span></div><div class="legend"><span><canvas id="packet" width="28" height="22"></canvas>+10 pt</span><span hidden style="display:none"><canvas id="wall" width="24" height="24"></canvas></span><span><canvas id="hostile" width="24" height="18"></canvas>攻撃</span><div class="kit" role="group" aria-label="安全装備"><b id="kitLabel">試着</b><button type="button" id="helmet"><canvas width="28" height="22"></canvas>ヘルメット</button><button type="button" id="jacket"><canvas width="28" height="22"></canvas>作業着</button><button type="button" id="shoes"><canvas width="28" height="22"></canvas>静電靴</button></div></div></footer>
+<div id="route"><div class="rail"></div><div class="routeInfo"><p id="tip"></p><button id="preview" type="button" hidden>撃破演出を見る</button></div></div></div>

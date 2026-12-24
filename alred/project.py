@@ -517,6 +517,52 @@ def host_differences(before, after):
     return changes
 
 
+def corrected_inventory(previous, edit):
+    """Copy the entire published source; a filtered browser list is never a replacement."""
+    from .constants import DEVICE_MAP
+
+    original, hostname = edit["original"], edit["hostname"]
+    hosts = deepcopy(previous["hosts"])
+    if not edit["same_device"] or original not in hosts:
+        fail("公開済みの同じ機器の訂正であることを確認してください。")
+    attrs = hosts.pop(original)
+    if hostname in hosts:
+        fail("変更先のホスト名は既に登録されています。")
+    if "%" in edit["ip"]:
+        fail("管理 IP にゾーン ID は指定できません。")
+    if (original == hostname and attrs["ansible_host"] == edit["ip"]
+            and attrs["device_type"] == edit["device_type"] and not edit.get("new_device_id")):
+        fail("訂正内容を入力してください。")
+    attrs["ansible_host"] = edit["ip"]
+    if attrs["device_type"] != edit["device_type"]:
+        defaults = DEVICE_MAP.get(attrs["device_type"], {})
+        if edit["device_type"] not in DEVICE_MAP:
+            fail("対応する接続方式を選択してください。")
+        for name in ("ansible_connection", "netmiko_device_type", "ansible_network_os"):
+            if attrs.pop(name, None) != defaults.get(name):
+                fail("個別の接続属性があるため、通常の YAML 取込で確認してください。")
+        if attrs.get("os_type", attrs["device_type"]) != attrs["device_type"]:
+            fail("個別の OS 指定があるため、通常の YAML 取込で確認してください。")
+        attrs["os_type"] = attrs["device_type"] = edit["device_type"]
+    hosts[hostname] = attrs
+    definitions = {}
+    if hostname != original:
+        fabric = deepcopy(previous["definitions"]["fabrics"])
+        overrides = fabric.get("host_overrides", {})
+        if original in overrides:
+            overrides[hostname] = overrides.pop(original)
+        for instance in fabric.get("fabric_instances", {}).values():
+            if original in instance.get("members", []):
+                members = instance["members"]
+                members[members.index(original)] = hostname
+        if fabric != previous["definitions"]["fabrics"]:
+            definitions["fabrics"] = yml(fabric)
+        groups = previous["definitions"].get("device-groups", {}).get("spec", {}).get("device_groups", {})
+        if any(original in group.get("devices", []) for group in groups.values()):
+            fail("Device Group が旧名を参照しています。通常の台帳取込で関連定義も更新してください。")
+    return yml({"all": {"hosts": hosts}}), definitions
+
+
 class Project:
     def __init__(self, root):
         self.root = Path(root).absolute()
@@ -1043,6 +1089,7 @@ class Project:
         confirmation=None,
         lab_generation=None,
         lab_expected_base=...,
+        host_edit=None,
     ):
         lab_preview = None
         if lab_generation is not None:
@@ -1077,6 +1124,24 @@ class Project:
             if lab_preview is not None and previous and previous.get('lab', {}).get('lab_id') != lab_preview['lab_id']:
                 fail('初回実装では Project 内の公開 Lab ID を変更できません。', 'PROJECT_LAB_GENERATION')
             old = previous["hosts"] if previous else {}
+            prior_registry = previous.get("device_registry") if previous else None
+            if host_edit is not None:
+                if (hosts_text is not None or fmt != "hosts-yaml" or mode != "replace"
+                        or definition_texts or from_reference or lab_generation):
+                    fail("機器の訂正と他の入力は同時指定できません。")
+                if not previous or state["current"] != host_edit["base"]:
+                    fail("公開版が変わりました。台帳を再取得してください。", "PROJECT_CONFLICT")
+                if self._inspect(db)["drift"]:
+                    fail("参照コピーの変更を先に確認してください。", "PROJECT_FILE_CONFLICT")
+                hosts_text, definition_texts = corrected_inventory(previous, host_edit)
+                if prior_registry is not None:
+                    from .device_identity import correct_binding
+                    prior_registry = correct_binding(
+                        prior_registry, host_edit["original"], host_edit["hostname"],
+                        host_edit.get("new_device_id"), meta["environment"],
+                    )
+                elif host_edit.get("new_device_id"):
+                    fail("先に機器 ID 対応表を含む通常の台帳を公開してください。")
             adopted = None
             if from_reference is not None:
                 if (
@@ -1121,6 +1186,10 @@ class Project:
             hosts = apply_device_inventory_defaults({"all": {"hosts": hosts}})["all"][
                 "hosts"
             ]
+            if host_edit is not None:
+                # Do not reapply today's transport defaults to unrelated published hosts.
+                for name in old.keys() - {host_edit["original"]}:
+                    hosts[name] = old[name]
             if from_reference == "definitions":
                 hosts = deepcopy(previous["hosts"])
             parse_inventory(yml({"all": {"hosts": hosts}}), "hosts-yaml")
@@ -1207,7 +1276,15 @@ class Project:
                 doc['lab'] = {name: lab_preview[name] for name in ('lab_id', 'generation_id', 'source_sha256', 'generation_sha256')}
                 doc['lab'].update(server_id='local', route_id='direct', runtime_state='NOT_STARTED', instance_id=None)
                 doc['warnings'].append('Lab 台帳の公開だけでは起動・転送・機器収集を実行しません。runtime binding の接続は未実装です。')
-            doc["device_registry"] = plan_identities(rows, meta["environment"], previous.get("device_registry") if previous else None)
+            doc["device_registry"] = plan_identities(rows, meta["environment"], prior_registry)
+            if host_edit is not None:
+                before = prior_rows[host_edit["original"]]
+                after = next(r for r in rows if r["hostname"] == host_edit["hostname"])
+                if any(before[k] != after[k] for k in ("infrastructure", "fabric_ids")):
+                    fail("所属が変更されます。通常の台帳取込で分類と権限を確認してください。")
+                doc["host_correction"] = dict(before=before, after=after,
+                    device_id=doc["device_registry"]["bindings"].get(after["hostname"]))
+                doc["warnings"].append("同一機器の訂正です。過去の収集結果は変更しません。公開後に接続先・関連定義を確認し、再収集してください。")
             if doc["device_registry"]["unresolved"]:
                 doc["warnings"].append("機器 ID 未確定の機器があります。台帳公開は可能ですが、共通 Config 管理への登録は対応確認後になります。")
             if adopted:

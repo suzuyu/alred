@@ -9,6 +9,7 @@ export function useJobState(
   suspended = false,
 ) {
   const [job, setJob] = useState<any>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [error, setError] = useState("");
   const [refreshGeneration, setRefreshGeneration] = useState(0);
   useEffect(() => {
@@ -39,6 +40,7 @@ export function useJobState(
       try {
         const value = await request(`jobs/${ident}`);
         if (!active || current !== generation) return;
+        setReconnecting(false);
         setJob(value);
         setError("");
         settle(value);
@@ -67,6 +69,7 @@ export function useJobState(
         });
         stream.onerror = () => {
           if (!active || finished || current !== generation) return;
+          setReconnecting(true);
           // The stream periodically closes. REST revalidates the session and
           // obtains the latest snapshot; no stale response is shown on errors.
           stream?.close();
@@ -97,6 +100,7 @@ export function useJobState(
     };
   }, [ident, suspended, refreshGeneration]);
   return {
+    reconnecting,
     job,
     setJob,
     error,

@@ -6,6 +6,8 @@ import secrets
 import shlex
 
 from alred.project import Project, ProjectError, digest, encoded
+from alred.device_identity import identity_issues
+from alred.constants import DEVICE_MAP
 from .config import WebUIError
 from .iam import ancestors, roles_for
 
@@ -427,12 +429,19 @@ class ProjectInventory:
                     "pending": state["pending"] if owner else bool(state["pending"]),
                     "can_manage": owner,
                     "rows": rows,
+                    "identity_issues": identity_issues(state["plan"], rows),
                     "fabrics": [f for f in state["fabrics"] if f["id"] in permitted],
                     "dci_domains": domains,
                 }
                 if owner:
+                    devices = (state["plan"] or {}).get("device_registry")
                     result.update(
                         {
+                            "device_types": sorted(DEVICE_MAP),
+                            "device_ids": {
+                                r["hostname"]: devices["bindings"][r["hostname"]]
+                                for r in rows if r["hostname"] in devices["bindings"]
+                            } if devices else None,
                             "backend": state.get("project", {}).get("backend"),
                             "lab": state.get("lab"),
                             "root": str(project.root),
@@ -507,7 +516,7 @@ class ProjectInventory:
                     "WEBUI_IAM_FORBIDDEN", "Project オーナーが必要です。", 403
                 )
             self.iam._revision(scope, body.revision)
-            if action in {"plan", "reference-plan", "publish"}:
+            if action in {"plan", "reference-plan", "host-plan", "publish"}:
                 from .role_policy import permits
 
                 _, grants = self.iam._graph(db, actor["user_id"])
@@ -532,10 +541,15 @@ class ProjectInventory:
                     principal,
                     backend=getattr(body, 'backend', None),
                 )
-            elif action in {"plan", "reference-plan"}:
+            elif action in {"plan", "reference-plan", "host-plan"}:
                 state = project.inspect()
                 self.require_identity(db, ident, state)
-                if action == "reference-plan":
+                if action == "host-plan":
+                    result = project.plan(
+                        None, "hosts-yaml", "replace", actor=principal,
+                        host_edit=body.model_dump(exclude={"reason", "revision", "current_password"}),
+                    )
+                elif action == "reference-plan":
                     result = project.plan(
                         None,
                         "hosts-yaml",

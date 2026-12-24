@@ -1,0 +1,27 @@
+{
+  "label": "閉域検証用 Splash",
+  "kind": "splash",
+  "api": "chat_completions_v1",
+  "host": "inference.example.invalid",
+  "ip": "10.0.0.5",
+  "port": 443,
+  "deployment": "local",
+  "upstream": "mac-lab",
+  "credential_kind": "bearer",
+  "fixed_route": false,
+  "isolated": false,
+  "retention": "unknown",
+  "timezone": "Asia/Tokyo",
+  "timeout": 60,
+  "audience": {"mode": "disabled"},
+  "limits": {
+    "daily": 80000,
+    "monthly": 800000,
+    "user_daily": 20000,
+    "user_monthly": 200000,
+    "budget": null,
+    "user_budget": null,
+    "rpm": 10,
+    "concurrent": 2
+  }
+}

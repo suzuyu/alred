@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import csv
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -858,12 +859,13 @@ def publish(folder, payload, check, result_path, cli, summary, *, archive=True, 
     if not archive:
         return result, None
     # Archive failures are distinct from a valid, published analysis result.
-    from ..collection_control import emit
-    emit(check, phase="archiving")
     from .large_files import create_archive
     try:
         policy = read_download_policy(Path(payload.get("control_root", folder)))
-        result.update(create_archive(folder, files, manifest_bytes, getattr(check, "archive", poll), policy))
+        result.update(create_archive(
+            folder, files, manifest_bytes, getattr(check, "archive", check), policy,
+            progress=getattr(check, "event", None),
+        ))
     except (OSError, WebUIError) as exc:
         if isinstance(exc, WebUIError) and exc.code not in {"WEBUI_ARCHIVE_LIMIT", "WEBUI_CAPACITY_HOLD", "WEBUI_DOWNLOAD_POLICY"}:
             raise
@@ -946,31 +948,52 @@ def csv_table(raw):
     return dict(columns=columns, rows=rows, total=total, truncated=total > len(rows))
 
 
-def artifacts(jobs, token, ident, artifact_id=None, *, download=False, viewer=False, table=False):
-    with jobs.store.transaction() as db:
-        actor, row = jobs.access(db, token, ident)
-        from .temporary_analysis import require_data
-        require_data(jobs.store, row)
-        payload = json.loads(row["payload"])
-        from .jobs import has_published_result
-        if payload.get("kind") not in KINDS or not has_published_result(row):
+def _artifact_grant(jobs, db, token, ident, viewer, download):
+    actor, row = jobs.access(db, token, ident, readonly=True)
+    from .temporary_analysis import require_data
+    require_data(jobs.store, row)
+    payload = json.loads(row["payload"])
+    from .jobs import has_published_result
+    if payload.get("kind") not in KINDS or not has_published_result(row):
+        raise WebUIError(
+            "WEBUI_JOB_RESULT", "公開済みの解析結果がありません。", 409
+        )
+    allow_download = False
+    if viewer:
+        if payload.get("kind") != "route-diff":
             raise WebUIError(
-                "WEBUI_JOB_RESULT", "公開済みの解析結果がありません。", 409
+                "WEBUI_JOB_NOT_FOUND", "対象のビューアーがありません。", 404
             )
-        allow_download = False
-        if viewer:
-            if payload.get("kind") != "route-diff":
-                raise WebUIError(
-                    "WEBUI_JOB_NOT_FOUND", "対象のビューアーがありません。", 404
-                )
-            try:
-                export_allowed(jobs, db, actor, payload)
-                allow_download = True
-            except WebUIError as exc:
-                if exc.code != "WEBUI_IAM_FORBIDDEN":
-                    raise
-        if download:
+        try:
             export_allowed(jobs, db, actor, payload)
+            allow_download = True
+        except WebUIError as exc:
+            if exc.code != "WEBUI_IAM_FORBIDDEN":
+                raise
+    if download:
+        export_allowed(jobs, db, actor, payload)
+    return actor["user_id"], dict(row), allow_download
+
+
+@contextmanager
+def _artifact_source(jobs, token, ident, viewer, download):
+    with jobs.store.read_snapshot() as db:
+        grant = _artifact_grant(jobs, db, token, ident, viewer, download)
+    user_id, row, allow_download = grant
+    # All file I/O and decoding must finish before the audit transaction.
+    yield row, allow_download
+    with jobs.store.transaction("viewer_audit" if viewer else "artifact_audit") as db:
+        if _artifact_grant(jobs, db, token, ident, viewer, download) != grant:
+            raise WebUIError("WEBUI_CONFLICT", "対象または権限が変わりました。再度開いてください。", 409)
+        jobs.store.audit(
+            db, user_id, "job.artifact.download" if download else "job.artifact.read",
+            "success", ident,
+        )
+
+
+def artifacts(jobs, token, ident, artifact_id=None, *, download=False, viewer=False, table=False):
+    with _artifact_source(jobs, token, ident, viewer, download) as (row, allow_download):
+        payload = json.loads(row["payload"])
         folder = jobs.folder(ident, payload)
         if jobs.root.is_symlink() or folder.is_symlink():
             raise WebUIError("WEBUI_JOB_RESULT", "保存先を確認してください。", 409)
@@ -1025,13 +1048,6 @@ def artifacts(jobs, token, ident, artifact_id=None, *, download=False, viewer=Fa
             if path.suffix.lower() != ".csv" or artifact_id is None or download or viewer:
                 invalid("表表示は CSV の閲覧だけに対応しています。")
             table_value = csv_table(raw)
-        jobs.store.audit(
-            db,
-            actor["user_id"],
-            "job.artifact.download" if download else "job.artifact.read",
-            "success",
-            ident,
-        )
         if table:
             return dict(**entry, table=table_value)
         if viewer:
@@ -1068,8 +1084,8 @@ def artifacts(jobs, token, ident, artifact_id=None, *, download=False, viewer=Fa
 
 
 def viewer_permission(jobs, token, ident):
-    with jobs.store.transaction() as db:
-        actor, row = jobs.access(db, token, ident)
+    with jobs.store.read_snapshot() as db:
+        actor, row = jobs.access(db, token, ident, readonly=True)
         from .temporary_analysis import require_data
         require_data(jobs.store, row)
         payload = json.loads(row["payload"])

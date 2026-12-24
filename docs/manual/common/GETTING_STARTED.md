@@ -77,6 +77,7 @@ alred route-diff-nxos --before before.txt --after after.txt \
 
 ### CLI の操作マニュアル
 
+- [目的別 CLI コマンド例](./CLI_EXAMPLES.md) — 単発点検、設定収集、ログの判定、設定投入と保存の例を確認できます。
 - [Route Diff 利用ガイド](../network-ops/13_ROUTE_DIFF_GUIDE.md) — IPv4／IPv6 の入力ログの準備、比較方式の選び方、差分と元ログの読み方を説明しています。
 - [CLI マニュアル一覧](../README.md#cli-を用途から探す) — 収集対象の指定、正常性確認、構成図、Containerlab など、他の CLI 操作を用途別に探せます。
 

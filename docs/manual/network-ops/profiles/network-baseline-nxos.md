@@ -2,7 +2,7 @@
 
 
 Checklist に出力する check ID は、組み込み
-[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.11` では
+[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.12` では
 次の 22 項目です。以下は現行の [evaluator](../../../../alred/health/evaluator.py) と組み込み profile を
 照合した利用者向けの要約です。第 3 節に判定上の制約をまとめます。
 
@@ -34,7 +34,7 @@ Checklist に出力する check ID は、組み込み
 | `running_config_diff` | running-config と startup-config の未保存差分 | 差分なしは `PASS`、差分ありは `WARN` | after の未保存差分を再評価 |
 | `logging_health` | 指定期間内の異常 log 候補 | 既定は直近 7 日、severity 0～4 または include 条件に一致し、exclude 条件に一致しない候補が 1 件以上で `WARN`、0 件で `PASS` | 作業期間内の新規候補があれば `WARN`。既存候補と分離 |
 | `ipv4_route_count` | VRF 別 IPv4 route 数の取得と減少検出 | route summary を取得できれば `PASS`。単体の最低 route 数は設定していない | 既存 VRF の最大減少率が 10% 未満は `PASS`、10% 以上 30% 未満は `WARN`、30% 以上は `FAIL`。VRF 消失は `FAIL`。新規 VRF は分離して記録 |
-| `ospf_neighbor_health` | OSPF neighbor の隣接状態 | 観測 neighbor がすべて `FULL` なら `PASS`、非 `FULL` があれば `FAIL`、未適用は `NOT_APPLICABLE` | before の `FULL` neighbor の消失・状態悪化は `FAIL` |
+| `ospf_neighbor_health` | OSPF neighbor の隣接状態 | 非 `FULL` または明示 P2P の隣接欠落は `FAIL`。期待した隣接を含め全件 `FULL` なら `PASS`、表の欠測は `UNKNOWN`、未設定は `NOT_APPLICABLE` | before の `FULL` neighbor の消失・状態悪化は `FAIL` |
 | `bgp_ipv4_health` | IPv4 unicast の static BGP peer | 設定を取得できる場合は各 static peer の存在と `Established` を確認し、不足・異常は `FAIL`、すべて正常なら `PASS`、static peer なしは `NOT_APPLICABLE` | before の `Established` peer の消失・状態悪化は `FAIL` |
 | `bgp_dynamic_neighbor_health` | IPv4 / IPv6 dynamic neighbor range 内の peer | 設定 range なしは `NOT_APPLICABLE`、range 内 peer 0 件は `WARN`、非 `Established` peer ありは `FAIL`、全 peer 正常は `PASS`。設定・必要 summary が不明なら `UNKNOWN` | after の range 判定と、以前 peer がいた range の全 peer 消失を確認。全消失は `FAIL` |
 | `vpc_health` | vPC peer と consistency の健全性 | 正常は `PASS`、peer / consistency 異常は `FAIL`、未適用は `NOT_APPLICABLE` | 正常から異常への変化を検出 |
@@ -69,7 +69,11 @@ Checklist に出力する check ID は、組み込み
   詳細を取得できず、従来入力の明示同期行もない場合は `UNKNOWN`。
   旧 parser が peer 行を失った Snapshot は、元 raw を新 parser で再 import する必要がある。
   同じ remote address が複数 VRF に現れる場合は、曖昧な対応を避けて `UNKNOWN` とする。
-- `ospf_neighbor_health` / `vpc_health`: 現行実装は正規化状態がない場合も `NOT_APPLICABLE` を返す。
+- `ospf_neighbor_health` は同じ収集の running-config と隣接表を照合します。default VRF の物理 Ethernet で
+  OSPF のプロセスと point-to-point が明示されたポートが対象です。停止・passive・継承などは対象外です。
+  `Missing OSPF P2P neighbors` に続くプロセスとポートを確認してください。消失時期の特定には正常時との比較が必要です。
+  過去の結果は再判定しません。期待ポートを収録していない旧 Snapshot では観測した隣接だけを検査します。
+- `vpc_health`: 現行実装は正規化状態がない場合も `NOT_APPLICABLE` を返す。
   設計上の「未収集・解析不能は `UNKNOWN`」と異なるため、未使用と断定せず収集証跡を確認する。
 - `bgp_ipv4_health`: running config が得られない場合は summary の観測 peer で評価する。
   設定との照合による static peer の欠落検出はできない。summary もなく設定済みと確認できない場合は
