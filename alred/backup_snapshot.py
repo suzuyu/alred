@@ -18,8 +18,19 @@ def fail(message):
     raise BackupSnapshotError(message)
 
 
+def _member_characters(value):
+    if re.fullmatch(r'[A-Za-z0-9_./-]+', value):
+        return True
+    # Preserve the signed timezone in the immutable ID of an imported Lab input.
+    return bool(re.fullmatch(
+        r'projects/[A-Za-z0-9_-]+/labs/[A-Za-z0-9_.-]+/generations/[a-f0-9]{32}/'
+        r'inputs/evidence/digital-twin-[0-9]{8}T[0-9]{6}\+[0-9]{4}-[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+',
+        value,
+    ))
+
+
 def relative(value):
-    if (not isinstance(value, str) or len(value) > 1024 or not re.fullmatch(r'[A-Za-z0-9_./-]+', value)
+    if (not isinstance(value, str) or len(value) > 1024 or not _member_characters(value)
             or value.startswith('/') or any(v in {'', '.', '..'} for v in value.split('/'))
             or PurePosixPath(value).parts[0] not in {'web', 'projects', 'settings', 'protected'}):
         fail('backup member は許可された相対 root 内の安全な path にしてください。')

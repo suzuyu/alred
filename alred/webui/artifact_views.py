@@ -81,6 +81,10 @@ def resolve(jobs, token, ident, artifact_id=None):
     if relative.is_absolute() or '..' in relative.parts:
         fail()
     from .artifact_sources import path_for
+    if artifact_id is not None and payload.get("kind")=="lab-transfer" and entry["path"]=="lab-transfer.json":
+        from .offline_analysis import checked_bytes
+        if b'"external_cli"' in checked_bytes(path_for(folder,entry),entry['sha256'],4*1024**2):
+            invalid('旧転送記録は履歴の概要から確認してください。')
     return payload, result, manifest, entry, path_for(folder, entry)
 
 

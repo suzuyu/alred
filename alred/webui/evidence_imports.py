@@ -120,12 +120,40 @@ class EvidenceImports:
             self.fail("受領期限の 7 日を過ぎました。新しくアップロードしてください。", 410)
         return actor, value
 
+    def lab_target(self, db, token, project):
+        from .lab_projects import LabProjects
+        from .virtual_lab import generation_origin, runtime_status
+
+        service = LabProjects(self.inventory, self.jobs)
+        actor, _, backend, state = service.authorize(db, token, project)
+        reason = runtime_status(backend, state)[2]
+        if reason:
+            fail(reason)
+        if state["current"]:
+            lab = state["lab"]
+            generation_origin(service, db, actor, project, backend, lab["lab_id"], lab["generation_id"])
+        return dict(target=state["project"]["id"], current=state["current"])
+
     def begin(self, token, project, body):
+        lab = getattr(body, "lab", False)
+        checksum = body.checksum
+        supplied = getattr(body, "checksum_file", None)
+        if supplied is not None:
+            match = re.fullmatch(r"([0-9a-fA-F]{64})  (.+?)(?:\r?\n)?", supplied)
+            if checksum is not None or not match or match[2] != body.filename:
+                self.fail("対応する archive 名を含む checksum 1 件だけを指定してください。", 422)
+            checksum = match[1].lower()
+        if lab and (not checksum or body.sensitive):
+            self.fail("外部 Package は秘密値除去版と別送の SHA-256 が必要です。", 422)
         limits = self.upload_policy()
         if body.size > limits["archive_bytes"]:
             self.fail("圧縮ファイルが import 上限を超えています。", 413)
         with self.store.transaction() as db:
             actor = self.authorize(db, token, project, body.sensitive)
+            from .role_policy import reference_only
+            if reference_only(db, project) and (not checksum or body.sensitive or lab):
+                self.fail("参照専用 Project には秘密値除去済みの資料と checksum が必要です。", 422)
+            receiver = self.lab_target(db, token, project) if lab else None
             require_capacity(self.store, additional_bytes=body.size * 2 + 8 * 1024**2)
             private_directory(self.root)
             # Existing import and abandoned upload data are never silently overwritten.
@@ -143,7 +171,9 @@ class EvidenceImports:
                 project=project,
                 filename=body.filename,
                 size=body.size,
-                checksum=body.checksum,
+                checksum=checksum,
+                lab=lab,
+                lab_receiver=receiver,
                 sensitive=body.sensitive,
                 expires=self.store.clock() + 7 * 86400,
                 state="receiving",
@@ -242,8 +272,16 @@ class EvidenceImports:
 
         def operation(db, actor):
             _, value = self.load(db, token, project, ident)
+            from .role_policy import reference_only
+            reference = reference_only(db, project)
+            if reference != body.confirm_source or (reference and (
+                value["checksum"] != body.sha256 or value["sensitive"] or value.get("lab")
+            )):
+                fail("資料の登録先と checksum を確認してください。", 422)
             if value["state"] != "received" or value["sha256"] != body.sha256:
                 fail("受領 hash を確認してから実行してください。")
+            if value.get("lab") and value["checksum"] != body.sha256:
+                fail("ラボ用の外部 checksum を再確認してください。")
             if value["sensitive"] and not body.acknowledge_sensitive:
                 fail("機密を含む受領を明示確認してください。")
             old = db.execute(
@@ -256,8 +294,17 @@ class EvidenceImports:
             if old:
                 if old["request_hash"] != request_hash:
                     fail("同じ受付キーで受領対象が変わりました。")
+                if value.get("lab"):
+                    self.jobs.access(db, token, old["id"])
                 return self.jobs.public(old), dict(job=old["id"], replayed=True)
+            if value.get("lab") and self.lab_target(db, token, project) != value["lab_receiver"]:
+                fail("受領先の台帳が変更されました。")
             _, service = self.inventory.registered(db, project)
+            meta = service.inspect()["project"]
+            if (meta.get("purpose") == "reference") != reference:
+                fail("Project の登録と用途を再確認してください。")
+            if reference:
+                self.inventory.require_identity(db, project, {"project": meta})
             if (
                 db.execute("SELECT count(*) FROM jobs WHERE state='queued'").fetchone()[
                     0
@@ -279,6 +326,7 @@ class EvidenceImports:
                 kind="evidence-import",
                 project=project,
                 project_root=str(service.root),
+                reference_id=meta["id"] if reference else None,
                 owner=actor["user_id"],
                 required_scopes=[[project]],
                 rows=[],
@@ -289,6 +337,8 @@ class EvidenceImports:
                 source_bytes=value["size"],
                 sensitive=value["sensitive"],
                 checksum=value["checksum"],
+                lab=value.get("lab", False),
+                lab_receiver=value.get("lab_receiver"),
                 import_root=str(output),
                 limits=value["limits"],
                 control_root=str(self.store.state),
@@ -338,7 +388,22 @@ def execute(folder, payload, check):
     from .large_files import FileSource
     from .offline_analysis import publish
 
-    source = Path(payload["upload_root"]) / "upload.tar.gz"
+    if payload.get("web_origin") or payload.get("lab"):
+        from ..project import Project
+        from .virtual_lab import runtime_status
+
+        backend = Project(payload["project_root"])
+        state = backend.inspect()
+        receiver = payload.get("lab_receiver") or dict(
+            target=payload["web_origin"]["target_id"], current=payload["state"]["current"]
+        )
+        if (state["project"].get("backend") != "containerlab" or state["project"]["id"] != receiver["target"]
+                or state["current"] != receiver["current"] or runtime_status(backend, state)[2]):
+            fail("受領先の台帳または稼働先が変更されました。")
+    if payload.get("web_origin"):
+        source = Path(payload["source_archive"])
+    else:
+        source = Path(payload["upload_root"]) / "upload.tar.gz"
     started = time.monotonic()
 
     def progress():
@@ -372,6 +437,11 @@ def execute(folder, payload, check):
         info = inspect_evidence_package(
             source, limits=limits, check=progress, scratch_dir=folder
         )
+        if (payload.get("web_origin") or payload.get("lab") or payload.get("reference_id")) and (
+            info["profile"] != "digital-twin" or info["config_content"] != "sanitized"
+            or not verification["external_checksum_verified"]
+        ):
+            fail("sanitized digital-twin を選択してください。")
         if info["contains_verbatim_config"] != payload["sensitive"]:
             fail("選択した機密区分と検証した Package の区分が一致しません。")
         progress()
@@ -381,39 +451,25 @@ def execute(folder, payload, check):
         with output_lock(
             payload["lock_root"], "output:evidence-import:" + fingerprint(str(output))
         ):
-            target = output / verification["package_id"]
-            if target.exists():
-                from ..evidence_yaml import load_manifest
-
-                from ..portable_evidence import _inspect_imported_evidence_directory
-
-                _inspect_imported_evidence_directory(target)
-                record = load_manifest(
-                    read_private(target / "import-record.yaml", maximum=1024**2)
-                )
-                if record["spec"]["archive_sha256"] != payload["archive_sha256"]:
-                    fail(
-                        "同じ package ID で異なる archive が受領済みです。上書きしません。"
-                    )
-                result = dict(
-                    package_id=verification["package_id"],
-                    import_dir=str(target),
-                    already_imported=True,
-                )
-            else:
-                imported = import_evidence_package(
-                    source,
-                    output_dir=output,
-                    checksum_file=checksum,
-                    acknowledge_sensitive_config=payload["sensitive"],
-                    imported_at=datetime.now(timezone.utc),
-                    limits=limits,
-                    check=progress,
-                    scratch_dir=folder,
-                )
-                result = {
-                    k: str(v) if isinstance(v, Path) else v for k, v in imported.items()
-                }
+            imported = import_evidence_package(
+                source,
+                output_dir=output,
+                checksum_file=checksum,
+                acknowledge_sensitive_config=payload["sensitive"],
+                imported_at=datetime.now(timezone.utc),
+                limits=limits,
+                check=progress,
+                scratch_dir=folder,
+                reuse_identical=True,
+            )
+            result = {k: str(v) if isinstance(v, Path) else v for k, v in imported.items()}
+            if payload.get("reference_id"):
+                from ..project import Project
+                from ..source_material import register
+                item = register(Project(payload["project_root"]), imported["import_dir"], source,
+                                payload["archive_sha256"], actor="web:" + payload["owner"],
+                                expected=payload["reference_id"], check=progress)
+                result["material_id"] = item["id"]
     except EvidencePackageError as exc:
         raise WebUIError(
             "WEBUI_EVIDENCE_VALIDATION",
@@ -440,6 +496,7 @@ def execute(folder, payload, check):
         str(source),
         "--output-dir",
         str(output),
+        "--reuse-identical",
         "--keep-latest-packages",
         "0",
     ]
@@ -447,6 +504,13 @@ def execute(folder, payload, check):
         argv += ["--acknowledge-sensitive-config"]
     if checksum:
         argv += ["--checksum-file", str(checksum)]
+    if payload.get("reference_id"):
+        argv = ["alred", "project", "source-add", "--project-dir", payload["project_root"],
+                "--archive", str(source), "--checksum-file", str(checksum), "--confirm-source"]
+    elif (payload.get("web_origin") or {}).get("kind") == "reference":
+        argv = ["alred", "project", "source-use", "--project-dir", payload["project_root"],
+                "--source-project-dir", payload["source_root"], "--material-id",
+                payload["web_origin"]["material_id"], "--confirm-disclosure"]
     return publish(
         folder,
         payload,

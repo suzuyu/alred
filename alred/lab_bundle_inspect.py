@@ -35,6 +35,7 @@ def invalid(message):
 
 
 def member_path(name):
+    if re.fullmatch(r"\.alred/registry-(?:[0-9]|1[0-5])\.toml",name): return name
     if name in FIXED or name == SCRIPT: return name
     if re.fullmatch(r'startup-config/[A-Za-z0-9][A-Za-z0-9_.-]{0,252}_run\.txt',name): return name
     match = re.fullmatch(r'\.alred/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9-]{0,62})\.kind\.yaml',name)
@@ -68,7 +69,7 @@ def manifest(value, project_id, lab_id, generation_id, execution_directory, runt
                 or not isinstance(entry['sha256'],str) or not HASH.fullmatch(entry['sha256'])
                 or entry['purpose'] not in {'topology','startup-config','metadata'}):
             invalid('bundle file の重複・mode・hash が不正です。')
-        if name.endswith('.kind.yaml') and bound is None:
+        if name.endswith(('.kind.yaml','.toml')) and bound is None:
             invalid('kind の bundle に実行 directory の固定がありません。')
         if 'source_sha256' in entry and (not (name.endswith('.kind.yaml') or name=='topology.clab.yaml' and runtime_name is not None) or not isinstance(entry['source_sha256'],str) or not HASH.fullmatch(entry['source_sha256'])):
             invalid('bundle の再固定元 hash が不正です。')

@@ -20,6 +20,7 @@
       "dompurify": "3.5.1"
     },
     "swagger-ui": {
+      "js-yaml": "4.3.3",
       "dompurify": "3.5.1"
     }
   },

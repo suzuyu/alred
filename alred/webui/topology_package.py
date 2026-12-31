@@ -1,6 +1,7 @@
 """Verified import selection and fixed file copies for offline topology jobs."""
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -18,7 +19,22 @@ from ..portable_evidence import (
 )
 
 
-def select(jobs, token, project, ident, acknowledged):
+def package_hashes(root):
+    """Use the same ownership, file type and permission checks on every lookup."""
+    if root.resolve() != root or not root.is_dir():
+        failure("取込資料の保存先を確認してください。", 409)
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        with opened(path) as stream:
+            files[path.relative_to(root).as_posix()] = dict(
+                size=os.fstat(stream.fileno()).st_size, sha256=digest_file(stream)
+            )
+    return files
+
+
+def authorized_import(jobs, token, project, ident, acknowledged, *, lab=False):
     payload, _, _, entry, path = resolve(jobs, token, ident)
     if payload.get("kind") != "evidence-import" or payload.get("project") != project:
         failure("同じ Project の成功済み Evidence import を選択してください。", 404)
@@ -33,6 +49,28 @@ def select(jobs, token, project, ident, acknowledged):
         failure("機密 Config を含む Package の使用を確認してください。", 422)
     from .restored_paths import resolve as restored_path
     root = restored_path(payload, payload["import_root"]) / package_id
+    verification = {}
+    if lab:
+        result = info["verification"]
+        digest = result.get("archive_sha256")
+        checked = result.get("external_checksum_verified") is True
+        if (not re.fullmatch(r"[a-f0-9]{64}", digest or "")
+                or digest != payload.get("archive_sha256")
+                or payload.get("checksum") not in (None, digest)
+                or checked != bool(payload.get("checksum"))
+                or (payload.get("lab") and not checked)):
+            failure("取込結果と archive の照合記録が一致しません。", 409)
+        verification = dict(archive_sha256=digest, external_checksum_verified=checked)
+    return root, payload["sensitive"], verification
+
+
+def select(jobs, token, project, ident, acknowledged, *, lab=False, resolved=None):
+    root, sensitive, verification = authorized_import(jobs, token, project, ident, acknowledged, lab=lab)
+    if lab:
+        from ..portable_evidence import _inspect_imported_evidence_directory
+        initial = package_hashes(root)
+        _inspect_imported_evidence_directory(root, expected_archive=verification["archive_sha256"])
+    package_id = root.name
     source, identities = resolve_imported_collection_source(
         root, acknowledge_sensitive_config=acknowledged
     )
@@ -40,25 +78,20 @@ def select(jobs, token, project, ident, acknowledged):
     links = resolve_imported_evidence_links(
         root, acknowledge_sensitive_config=acknowledged
     )
+    if resolved is not None:
+        resolved.update(configs=links[1], manifest=links[7])
     boundary = resolve_imported_dci_boundaries(root, acknowledge_sensitive_config=acknowledged)
-    files = []
-    for file in sorted(root.rglob("*")):
-        if file.is_dir():
-            continue
-        with opened(file) as stream:
-            import os
-
-            size = os.fstat(stream.fileno()).st_size
-            digest = digest_file(stream)
-        files.append(
-            dict(path=file.relative_to(root).as_posix(), size=size, sha256=digest)
-        )
+    final = package_hashes(root)
+    if lab and initial != final:
+        failure("照合中に資料が変更されました。", 409)
+    files = [dict(path=path, **info) for path, info in final.items()]
     return dict(
+        **verification,
         **({"dci_boundaries": boundary[0]} if boundary is not None else {}),
         root=str(root),
         package_id=package_id,
         import_job=ident,
-        sensitive=payload["sensitive"],
+        sensitive=sensitive,
         files=files,
         size=sum(f["size"] for f in files),
         collection=collection,

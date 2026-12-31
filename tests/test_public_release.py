@@ -165,8 +165,15 @@ def test_standard_builder_matches_locked_sources_and_notices():
     patches = re.findall(
         r"https://github.com/openssl/openssl/commit/[a-f0-9]{40}", builder
     )
-    assert len(set(patches)) == 2
-    assert all(url in notices for url in patches)
+    assert len(patches) == len(set(patches)) == 6
+    assert re.findall(r"^CVE-2026-(\d+) ", notices, re.M) == [
+        "120664", "95690", "136763", "133887", "72896", "107495",
+    ]
+    assert re.findall(r"^CVE-2026-\d+ (\S+)", notices, re.M) == patches
+    for url in patches:
+        download, check = builder.split(url, 1)[1].splitlines()[:2]
+        [filename] = re.findall(r"^\.patch -o ([a-z0-9-]+\.patch) ", download)
+        assert re.search(r'echo "[a-f0-9]{64}  ' + re.escape(filename) + r'" \| sha256sum -c -', check)
     assert f"libffi-{sbom['STANDARD_FFI']}.tar.gz" in native
     [digest] = re.findall(r"([a-f0-9]{64})  /tmp/ffi.tar.gz", builder)
     assert digest in native
@@ -308,9 +315,10 @@ def test_standard_release_requires_patched_runtime(missing):
                 sbom["verify_standard_runtime"](components)
             item["version"] = original
         binding = components[0]["properties"][0]
-        binding["value"] = "4.1.1"
-        with pytest.raises(ValueError, match="cryptography OpenSSL"):
-            sbom["verify_standard_runtime"](components)
+        for obsolete in ("4.1.1", "3.5.10+alred.20261222"):
+            binding["value"] = obsolete
+            with pytest.raises(ValueError, match="cryptography OpenSSL"):
+                sbom["verify_standard_runtime"](components)
         binding["value"] = sbom["STANDARD_OPENSSL"]
         for field in ("version", "licenses"):
             incomplete = dict(components[-1], **{field: None})
@@ -705,7 +713,7 @@ def test_swagger_inventory_requires_the_sanitizer_in_the_actual_bundle():
     lock = json.loads((ROOT / "frontend/package-lock.json").read_text())
     inputs = {}
     components = []
-    for name in ("swagger-ui", "dompurify"):
+    for name in ("swagger-ui", "js-yaml", "dompurify"):
         package = "node_modules/" + name
         inputs[package + "/dist/index.js"] = {"bytesInOutput": 42}
         components.append(
@@ -715,6 +723,10 @@ def test_swagger_inventory_requires_the_sanitizer_in_the_actual_bundle():
     web = {"components": components, "outputs": {bundle: {"inputs": inputs}}}
     verify = sbom["verify_swagger_inventory"]
     verify(web, lock)
+    components[1]["version"] = "4.3.2"
+    with pytest.raises(ValueError, match="version mismatch: js-yaml"):
+        verify(web, lock)
+    components[1]["version"] = lock["packages"]["node_modules/js-yaml"]["version"]
     components[-1]["version"] = "0.0.0"
     with pytest.raises(ValueError, match="version mismatch: dompurify"):
         verify(web, lock)
@@ -782,6 +794,8 @@ def test_upgrade_smoke_checks_each_backup_identity(tmp_path):
         finally:
             db.close()
 
+    with pytest.raises(ValueError):
+        verify_installation(tmp_path, 13, initial_schema=13)
     identity, copies = verify_installation(tmp_path, 13)
     assert identity == "original" and len(copies) == 3
     db = sqlite3.connect(copies[1])

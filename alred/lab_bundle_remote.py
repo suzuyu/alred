@@ -4,7 +4,6 @@ import io
 import json
 from pathlib import PurePosixPath
 import secrets
-import shlex
 import tempfile
 
 from .clab_remote_files import RemoteFiles
@@ -51,7 +50,7 @@ def _upload(files,source,destination,document):
 
 
 def remote(archive,server,request,session,*,revalidate,check=lambda:None,policy=DEFAULT,
-           prepare_execution=False,runtime_name_bound=None,files_factory=None,reconcile_completed=False,recovery=None,inspect_runtime=False,inspect_start=False):
+           prepare_execution=False,runtime_name_bound=None,files_factory=None,reconcile_completed=False,recovery=None,inspect_runtime=False,inspect_start=False,control=None):
     files_factory=files_factory or RemoteFiles
     if not isinstance(session,Session) or session.purpose!='server':
         invalid('server 用途で許可された SSH session が必要です。')
@@ -102,10 +101,13 @@ def remote(archive,server,request,session,*,revalidate,check=lambda:None,policy=
                             for entry in bundle['manifest']['files']:
                                 files.verify(execution/entry['path'],entry['size'],entry['sha256'],entry['mode'])
                         from .lab_runtime_observation import observe
+                        if control and control.action:
+                            from .lab_lifecycle import verified_operation
+                            return verified_operation(control,server,request,bundle,execution,verify=verify,revalidate=revalidate,check=check,session=session,files=files)
                         if inspect_start:
                             from .lab_start_inspection import inspect_start as preflight
                             return preflight(server,request,bundle,execution,verify=verify,revalidate=revalidate,check=check,session=session)
-                        return observe(server,request,bundle,execution,verify=verify,revalidate=revalidate,check=check,session=session)
+                        return observe(server,request,bundle,execution,verify=verify,revalidate=revalidate,check=check,session=session,control=control)
                     if prepare_execution: _verify(files,execution,bundle['manifest'])
                     revalidate();check()
                     if reconcile_completed:
@@ -146,8 +148,7 @@ def remote(archive,server,request,session,*,revalidate,check=lambda:None,policy=
                             stage=base/'staging'/(request['transfer_id']+'-execution')
                             _upload(files,bundle['folder'],stage,bundle['manifest'])
                             revalidate();check();files.rename_new(stage,execution)
-                        outcome.update(execution_prepared=True,execution_directory=str(execution),
-                                       external_cli='cd '+shlex.quote(str(execution))+' && containerlab deploy -t topology.clab.yaml')
+                        outcome.update(execution_prepared=True,execution_directory=str(execution))
                     revalidate();check()
                     outcome.update(phase='COMPLETED',reused=reused)
                     _json(files,journal/'completed.json',outcome)

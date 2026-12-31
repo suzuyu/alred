@@ -10,13 +10,22 @@ export async function readAPIResponse(response: Response) {
   const requestId = response.headers.get("X-Request-ID");
   const diagnostic = (code: string) =>
     ` [HTTP ${response.status} / ${code}${requestId ? ` / request_id: ${requestId}` : ""}]`;
-  if (response.headers.get("X-Alred-UI-Contract") !== apiContract) {
-    const code = "WEBUI_UI_VERSION_MISMATCH";
+  const contract = response.headers.get("X-Alred-UI-Contract");
+  if (contract !== apiContract) {
+    // A transport-level 400 may precede the application's version check.
+    // Reject the response without parsing its body or asserting a mismatch.
+    const unconfirmed = !contract && response.status === 400;
+    const code = unconfirmed
+      ? "WEBUI_UI_CONTRACT_UNCONFIRMED"
+      : "WEBUI_UI_VERSION_MISMATCH";
+    const message = unconfirmed
+      ? "応答に WebUI の識別情報がなく、画面とサーバーの更新状態を確認できませんでした。"
+      : (contract
+          ? "画面とサーバーの更新状態が一致しません。"
+          : "応答に WebUI の識別情報がありません。") +
+        "実行中の処理がないことを確認後、同じ起動場所・オプションで WebUI を再起動し、画面を再読み込みしてください。";
     throw Object.assign(
-      new Error(
-        "画面とサーバーの更新状態が一致しません。同じ起動場所・オプションで WebUI を再起動し、画面を再読み込みしてください。" +
-          diagnostic(code),
-      ),
+      new Error(message + diagnostic(code)),
       { code, status: response.status },
     );
   }

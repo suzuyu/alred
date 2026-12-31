@@ -57,6 +57,11 @@ def parse(text, returncode, *, count=5):
     )
 
 
+def delivery_status(received, expected, errors=0):
+    """Evaluate validated counters against this profile's fixed transmission count."""
+    return "PASS" if received == expected and not errors else "FAIL"
+
+
 def assess(probes, observations, *, route_verified):
     """Inputs are validated fixed probes and normalized, provenance-bound reads."""
     by_id = {p["id"]: p for p in probes}
@@ -69,7 +74,7 @@ def assess(probes, observations, *, route_verified):
             )
         elif probe["expectation"] == "allowed":
             results[probe["id"]] = dict(
-                result="PASS" if item["received"] == 5 and not item.get("errors", 0) else "FAIL",
+                result=delivery_status(item["received"], 5, item.get("errors", 0)),
                 reason="allowed_packet_delivery",
                 counters=item,
             )

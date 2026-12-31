@@ -147,6 +147,18 @@ def iso(value):
     )
 
 
+def _recent_activity(session, now):
+    # Match the browser's trusted-input notification interval.
+    return 0 <= now - session["activity"] < 30
+
+
+def _thread_cpu():
+    try:
+        return time.thread_time()
+    except (AttributeError, OSError):
+        return None
+
+
 class Store:
     def __init__(self, state: Path, clock=time.time):
         self.state, self.path, self.clock = state, state / "accounts.sqlite3", clock
@@ -179,7 +191,7 @@ class Store:
     def transaction(self, component="store", *, timeout=5):
         from .storage_error import transaction_diagnostic
         began = time.monotonic()
-        acquired = ending = None
+        acquired = ending = cpu_start = None
         outcome, code = "begin_failed", None
         connection = None
         try:
@@ -193,6 +205,7 @@ class Store:
                 yield connection
             except BaseException as exc:
                 ending = time.monotonic()
+                cpu_start = _thread_cpu()
                 code = getattr(exc, "sqlite_errorcode", None)
                 try:
                     connection.rollback()
@@ -202,6 +215,7 @@ class Store:
                 raise
             else:
                 ending = time.monotonic()
+                cpu_start = _thread_cpu()
                 outcome = "commit_failed"
                 connection.commit()
                 outcome = "commit"
@@ -210,12 +224,18 @@ class Store:
             raise
         finally:
             closing = time.monotonic()
+            cpu_end = _thread_cpu()
+            finish_cpu = None if cpu_start is None or cpu_end is None else cpu_end - cpu_start
+            try:
+                changes = connection.total_changes if acquired is not None else None
+            except (sqlite3.Error, AttributeError):
+                changes = None
             try:
                 if connection is not None:
                     connection.close()
             finally:
                 finished = time.monotonic()
-                transaction_diagnostic(component, began, acquired, finished, outcome, code, ending, closing)
+                transaction_diagnostic(component, began, acquired, finished, outcome, code, ending, closing, finish_cpu, changes)
 
     def initialized(self):
         marker = self.state / "initialized.json"
@@ -864,11 +884,12 @@ class Store:
                     403,
                 )
             elif activity and not readonly:
-                db.execute(
-                    "UPDATE sessions SET activity=? WHERE token_hash=?",
-                    (now, token_hash(token)),
-                )
+                self._touch_session(db, token, now)
         return (dict(s) if s else None), failure
+
+    @staticmethod
+    def _touch_session(db, token, now):
+        db.execute("UPDATE sessions SET activity=? WHERE token_hash=?", (now, token_hash(token)))
 
     def session(self, token, restricted=False, activity=False):
         if not activity:
@@ -884,6 +905,21 @@ class Store:
         if failure:
             raise failure
         return result
+
+    def record_activity(self, token, session):
+        """Called after the request's session and CSRF checks."""
+        if _recent_activity(session, self.clock()):
+            return session
+        # Another tab may have advanced the timestamp while waiting for the writer.
+        with self.transaction("activity") as db:
+            current, failure = self._session(db, token, restricted=True)
+            if not failure:
+                now = self.clock()
+                if not _recent_activity(current, now):
+                    self._touch_session(db, token, now)
+        if failure:
+            raise failure
+        return self.session(token, restricted=True)
 
     def logout(self, token):
         with self.transaction() as db:
@@ -991,6 +1027,20 @@ class Store:
         password_policy(password)
         with self.hashing(), self.transaction() as db:
             return self._insert_user(db, actor, name, HASHER.hash(password))
+
+    @contextmanager
+    def administrator_snapshot(self, token, action):
+        """Read as admin. Recheck denial or expiry before recording it."""
+        with self.read_snapshot() as db:
+            actor, failure = self._session(db, token, readonly=True)
+            if not failure and actor["system_admin"]:
+                yield db, actor
+                return
+        with self.transaction() as db:
+            _, failure = self._administrator(db, token, action)
+        if failure:
+            raise failure
+        raise WebUIError("WEBUI_CONFLICT", "権限が変更されました。再取得してください。", 409)
 
     def _administrator(self, db, token, action):
         session, failure = self._session(db, token)
@@ -1127,8 +1177,10 @@ class Store:
     def _admin_mutation(
         self, token, current, reason, ip, action, operation, authorize=None
     ):
+        from .storage_error import IMAGE_ACCEPT_COMPONENTS
+
         failure, result = None, None
-        with self.hashing(), self.transaction() as db:
+        with self.hashing(), self.transaction(IMAGE_ACCEPT_COMPONENTS.get(action, "store")) as db:
             actor, failure = (authorize or self._administrator)(db, token, action)
             if not failure and (not reason.strip() or len(reason) > 500):
                 failure = WebUIError(

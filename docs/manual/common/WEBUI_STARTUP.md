@@ -23,7 +23,7 @@ alred webui --open-browser=false
 インストール済みの単独 binary や起動中のプロセスは更新されません。`command -v alred` で起動先を確認してください。
 更新する場合は起動中の WebUI を Ctrl+C で終了し、**同じ作業 directory・設定 option** で更新版の実行ファイルを指定します。
 既存の `.alred/webui` や Project を削除したり、初期化し直したりする必要はありません。
-「alred 情報」で WebUI 実装識別子と実行形態を確認できます。現在の画面契約識別子は `p5-tool-402` です。
+「alred 情報」で WebUI 実装識別子と実行形態を確認できます。現在の画面契約識別子は `p5-clab-56` です。
 旧画面にこれらの項目がない場合は、実行ファイルと起動中のプロセスが更新されているか確認します。
 
 初回は端末で admin のパスワードと確認値を入力する。共通の初期値はない。
@@ -226,7 +226,9 @@ SSH 転送を継続し、PC 側が `12080`／server 側が `11080` の source �
 uv run --frozen alred webui --port 11080 --public-url http://127.0.0.1:12080 --open-browser=false
 ```
 
-`WEBUI_UI_VERSION_MISMATCH` は画面とサーバーの更新状態を確認できない状態を表す。
+`HTTP 400 / WEBUI_UI_CONTRACT_UNCONFIRMED` は応答に画面とサーバーの対応を示す情報がない状態です。画面が操作を停止した後も、受付済みの処理は続いている場合があります。「画面を再読み込み」を押し、「実行履歴」と登録先の一覧を確認してください。処理中の再起動や同じ操作の再送は避けてください。繰り返す場合は接続先とサーバーのログを確認します。
+
+`WEBUI_UI_VERSION_MISMATCH` は画面とサーバーの更新状態が異なるか、旧 API 等で確認できない状態を表す。
 同じ場所・option で server を再起動した後、「画面を再読み込み」を押す。
 結果不明の無効化・password reset 等を繰り返す前に一覧で状態を確認する。
 `WEBUI_ASSETS_INCOMPATIBLE` で起動できない場合は、backend に対応する build 済み frontend を配置する。

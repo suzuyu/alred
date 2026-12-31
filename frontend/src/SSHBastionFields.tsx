@@ -108,6 +108,7 @@ export function SSHBastionFields({
         return (
           <fieldset key={id}>
             <legend>接続先: {id}</legend>
+            {p.server_via && <p>実行サーバーへの踏み台経路　{p.server_via}</p>}
             {text("Hostname／IP", `ssh-${id}-host`, p.host, (host) =>
               update({ host }),
             )}

@@ -376,7 +376,7 @@ def evaluate_overlay_change(
         overall = "PLAN_ERROR"
     elif common_result in {"FAIL", "PLAN_ERROR"}:
         overall = "FAIL"
-    elif common_result == "UNKNOWN":
+    elif common_result in {"UNKNOWN", "NOT_APPLICABLE"}:
         overall = "UNKNOWN"
     elif common_result == "WARN" or warnings:
         overall = "WARN"

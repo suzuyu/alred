@@ -56,20 +56,46 @@ def plan_node_map(hosts, subnet, previous=()):
         fail('Lab 管理 subnet と機器一覧を確認してください。元 IP との重複、容量不足、既存割当の移動・欠落は自動処理できません。', 'PROJECT_LAB_ADDRESS')
 
 
+# Advance on incompatible changes in the generated topology or startup files.
+RENDER_REVISION = 1
+
+
 def render_configs(project, lab_id, generation_id, *, previous_mapping=(), check=lambda: None):
     from . import cli
     from .portable_evidence import resolve_imported_digital_twin
-    root, source = verify_source(project, lab_id, generation_id)
+    root, source = verify_source(project, lab_id, generation_id, for_render=True)
     parameters = root / 'inputs/lab-parameters.yaml'
     spec, _ = load_lab_transform_parameters(parameters)
     subnet = spec.get('management', {}).get('ipv4_subnet')
+    from .lab_management import topology_management
+    external = spec['management'].get('external') if subnet else None
+    if external:
+        try:
+            topology_management(spec['management'])
+        except (ValueError, KeyError, TypeError):
+            fail('外部管理網の定義と固定 IP を確認してください。', 'PROJECT_LAB_ADDRESS')
     if not subnet:
         fail('Lab 専用 management.ipv4_subnet を変換定義に指定してください。', 'PROJECT_LAB_ADDRESS')
     imported = root / 'inputs/evidence' / source['package_id']
-    inventory_path, _, _ = resolve_imported_digital_twin(imported,
+    design = {}
+    inventory_path, config_files, _ = resolve_imported_digital_twin(imported,
         acknowledge_sensitive_config=source['config_content'] == 'verbatim')
     hosts = parse_inventory(inventory_path.read_text(), 'hosts-yaml')
-    mapping = plan_node_map(hosts, subnet, previous_mapping)
+    if 'lab-design.json' in source['files']:
+        from .lab_sizing import validate
+        design = validate(yaml.safe_load((root / 'inputs/lab-design.json').read_text()), hosts)
+        network = ipaddress.ip_network(subnet, strict=False)
+        if any((attrs['ansible_host'] in external['assignments'].values() if external else ipaddress.ip_address(attrs['ansible_host']) in network) for attrs in hosts.values()):
+            fail('元資料の管理 IP と重複しています。', 'PROJECT_LAB_ADDRESS')
+        hosts = {name: hosts[name] for name in design['hosts']}
+    if external:
+        fixed = external['assignments']
+        if (not set(hosts) <= set(fixed) or any(h['ansible_host'] in fixed.values() for h in hosts.values())
+                or any(fixed.get(r['source_hostname']) != r['target_mgmt_ip'] for r in previous_mapping)):
+            fail('外部管理 IP が元資料または既存予約と競合しています。', 'PROJECT_LAB_ADDRESS')
+        mapping = [dict(zip(FIELDS, (h, h, hosts[h]['ansible_host'], fixed[h]))) for h in sorted(hosts)]
+    else:
+        mapping = plan_node_map(hosts, subnet, previous_mapping)
     relative = root.relative_to(project.root).as_posix()
     output = root / 'generated'
     with project.locked() as db:
@@ -80,7 +106,7 @@ def render_configs(project, lab_id, generation_id, *, previous_mapping=(), check
             fail('この generation は変換を開始済みです。新しい入力固定から再実行してください。', 'PROJECT_LAB_GENERATION_EXISTS')
         project.capacity(sum(item['size'] for item in source['files'].values()) * 3)
         output.mkdir(mode=0o700)
-        state = dict(schema_version=1, generation_id=generation_id, source_sha256=hashlib.sha256(encoded(source).encode()).hexdigest(),
+        state = dict(schema_version=1, render_revision=RENDER_REVISION, generation_id=generation_id, source_sha256=hashlib.sha256(encoded(source).encode()).hexdigest(),
             status='RUNNING', created_at=time.time(), files={})
         project.write(relative + '/generation.json', encoded(state))
         try:
@@ -90,7 +116,7 @@ def render_configs(project, lab_id, generation_id, *, previous_mapping=(), check
             writer.writeheader()
             writer.writerows(mapping)
             project.write(relative + '/generated/node-map.csv', text.getvalue())
-            project.write(relative + '/generated/clab-env.yaml', yaml.safe_dump({'mgmt': {'ipv4-subnet': str(subnet)}}))
+            project.write(relative + '/generated/clab-env.yaml', yaml.safe_dump({'mgmt': topology_management(spec['management'])}))
             argv = ['clab-transform-config', '--evidence-import', str(imported), '--lab-parameters', str(parameters),
                 '--node-map', str(output / 'node-map.csv'), '--clab-env', str(output / 'clab-env.yaml'),
                 '--output-dir', str(output / 'startup-config'), '--output-hosts', str(output / 'hosts.lab.yaml'),
@@ -100,6 +126,15 @@ def render_configs(project, lab_id, generation_id, *, previous_mapping=(), check
             args = cli.build_parser().parse_args(argv)
             def no_plan_secret(reference):
                 fail('Lab の計画段階では credential 参照を解決しません。credential の起動時適用 adapter は未対応です。', 'PROJECT_LAB_SECRET_BINDING_REQUIRED')
+            args._lab_target_hosts = sorted(hosts)
+            if "reproduction" in design:
+                from .lab_reproduction import plan
+                composition = (yaml.safe_load((root / "inputs/composition.json").read_text())
+                               if "composition.json" in source["files"] else None)
+                args._lab_l3vni = plan({h: p.read_text() for h, p in config_files.items()},
+                                        hosts, design["reproduction"], composition)
+                state["reproduction"] = args._lab_l3vni
+                state["reproduction_purpose"] = design["reproduction"]["purpose"]
             args._lab_credential_resolver = no_plan_secret
             args.func(args)
             check()
@@ -131,7 +166,7 @@ def render_topology(project, lab_id, generation_id, *, check=lambda: None):
     """Render the fixed topology, retaining external links as excluded context."""
     from . import cli
     from .parsing import read_links_csv, write_links_csv
-    root, source = verify_source(project, lab_id, generation_id)
+    root, source = verify_source(project, lab_id, generation_id, for_render=True)
     relative = root.relative_to(project.root).as_posix()
     output = root / 'generated'
     profile_path = root / 'inputs/clab-lab-profile.yaml'
@@ -175,7 +210,9 @@ def render_topology(project, lab_id, generation_id, *, check=lambda: None):
             write_links_csv(links, str(output / 'links_confirmed.csv'))
             nodes = {name: {'kind': 'cisco_n9kv', 'mgmt-ipv4': attrs['ansible_host'],
                 'startup-config': f'startup-config/{name}_run.txt'} for name, attrs in hosts.items()}
-            overlay = dict(mgmt={'ipv4-subnet': subnet}, topology=dict(nodes=nodes))
+            from .lab_management import topology_management
+            management = parameters['management']
+            overlay = dict(mgmt=topology_management(management), topology=dict(nodes=nodes))
             project.write(relative + '/generated/lab-nodes.yaml', yaml.safe_dump(overlay))
             argv = ['generate-clab', '--name', lab_id, '--input', str(output / 'links_confirmed.csv'),
                 '--hosts', str(output / 'hosts.lab.yaml'), '--clab-merge', str(profile_path),
@@ -188,13 +225,43 @@ def render_topology(project, lab_id, generation_id, *, check=lambda: None):
             args.func(args)
             check()
             topology = yaml.safe_load((output / 'topology.clab.yaml').read_text())
+            if 'external' in management:
+                topology['mgmt'] = overlay['mgmt']
+                topology['topology']['kinds']['cisco_n9kv'].setdefault('env', {})['CLAB_MGMT_PASSTHROUGH'] = 'true'
+                project.write(relative + '/generated/topology.clab.yaml', yaml.safe_dump(topology, sort_keys=False))
             if set(topology['topology']['nodes']) != set(hosts):
                 fail('profile に追加の node があります。サーバー追加定義を別途指定してください。', 'PROJECT_LAB_PROFILE')
+            if 'lab-design.json' in source['files']:
+                from .lab_sizing import apply, validate
+                design = validate(yaml.safe_load((root / 'inputs/lab-design.json').read_text()), hosts)
+                marker = design.get("reproduction", {}).get("profile_sha256")
+                if marker:
+                    state["image_assessment"] = dict(image=image, stamp=marker)
+                apply(topology['topology'], design)
+                project.write(relative + '/generated/topology.clab.yaml', yaml.safe_dump(topology, sort_keys=False))
             for name, node in topology['topology']['nodes'].items():
                 if node.get('startup-config') != f'startup-config/{name}_run.txt' or node.get('mgmt-ipv4') != hosts[name]['ansible_host']:
                     fail('生成 topology の Config／管理 IP が固定台帳と一致しません。', 'PROJECT_LAB_GENERATION')
+            if 'composition.json' in source['files']:
+                from .lab_composition_render import render
+                render(project, root, source, topology, hosts, records)
+            if 'lab-design.json' in source['files'] and 'n9kv_startup' in design:
+                from .lab_startup import FIELD, schedule
+                layout = topology['topology']
+                if any(FIELD in node for node in layout['nodes'].values()):
+                    fail('既存の startup-delay と段階起動を同時に指定できません。', 'PROJECT_LAB_PROFILE')
+                for name, seconds in schedule(layout['nodes'], design['n9kv_startup']).items():
+                    layout['nodes'][name][FIELD] = seconds
+                if 'delivery' not in design:
+                    project.write(relative + '/generated/topology.clab.yaml', cli.dump_endpoint_topology(topology))
+            from .lab_delivery import finalize
+            finalize(project, root, source, topology, management)
             if _files(root / 'inputs') != source['files']:
                 fail('生成中に固定入力が変更されました。', 'PROJECT_LAB_SOURCE_CHANGED')
+            if 'external' in management:
+                actual = {h: n.get('mgmt-ipv4') for h, n in topology['topology']['nodes'].items()}
+                if actual != management['external']['assignments']:
+                    fail('機器と管理 IP の予約が一致しません。', 'PROJECT_LAB_ADDRESS')
             state.update(status='TOPOLOGY_READY', files=_files(output), excluded_external_links=len(records)-len(links))
             project.write(relative + '/generation.json', encoded(state))
             db.execute('INSERT INTO audit VALUES(?,?,?,?)', (time.time(), 'lab-generator', 'lab.topology.generate', generation_id))

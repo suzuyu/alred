@@ -734,3 +734,13 @@ def write_rendered_configs(
         kind="OverlayRenderManifest",
     )
     return manifest
+
+
+def render_lab_svi(vrf, vni, vlan, families):
+    """Render only the VLAN/SVI block. Preserve the source VRF and NVE."""
+    model = dict(vrf=vrf, vni=vni, vlan=vlan, mode="traditional_vlan_svi",
+                 address_families={}, svi={"mtu": 9216})
+    lines = render_named_template_lines(FORWARD_TEMPLATE, dict(l3vnis=[model], l2vnis=[]))
+    start = lines.index(f"vlan {vlan}")
+    end = lines.index("  ip forward", start)
+    return lines[start:end] + [{"ipv4":"  ip forward","ipv6":"  ipv6 forward"}[af] for af in families] + ["!"]

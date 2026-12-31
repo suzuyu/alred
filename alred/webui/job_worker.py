@@ -84,23 +84,62 @@ def checkpoint(jobs, ident, claim, *, start=False, on_activity=None):
         return record
 
 
+def active_image_worker(jobs, db, ident, claim):
+    """Use the same authorization checks for progress and registry commit."""
+    row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
+    if (not row or row["claim_hash"] != hashlib.sha256(claim.encode()).hexdigest()
+            or json.loads(row["worker"] or "null") != identity()
+            or alive(json.loads(row["manager"])) is not True):
+        raise Stopped()
+    return row["state"] == "running" and jobs.eligible(db, row)
+
+
+def image_checkpoint(jobs, ident, claim, *, wait=300):
+    """Recheck an active image worker without competing for the SQLite writer."""
+    deadline = time.monotonic() + wait
+    delay = 0.2
+    while True:
+        try:
+            with jobs.store.read_snapshot() as db:
+                if active_image_worker(jobs, db, ident, claim):
+                    return
+            break
+        except sqlite3.OperationalError as exc:
+            if time.monotonic() >= deadline or (getattr(exc, "sqlite_errorcode", 0) & 255) not in (
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED
+            ):
+                raise
+            time.sleep(delay)
+            delay = min(5, delay * 2)
+    # Cancellation and loss of access require a fresh check under the writer.
+    if checkpoint(jobs, ident, claim) is None:
+        raise Cancelled()
+
+
 def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_activity=None):
     lease = None
+    finish_timeout = 5
     progress = None
     journal = None
     publish_answer = None
+    worker_kind = None
     try:
         row = checkpoint(jobs, ident, claim, start=True)
         if row is None:
             return 0
         require_capacity(jobs.store, additional_bytes=64 * 1024**2)
         payload = json.loads(row["payload"])
+        worker_kind = payload.get("kind")
         lease_root = jobs.store.state / 'backup-plans/.job-locks' if payload.get('kind') == 'backup-create' else jobs.lock_path
         lease = LockRoot(lease_root).acquire(
             ["output:job:" + ident], "offline-analysis" if payload.get("kind") else "inventory-export"
         )
         private_directory(jobs.root)
         folder = jobs.folder(ident, payload)
+        if payload.get("input_source")=="device":
+            # A change may run before the first collection. mkdir(parents=True)
+            # only applies 0700 to the leaf and can leave operations/webui at 0755.
+            private_directory(folder.parent)
         private_directory(folder)
         offline = payload.get("kind") in {"route-diff", "health-snapshot"}
         if payload.get("kind") == "ai-turn":
@@ -129,6 +168,7 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
             result, data = execute(jobs, folder, payload, claim, credentials)
         elif payload.get('kind') == 'clab-image-register':
             from .clab_images import execute
+            finish_timeout = 60
             image_check_at = 0.0
             def image_check(force=False):
                 nonlocal image_check_at
@@ -136,29 +176,33 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                 if not force and now < image_check_at:
                     return
                 image_check_at = now + 0.25
-                if checkpoint(jobs, ident, claim) is None:
-                    raise Cancelled()
+                image_checkpoint(jobs, ident, claim, wait=900 if payload.get('local_image') else 300)
                 require_capacity(jobs.store, additional_bytes=8 * 1024**2)
             image_check.force = lambda: image_check(True)
-            result, data = execute(jobs, folder, payload, image_check)
-        elif payload.get('kind') in {'clab-image-load','clab-image-load-observe'}:
-            from .clab_image_installs import execute
+            result, data = execute(
+                jobs, folder, payload, image_check,
+                authorized=lambda db: active_image_worker(jobs, db, ident, claim),
+            )
+        elif payload.get("kind") in {"clab-image-load", "clab-image-load-observe", "clab-image-load-preview"}:
+            if payload["kind"] == "clab-image-load-preview":
+                from .clab_image_previews import execute
+            else:
+                from .clab_image_installs import execute
+
             def image_load_check():
-                if checkpoint(jobs,ident,claim) is None: raise Cancelled()
-                require_capacity(jobs.store,additional_bytes=8*1024**2)
-            credentials=credentials or jobs.credentials.take(ident)
-            result,data=execute(jobs,folder,payload,image_load_check,credentials)
-        elif payload.get('kind') == 'clab-image-load-preview':
-            from .clab_image_previews import execute
-            def preview_check():
-                if checkpoint(jobs,ident,claim) is None: raise Cancelled()
-                require_capacity(jobs.store,additional_bytes=8*1024**2)
-            result,data=execute(jobs,folder,payload,preview_check,credentials)
-        elif payload.get('kind') == 'clab-server-probe':
+                # Retry only the active claim read, never the transfer or Docker load.
+                image_checkpoint(jobs, ident, claim, wait=15)
+                require_capacity(jobs.store, additional_bytes=8 * 1024**2)
+
+            credentials = credentials or jobs.credentials.take(ident)
+            result, data = execute(jobs, folder, payload, image_load_check, credentials)
+        elif payload.get('kind') in {'clab-server-probe', 'clab-server-setup'}:
             from .clab_servers import execute_probe
+            finish_timeout = 60
             def probe_check():
-                if checkpoint(jobs, ident, claim) is None:
-                    raise Cancelled()
+                # The same live claim and IAM checks as image registration.
+                # Only the read may be retried, never the SSH action.
+                image_checkpoint(jobs, ident, claim, wait=15)
                 require_capacity(jobs.store, additional_bytes=8 * 1024**2)
             result, data = execute_probe(jobs, folder, payload, probe_check, credentials)
         elif payload.get("cli_import"):
@@ -268,6 +312,13 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
             else:
                 from .lab_projects import execute
             def lab_check():
+                profile = payload.get("profile_check")
+                if profile:
+                    from ..lab_capability import stamp
+                    from .lab_projects import fail as fail_profile
+                    with jobs.store.read_snapshot() as db:
+                        if stamp(db, payload["project"], profile["image"]) != profile["stamp"]:
+                            fail_profile("受付後に Image 互換性が変わりました。再確認してください。")
                 if checkpoint(jobs, ident, claim) is None:
                     raise Cancelled()
                 require_capacity(jobs.store, path=Path(payload['project_root']), additional_bytes=8 * 1024**2)
@@ -399,7 +450,11 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                 raise WebUIError("WEBUI_JOB_RESULT", "固定入力と生成物が一致しません。", 409)
         if progress:
             progress.event(phase="publishing")
-        if checkpoint(jobs, ident, claim) is None:
+        if payload.get("kind") == "clab-image-register":
+            image_checkpoint(jobs, ident, claim, wait=900 if payload.get('local_image') else 300)
+        elif payload.get("kind") in {"clab-server-probe","clab-server-setup"}:
+            image_checkpoint(jobs, ident, claim, wait=15)
+        elif checkpoint(jobs, ident, claim) is None:
             lease.release()
             return 0
         if data is not None:
@@ -415,7 +470,7 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
             from .exception_application import evaluate as evaluate_rules, publish as publish_rules
             assessments = evaluate_rules(jobs, row, payload, folder, result)
         # A completed file is not published until authorization/cancel is checked atomically.
-        with jobs.store.transaction() as db:
+        with jobs.store.transaction(timeout=finish_timeout) as db:
             current = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
             if (
                 current["state"] not in {"running", "cancel_requested"}
@@ -468,13 +523,23 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
             if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_FULL,
                             sqlite3.SQLITE_IOERR, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_CANTOPEN}:
                 raise
+        from .storage_error import image_worker_diagnostic
+        input_not_saved = False
+        if worker_kind in {"clab-image-load", "clab-image-load-observe"}:
+            from .clab_image_installs import ImageInputSaveError
+            input_not_saved = isinstance(exc, ImageInputSaveError)
+        image_worker_diagnostic(worker_kind, exc.__cause__ if input_not_saved else exc)
+        from ..lab_image_preflight import ImageUnavailable
+        from ..clab_operator import OperatorError
+        from ..clab_smoke import SmokeError
         from ..location_guard import LocationConfigError
         from ..desired_route_preflight import RouteDependencyPrecheckError
         from .managed_preflight import ManagedPreflightError
         from .rollback_publication import RollbackPublicationError
+        smoke_not_started = isinstance(exc, SmokeError) and exc.code == "CLAB_SMOKE_NOT_STARTED"
         location_not_started = isinstance(exc, LocationConfigError) and exc.mutation_not_started
         managed_not_started = isinstance(exc, (ManagedPreflightError, RouteDependencyPrecheckError))
-        with jobs.store.transaction() as db:
+        with jobs.store.transaction(timeout=finish_timeout) as db:
             row = db.execute("SELECT * FROM jobs WHERE id=?", (ident,)).fetchone()
             if (
                 row
@@ -490,7 +555,15 @@ def run_worker(jobs, ident, claim, credentials=None, *, runtime_source=None, on_
                             (exc.issue, ident),
                         )
                 jobs.transition(
-                    db, row, "unknown" if json.loads(row["payload"]).get("mutation") and not (location_not_started or managed_not_started or isinstance(exc, RollbackPublicationError)) else "failed", result={"managed_preflight": {"not_started": True}} if managed_not_started else None, error="WEBUI_EVIDENCE_VALIDATION" if isinstance(exc, EvidencePackageError) else getattr(exc, "code", "WEBUI_JOB_STORAGE")
+                    db, row, "unknown" if json.loads(row["payload"]).get("mutation") and not (input_not_saved or smoke_not_started or location_not_started or managed_not_started or isinstance(exc, RollbackPublicationError)) else "failed", result=({"managed_preflight": {"not_started": True}} if managed_not_started
+                        else {"unverified_image": exc.reference}
+                        if isinstance(exc, ImageUnavailable) and json.loads(row["payload"]).get("inspect_start")
+                        else {"operator_error": str(exc)[:512]}
+                        if isinstance(exc, (OperatorError,SmokeError)) and json.loads(row["payload"]).get("kind") == "clab-server-setup"
+                        else {"composition_error": str(exc)[:512], "lab_focus": getattr(exc, "lab_focus", None)}
+                        if isinstance(exc, ProjectError)
+                        and (exc.code == "PROJECT_LAB_COMPOSITION" or hasattr(exc, "lab_focus"))
+                        and json.loads(row["payload"]).get("kind")=="lab-project-plan" else None), error="WEBUI_EVIDENCE_VALIDATION" if isinstance(exc, EvidencePackageError) else getattr(exc, "code", "WEBUI_JOB_STORAGE")
                 )
         if lease:
             lease.release()

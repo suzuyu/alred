@@ -30,7 +30,7 @@ from ..route_diff.sections import prepare_sections, discovered_hosts
 from ..route_diff.domain import RouteInputError
 from ..health.profile import BUILTIN_PROFILES, _load_profile
 
-KINDS = {"backup-create", "lab-transfer", "clab-image-register", "clab-image-load-preview", "clab-image-load", "clab-image-load-observe", "lab-endpoint-generation", "clab-server-probe", "lab-project-plan", "location-plan", "topology-generate", "route-diff", "health-snapshot", "saved-logging", "overlay-diagnostics", "evidence-create", "support-create", "direct-change", "evidence-import", "overlay-plan", "managed-change", "managed-health"}
+KINDS = {"backup-create", "lab-transfer", "clab-image-register", "clab-image-load-preview", "clab-image-load", "clab-image-load-observe", "lab-endpoint-generation", "clab-server-setup", "clab-server-probe", "lab-project-plan", "location-plan", "topology-generate", "route-diff", "health-snapshot", "saved-logging", "overlay-diagnostics", "evidence-create", "support-create", "direct-change", "evidence-import", "overlay-plan", "managed-change", "managed-health"}
 MAX_INPUT = 4 * 1024**2
 MAX_RESULT = 32 * 1024**2
 from .large_files import FileSource, MAX_MANIFEST, write_input, opened, digest_file, bulk_file_checkpoint
@@ -1044,6 +1044,12 @@ def artifacts(jobs, token, ident, artifact_id=None, *, download=False, viewer=Fa
             invalid("表示上限を超えています。一括 ZIP で取得してください。", 413)
         from .artifact_sources import path_for
         raw = checked_bytes(path_for(folder, entry), entry["sha256"], maximum=max(maximum, MAX_RESULT))
+        if payload['kind']=='lab-transfer' and entry['path']=='lab-transfer.json' and b'"external_cli"' in raw:
+            if artifact_id is not None:
+                invalid('旧転送記録は履歴の概要から確認してください。', 409)
+            data = json.loads(raw)
+            data.pop('external_cli', None)
+            raw = json.dumps(data).encode()
         if table:
             if path.suffix.lower() != ".csv" or artifact_id is None or download or viewer:
                 invalid("表表示は CSV の閲覧だけに対応しています。")

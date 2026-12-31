@@ -4,6 +4,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from .topology_models import TopologyModel
+from .generation_preview_models import LabSelectionReply
 
 
 class Reply(BaseModel):
@@ -15,9 +16,54 @@ class LabCommandReply(Reply):
     executed: Literal[False]
 
 
+class LabHost(Reply):
+    fabric_ids: list[str]
+    hostname: str
+    role: str
+    site: str
+
+
+class EstimateReply(Reply):
+    required: dict[str, int]
+    remaining: dict[str, int]
+    below_default: bool
+    cli: str
+
+
+class SavedCapacity(Reply):
+    name: str
+    id: str
+    observed_at: str
+    limits: dict[str, int]
+
+
+class LabResourceReply(Reply):
+    revision: int
+    document: str
+    resources: dict[str, JsonValue]
+    presets: dict[str, dict[str, int]]
+
+
 class LabPackageReply(Reply):
+    l3vni: dict[str,list[dict[str,JsonValue]]] | None = None
+    material_sha256: str | None = None
+    image_defaults: dict[str, JsonValue] | None = None
+    config_templates: list[dict[str, JsonValue]] | None = None
+    candidates: list[dict[str, JsonValue]] | None = None
+    cables: list[dict[str, JsonValue]] | None = None
+    role_functions: dict[str, dict[str,str]] | None = None
+    role_names: list[str] | None = None
+    configured_ports: dict[str, dict[str, str]] | None = None
+    has_lab_groups: bool | None = None
+    resource_defaults: dict[str, JsonValue] | None = None
+    presets: dict[str, dict[str, int]] | None = None
+    diagram: LabSelectionReply | None = None
+    rows: list[LabHost] | None = None
+    archive_sha256: str
+    external_checksum_verified: bool
     package_id: str
     hostnames: list[str]
+    lldp_hosts: list[str]
     sensitive: bool
 
 
@@ -63,6 +109,99 @@ class LabCandidatesReply(Reply):
     attachments: list[LabAttachmentReply]
 
 
+class AttachmentAddress(Reply):
+    prefix: str
+    gateway: str
+    ip: str
+
+
+class AttachmentVlan(Reply):
+    vlan: int
+    vrf: str
+    ipv4: list[AttachmentAddress]
+    ipv6: list[AttachmentAddress]
+
+
+class AttachmentPair(Reply):
+    left: str
+    right: str
+    vpc: int
+    vlans: list[AttachmentVlan]
+
+
+class CompositionAttachmentReply(Reply):
+    pairs: list[AttachmentPair]
+    reasons: list[str]
+
+
+class PhysicalPortReply(Reply):
+    speed: str | None
+    mtu: str | None
+    addresses: list[str]
+    allowed: str | None
+    native: int | None
+    access: int | None
+    port: str
+    channel: str | None
+    vpc: int | None
+    peer_link: bool
+    mode: str | None
+    lacp: str | None
+    admin: str
+    errors: list[str]
+
+
+class DevicePortReply(PhysicalPortReply):
+    occupied: bool
+
+
+class DeviceConfigView(Reply):
+    sha256: str | None
+    text: str | None
+    ports: list[PhysicalPortReply]
+    status: Literal["PARSED", "UNKNOWN"]
+
+
+class DeviceComparisonReply(Reply):
+    generation_id: str
+    hostname: str
+    source: DeviceConfigView | None
+    generated: DeviceConfigView
+    diff: str | None
+    parser_version: str
+    source_ip: str | None
+    lab_ip: str | None
+
+
+class DeviceMemberReply(Reply):
+    left: str
+    right: str
+    vpc: int
+
+
+class DeviceNetworkReply(Reply):
+    has_svi: bool
+    vlan: int
+    name: str | None
+    state: str
+    vrf: str | None
+    ipv4: list[str]
+    ipv6: list[str]
+    anycast: bool
+    pairs: list[DeviceMemberReply]
+    reasons: list[str]
+
+
+class CompositionDeviceReply(Reply):
+    status: Literal["PARSED", "UNKNOWN"]
+    domain: str | None
+    peer: str | None
+    virtual: bool
+    ports: list[DevicePortReply]
+    vlans: list[DeviceNetworkReply]
+    reasons: list[str]
+
+
 class LabImageReply(Reply):
     image: str
 
@@ -82,6 +221,7 @@ class LabCsvFilesReply(Reply):
 
 
 class LabCsvReply(Reply):
+    estimate_input: dict[str, JsonValue]
     generation_id: str
     runtime_verified: Literal[False]
     csv: LabCsvFilesReply
@@ -145,3 +285,30 @@ class LabEndpointDiagramReply(Reply):
     selected_hosts: list[str]
     include_neighbors: bool
     message: str | None = None
+
+
+class LabInitScript(Reply):
+    text: str
+    sha256: str
+    legacy: bool
+
+
+class LabKindConfig(Reply):
+    cluster: str
+    path: str
+    text: str
+    sha256: str
+    diff: str | None
+
+
+class LabTopologyReply(Reply):
+    kind_configs: list[LabKindConfig]
+    init_script: LabInitScript | None
+    script_diff: str | None
+    generation_id: str
+    previous: str | None
+    text: str
+    sha256: str
+    diff: str | None
+    cli: str
+    delivery: dict[str, str | bool]

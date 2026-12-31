@@ -474,6 +474,8 @@ class OverlayPlans(CollectionExports):
         path = self.root / (reply["confirmation"] + ".json")
         fixed = read_confirmation(path)
         payload = fixed["payload"]
+        if source.get("lab_runtime"):
+            payload["before_lab_runtime"] = source["lab_runtime"]
         src_enrollment = None
         from .lab_enrollment import eligible
         if candidate_id and not has_leaks and eligible(fid):

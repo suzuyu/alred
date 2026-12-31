@@ -68,31 +68,43 @@ def prepare(root, source, *, maximum_archive_bytes=64*1024**3,
             after=os.fstat(incoming.fileno())
             if count != before.st_size or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)!=(after.st_size,after.st_mtime_ns,after.st_ctime_ns):
                 fail('コピー中に Image 入力が変更されました。')
-        observed=inspect_archive(copy,maximum_archive_bytes=maximum_archive_bytes,
-                                 maximum_content_bytes=maximum_content_bytes,check=check)
-        ident=observed['archive_sha256']
-        payload=(json.dumps(observed,ensure_ascii=False,sort_keys=True)+'\n').encode()
-        fd=os.open(temporary/'inspection.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-        with os.fdopen(fd,'wb') as out:
-            out.write(payload); out.flush(); os.fsync(out.fileno())
-        objects=root/'sha256'; private_directory(objects)
-        target=objects/ident
-        check(); require_space(root,65536,policy)
-        # A per-root file guard makes publication exclusive and never replaces objects.
-        from .runtime_locks import LockRoot
-        with LockRoot(root/'.locks').guard():
-            if target.exists() or target.is_symlink():
-                if load(root,ident,check=check) != observed:
-                    fail('同じ archive hash の保管情報が一致しません。')
-            else:
-                os.rename(temporary,target)
-                temporary=None
-                fd=os.open(objects,os.O_RDONLY|os.O_DIRECTORY)
-                try: os.fsync(fd)
-                finally: os.close(fd)
-        return dict(id=ident,inspection=observed)
+        return _publish_staged(root,temporary,maximum_archive_bytes,maximum_content_bytes,check,policy)
     finally:
-        if temporary is not None: shutil.rmtree(temporary)
+        if temporary is not None and temporary.exists(): shutil.rmtree(temporary)
+
+
+def _publish_staged(root,temporary,maximum_archive_bytes,maximum_content_bytes,check,policy,progress=None,*,validate=None):
+    """Only a caller-owned private directory, never a supplied input directory."""
+    copy = temporary / 'image.tar'
+    if temporary.parent != root or temporary.resolve() != temporary or set(temporary.iterdir()) != {copy}:
+        fail('Image の一時保管先を確認してください。')
+    observed=inspect_archive(copy,maximum_archive_bytes=maximum_archive_bytes,
+                             maximum_content_bytes=maximum_content_bytes,check=check,progress=progress)
+    if validate is not None:
+        validate(observed)
+    ident=observed['archive_sha256']
+    payload=(json.dumps(observed,ensure_ascii=False,sort_keys=True)+'\n').encode()
+    fd=os.open(temporary/'inspection.json',os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    with os.fdopen(fd,'wb') as out:
+        out.write(payload); out.flush(); os.fsync(out.fileno())
+    objects=root/'sha256'; private_directory(objects)
+    target=objects/ident
+    check(); require_space(root,65536,policy)
+    # A per-root file guard makes publication exclusive and never replaces objects.
+    from .runtime_locks import LockRoot
+    with LockRoot(root/'.locks').guard():
+        if target.exists() or target.is_symlink():
+            stored = load(root,ident,check=check)
+            if 'manifest_digest' not in stored:
+                observed.pop('manifest_digest', None)
+            if stored != observed:
+                fail('同じ archive hash の保管情報が一致しません。')
+        else:
+            os.rename(temporary,target)
+            fd=os.open(objects,os.O_RDONLY|os.O_DIRECTORY)
+            try: os.fsync(fd)
+            finally: os.close(fd)
+    return dict(id=ident,inspection=observed)
 
 
 def load(root, ident, *, check=lambda: None):
@@ -147,6 +159,9 @@ def register(db, prepared, *, projects, source_note, actor, expected_revision=0)
     db.execute('INSERT INTO clab_image_artifacts VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,inspection=excluded.inspection,projects=excluded.projects,source_note=excluded.source_note,actor=excluded.actor,registered_at=excluded.registered_at',
         (ident,revision,json.dumps(observed,sort_keys=True),json.dumps(projects),source_note,actor,now))
     db.execute('INSERT INTO clab_image_events(artifact_id,revision,actor,at) VALUES(?,?,?,?)',(ident,revision,actor,now))
+    if row:
+        from .clab_image_defaults import restrict_defaults
+        restrict_defaults(db, ident, projects)
     return dict(id=ident,revision=revision,inspection=observed,allowed_projects=projects,source_note=source_note,actor=actor,registered_at=now)
 
 

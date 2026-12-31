@@ -45,8 +45,8 @@ REVIEWED = {
         ["S506@69:48"],
     ),
     "alred/project.py": (
-        "e98636c40038ca78cc604775a3edaf1b69e478e9ceb6291069773ae28c8d3d98",
-        ["S506@104:40"],
+        "a73af5cfa39e200775c7b55df19115f96e0fc97d816f3b85f536a70775eb7c47",
+        ["S506@109:40"],
     ),
     "alred/project_collections.py": (
         "efe156d3c85a528a6e066b2a8e5276546728a00789f2855ee684b2bad6fbd3d2",
@@ -67,10 +67,6 @@ REVIEWED = {
     "alred/webui/download_policy.py": (
         "86c63240f7e8e4e0a02eca542806c6b98bd011f6087e985adb844d30b6f230f0",
         ["S506@32:48"],
-    ),
-    "alred/webui/store.py": (
-        "b4acffa35ade53d3392feec474c9b1cb47a53b8622b290397a9dade7b279f39f",
-        ["S608@475:24"],
     ),
     "alred/webui/syslog.py": (
         "60c39f1b4c2d8135b513aef7de0d2ca34cb6cbee8dac97264c1df296ddc50fa3",

@@ -56,6 +56,7 @@ def install(accepted,*,directory,server_store,image_store,image_root,journal_roo
     _,metadata,server,initial,root,archive,checked=pinned_source(**arguments)
     plan=accepted['plan']
     if (plan['artifact']['archive_sha256']!=accepted['inspection']['archive_sha256']
+            or plan['artifact'].get('manifest_digest') != accepted['inspection'].get('manifest_digest')
             or plan['artifact']['image_id']!=accepted['inspection']['image_config_digest']
             or plan['artifact']['platform']!=accepted['inspection']['platform']):
         fail('確認 JSON の Image 計画と検査 metadata が一致しません。')

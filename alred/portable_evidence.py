@@ -771,6 +771,7 @@ def create_evidence_package(
     acknowledge_sensitive_config: bool = False,
     created_at: datetime,
     dci_boundaries: dict | None = None,
+    lab_groups: dict | None = None,
     check=lambda: None,
 ) -> dict[str, Any]:
     """Create a package with private disk-backed intermediate members."""
@@ -784,8 +785,45 @@ def create_evidence_package(
             collection_manifest=collection_manifest, raw_root=raw_root, profile=profile,
             output_dir=output_dir, disclosure_preset=disclosure_preset,
             config_content=config_content, acknowledge_sensitive_config=acknowledge_sensitive_config,
-            created_at=created_at, dci_boundaries=dci_boundaries,
+            created_at=created_at, dci_boundaries=dci_boundaries, lab_groups=lab_groups,
             files=EvidenceSpool(scratch, check=check), check=check)
+
+
+def evidence_links(commands, inventory_map, mappings, description_rules):
+    """Resolve the same physical observations for the picker and portable package."""
+    lldp_records: list[dict[str, str]] = []
+    description_records: list[dict[str, str]] = []
+    description_ambiguities: list[dict[str, Any]] = []
+    for hostname, command_outputs in commands:
+        device_type = str(inventory_map.get(hostname, {}).get("device_type", "nxos"))
+        if "lldp_neighbors_detail" in command_outputs:
+            lldp_records.extend(
+                parse_lldp_file(
+                    command_outputs["lldp_neighbors_detail"].decode("utf-8"),
+                    hostname,
+                    device_type,
+                    mappings,
+                )
+            )
+        running_config = command_outputs.get("running_config")
+        if running_config is not None:
+            description_records.extend(
+                build_description_records(
+                    hostname,
+                    running_config.decode("utf-8"),
+                    mappings,
+                    description_rules,
+                    ambiguity_records=description_ambiguities,
+                )
+            )
+    lldp_records = normalize_link_records(lldp_records, mappings, inventory_map)
+    description_records = normalize_link_records(
+        description_records, mappings, inventory_map
+    )
+    confirmed_links, candidate_links = merge_lldp_and_description_links(
+        lldp_records, description_records
+    )
+    return lldp_records, description_records, description_ambiguities, confirmed_links, candidate_links
 
 
 def _create_evidence_package(
@@ -799,6 +837,7 @@ def _create_evidence_package(
     acknowledge_sensitive_config: bool = False,
     created_at: datetime,
     dci_boundaries: dict | None = None,
+    lab_groups: dict | None = None,
     check=lambda: None,
     files,
 ) -> dict[str, Any]:
@@ -1054,39 +1093,13 @@ def _create_evidence_package(
         ).encode()
 
     inventory_map = load_inventory_map_from_list(load_inventory_data(inventory))
-    lldp_records: list[dict[str, str]] = []
-    description_records: list[dict[str, str]] = []
-    description_ambiguities: list[dict[str, Any]] = []
-    for hostname, references in sorted(exported_commands.items()):
-        command_outputs = {command: files[key] for command, key in references.items()
-                           if command in {"running_config", "lldp_neighbors_detail"}}
-        device_type = str(inventory_map.get(hostname, {}).get("device_type", "nxos"))
-        if "lldp_neighbors_detail" in command_outputs:
-            lldp_records.extend(
-                parse_lldp_file(
-                    command_outputs["lldp_neighbors_detail"].decode("utf-8"),
-                    hostname,
-                    device_type,
-                    mappings,
-                )
-            )
-        running_config = command_outputs.get("running_config")
-        if running_config is not None:
-            description_records.extend(
-                build_description_records(
-                    hostname,
-                    running_config.decode("utf-8"),
-                    mappings,
-                    description_rules,
-                    ambiguity_records=description_ambiguities,
-                )
-            )
-    lldp_records = normalize_link_records(lldp_records, mappings, inventory_map)
-    description_records = normalize_link_records(
-        description_records, mappings, inventory_map
+    commands = (
+        (hostname, {command: files[key] for command, key in references.items()
+                    if command in {"running_config", "lldp_neighbors_detail"}})
+        for hostname, references in sorted(exported_commands.items())
     )
-    confirmed_links, candidate_links = merge_lldp_and_description_links(
-        lldp_records, description_records
+    lldp_records, description_records, description_ambiguities, confirmed_links, candidate_links = (
+        evidence_links(commands, inventory_map, mappings, description_rules)
     )
     link_diagnostics = build_link_diagnostics(
         lldp_records=lldp_records,
@@ -1144,6 +1157,12 @@ def _create_evidence_package(
             boundary, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         ).encode()
         resource_ids["canonical/dci-boundaries.json"] = "canonical_dci_boundaries"
+    if lab_groups is not None:
+        from .lab_groups import encode_groups, GROUP_PATH, GROUP_ID
+        if profile != "digital-twin" or not preserve_identity:
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: lab groups require protected-preserve digital-twin")
+        files["alred-evidence/" + GROUP_PATH] = encode_groups(lab_groups, hosts)
+        resource_ids[GROUP_PATH] = GROUP_ID
     semantic_hashes = {
         "canonical/links_confirmed.csv": canonical_confirmed_links_sha256(
             confirmed_links
@@ -1263,6 +1282,8 @@ def _read_archive(path: str | Path, *, files=None, limits=None):
                     raise EvidencePackageError(f"EVIDENCE_UNSAFE_ARCHIVE: {member.name}")
                 if limits and (len(PurePosixPath(member.name).parts) > limits.get('depth', 1000000)):
                     raise EvidencePackageError('EVIDENCE_ARCHIVE_LIMIT: path depth exceeds configured limit')
+                if member.name == "alred-evidence/canonical/lab-groups.json" and member.size > 4 * 1024**2:
+                    raise EvidencePackageError("EVIDENCE_ARCHIVE_LIMIT: Lab grouping exceeds 4 MiB")
                 if member.name == "alred-evidence/canonical/dci-boundaries.json":
                     from .dci_portable import MAX_BYTES
                     if member.size > MAX_BYTES:
@@ -1349,6 +1370,8 @@ def _read_archive(path: str | Path, *, files=None, limits=None):
             raise EvidencePackageError(
                 f"EVIDENCE_INTEGRITY_FAILED: resource hash mismatch: {relative}"
             )
+    from .lab_groups import check_archive
+    check_archive(files, manifest)
     _validate_dci_resource(files, manifest)
     return files, manifest
 
@@ -1762,17 +1785,19 @@ def import_evidence_package(
     limits: Mapping[str, int] | None = None,
     check=lambda: None,
     scratch_dir=None,
+    reuse_identical: bool = False,
 ) -> dict[str, Any]:
     """Verify, safely materialize regular files, then atomically publish."""
     with _pinned_archive(bundle, limits=limits, check=check, scratch_dir=scratch_dir) as pinned:
         verification = _verify_pinned_evidence_package(pinned, checksum_file=checksum_file, limits=limits, checksum_source=Path(bundle), check=check, scratch_dir=scratch_dir)
         with _spooled_archive(pinned, limits=limits, check=check, scratch_dir=scratch_dir) as (files, manifest):
             return _import_verified_files(files, manifest, verification, output_dir=output_dir,
-                acknowledge_sensitive_config=acknowledge_sensitive_config, imported_at=imported_at, check=check)
+                acknowledge_sensitive_config=acknowledge_sensitive_config, imported_at=imported_at, check=check,
+                reuse_identical=reuse_identical)
 
 
 def _import_verified_files(files, manifest, verification, *, output_dir,
-                           acknowledge_sensitive_config, imported_at, check=lambda: None):
+                           acknowledge_sensitive_config, imported_at, check=lambda: None, reuse_identical=False):
     if (
         manifest.get("spec", {}).get("contains_verbatim_config") is True
         and not acknowledge_sensitive_config
@@ -1784,7 +1809,16 @@ def _import_verified_files(files, manifest, verification, *, output_dir,
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     target = output / verification["package_id"]
-    if target.exists():
+    if target.exists() or target.is_symlink():
+        if reuse_identical:
+            check()
+            existing = _inspect_imported_evidence_directory(
+                target, expected_archive=verification["archive_sha256"]
+            )
+            if existing["manifest_sha256"] != _sha256_bytes(files["alred-evidence/package-manifest.yaml"]):
+                raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: conflicting imported Manifest")
+            check()
+            return dict(package_id=verification["package_id"], import_dir=target, already_imported=True)
         raise EvidencePackageError(f"import destination already exists: {target}")
     staging = Path(tempfile.mkdtemp(prefix=f".{target.name}.", dir=output))
     try:
@@ -1857,7 +1891,7 @@ def _import_verified_files(files, manifest, verification, *, output_dir,
     }
 
 
-def _inspect_imported_evidence_directory(import_dir: Path) -> dict[str, Any]:
+def _inspect_imported_evidence_directory(import_dir: Path, *, expected_archive=None) -> dict[str, Any]:
     """Verify a published import directory and return retention metadata."""
     if not import_dir.is_dir() or import_dir.is_symlink():
         raise EvidencePackageError(
@@ -1894,6 +1928,8 @@ def _inspect_imported_evidence_directory(import_dir: Path) -> dict[str, Any]:
         raise EvidencePackageError(
             "EVIDENCE_INTEGRITY_FAILED: import record package ID mismatch"
         )
+    if expected_archive is not None and record_spec.get("archive_sha256") != expected_archive:
+        raise EvidencePackageError("EVIDENCE_INTEGRITY_FAILED: conflicting imported archive")
     if record_spec.get("package_manifest_sha256") != _sha256_bytes(manifest_bytes):
         raise EvidencePackageError(
             "EVIDENCE_INTEGRITY_FAILED: imported package Manifest hash mismatch"

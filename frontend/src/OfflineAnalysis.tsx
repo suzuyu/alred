@@ -1373,7 +1373,7 @@ export function OfflineResult({
     );
   }
   if (value?.kind === "evidence-import")
-    return <EvidenceImportResult value={value} />;
+    return <EvidenceImportResult value={value} ident={ident} project={job?.id===ident?job.project_id:undefined} />;
   if (value?.kind === "managed-change") {
     const label = (
       {
@@ -1520,7 +1520,7 @@ export function OfflineResult({
   if (value?.kind === "support-create")
     return <SupportResult ident={ident} value={value} request={request} />;
   if (value?.kind === "evidence-create")
-    return <EvidenceResult ident={ident} value={value} request={request} />;
+    return <EvidenceResult key={ident} ident={ident} sourceProject={job?.id===ident?job.project_id:undefined} value={value} request={request} />;
   if (value?.kind === "saved-logging")
     return (
       <LogDiagnosticResult ident={ident} value={value} request={request} />
@@ -1706,7 +1706,12 @@ export function OfflineResult({
   );
 }
 
-export function CliCode({ code, label }: { code: string; label: string }) {
+export function CliCode({ code, label, copyLabel = "CLI をコピー", rows = 5 }: {
+  code: string;
+  label: string;
+  copyLabel?: string;
+  rows?: number;
+}) {
   const input = useRef<HTMLTextAreaElement>(null);
   const [copied, setCopied] = useState(false);
   useEffect(() => setCopied(false), [code]);
@@ -1728,11 +1733,11 @@ export function CliCode({ code, label }: { code: string; label: string }) {
         aria-label={label}
         readOnly
         value={code}
-        rows={5}
+        rows={rows}
         style={{ width: "100%", fontFamily: "monospace" }}
       />
       <Button variant="secondary" onClick={() => void copy()}>
-        CLI をコピー
+        {copyLabel}
       </Button>
       <span role="status">{copied ? "コピーしました" : ""}</span>
     </div>

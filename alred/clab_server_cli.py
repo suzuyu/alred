@@ -44,10 +44,16 @@ def add_parser(subparsers):
     commands = parser.add_subparsers(dest='clab_server_command', required=True)
     from .lab_template_cli import add_parser as templates
     templates(commands)
+    from .lab_management_cli import add_parser as management
+    management(commands)
+    from .clab_setup import add_parser as setup
+    setup(commands)
     from .clab_registry_cli import add_parser as registry
     registry(commands)
     from .clab_image_cli import add_parser as images
     images(commands)
+    from .clab_image_import import add_parser as imports
+    imports(commands)
     from .clab_image_load_cli import add_parser as image_preview
     image_preview(commands)
     from .clab_image_install_cli import add_parser as image_install

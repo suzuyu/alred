@@ -10,7 +10,7 @@ from .collection_exports import CollectionExports, read_confirmation, failure
 from .config import atomic_private, private_directory
 from .offline_analysis import publish
 from .evidence_packages import selected_sources
-from .definition_editor import DEFAULTS, regular, source_lock, parse, validate
+from .definition_editor import topology_definition
 from ..evidence_catalog import prepare, prepare_sources, with_dci_boundaries
 from ..collection_catalog import CatalogError, encoded
 from ..device_identity import identity_issues
@@ -144,32 +144,8 @@ class TopologyGenerations(CollectionExports):
                 ("transceiver_catalog", "transceiver-catalog"),
                 ("cable_colors", "cable-colors"),
             ):
-                # Match the definition editor's persisted Project filename.
-                project_filename = {
-                    "location_rules": "location-rules",
-                    "transceiver_catalog": "transceiver-catalog",
-                    "cable_colors": "CableColor",
-                }.get(kind, kind)
-                source = project_service.path(f"settings/{project_filename}.yaml")
-                with source_lock(self.store, source):
-                    raw = regular(source)
-                if raw is None and self.settings and kind in self.settings.definitions:
-                    source = self.settings.definitions[kind]
-                    with source_lock(self.store, source):
-                        raw = regular(source)
-                if raw is not None:
-                    validate(kind, parse(raw))
-                definitions[filename] = (
-                    raw.decode("utf-8")
-                    if raw is not None
-                    else yaml.safe_dump(DEFAULTS[kind])
-                )
-                from .definition_editor import digest
-
-                definition_sources[kind] = dict(
-                    path=str(source) if raw is not None else None,
-                    sha256=digest(definitions[filename].encode()),
-                    builtin=raw is None,
+                definitions[filename], definition_sources[kind] = topology_definition(
+                    self.store, project_service, self.settings, kind
                 )
             if self.package:
                 from .collection_exports import sha

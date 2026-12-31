@@ -369,6 +369,8 @@ class IAM:
                 (ident, str(root), clean_environment, self.store.clock()),
             )
             if cli_initialized:
+                from .role_policy import remember_reference
+                remember_reference(db, ident, existing)
                 db.execute(
                     "INSERT INTO project_identities VALUES (?,?)", (ident, ident)
                 )

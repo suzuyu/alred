@@ -3,6 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .topology_models import TopologyModel
+
 
 class Reply(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -62,7 +64,26 @@ class TopologyPreviewReply(CollectionExportPreviewReply):
     definition_sources: dict[str, DefinitionSource]
 
 
+class LabObservation(Reply):
+    config: str | None
+    lldp: str | None
+
+
+class LabSelectionReply(Reply):
+    observations: dict[str, LabObservation]
+    model: TopologyModel | None
+    records: dict[str, str]
+    missing_config: list[str]
+    missing_lldp: list[str]
+    unresolved: list[str]
+    links: list[tuple[str, str]]
+    pairs: list[tuple[str, str]]
+    message: str
+
+
 class EvidenceCreatePreviewReply(CollectionExportPreviewReply):
+    single_collection: bool
+    source_jobs: dict[str, str] | None = None
     dci_boundary_domains: int | None = Field(default=None, ge=0)
     entries: list[SelectedEntry]
     missing: list[SelectedEntry]

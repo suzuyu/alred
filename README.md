@@ -11,7 +11,7 @@ alred は、ネットワーク機器の設定収集、日常の正常性確認�
 - **経路差分の確認** — 2 時点の経路表を比較し、追加・削除された経路や next-hop の変化を確認できます。
 - **接続関係の可視化** — 収集した隣接情報から、どの機器のどのポート同士がつながっているかを構成図で確認できます。
 - **Fabric Overlay の変更管理** — Cisco NX-OS の L2VNI・L3VNI・VRF・ルートリークについて、計画と承認、設定投入、作業前後の検証、切り戻しを行えます。
-- **検証環境の作成** — 収集した構成をもとに、Containerlab 用のトポロジーを生成できます。
+- **検証環境の作成** — 収集結果や外部の Config・show ログから[仮想ラボを作成](./docs/manual/containerlab/10_WEBUI_AND_CLI_WORKFLOW.md)し、変換結果を確認してから転送・起動に進めます。[0.5.0a1 の対象と制限](./docs/releases/0.5.0a1.md)を確認してください。
 - **AI Chat と MCP** (**現状アルファ版**) — 保存済みの点検結果から異常の原因候補を調べ、判定や参照資料と照合できます。外部クライアントには読み取り専用の MCP を提供します。[初期設定と調査手順](./docs/manual/common/AI_CHAT.md)
 
 正常性確認には Cisco NX-OS と Arista EOS 向けのプロファイルがあります。Fabric Overlay の変更管理は Cisco NX-OS が対象です。
@@ -44,7 +44,7 @@ curl -fLO "$base/$asset" &&
 | 最初の 1 台から読み取り収集する | [CLI で収集する](./docs/manual/common/TARGET_HOSTS.md#最初の-1-台を読み取り収集する) ／ [WebUI で機器を登録して収集する](./docs/manual/common/WEBUI_GUIDE.md#project-と機器を登録する) |
 | WebUI・CLI の操作を用途から探す | [alred 利用者ガイド](./docs/manual/README.md) |
 | WebUI で機器を登録し、収集結果や変更計画を確認する | [WebUI 利用ガイド](./docs/manual/common/WEBUI_GUIDE.md) |
-| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) ／ [0.3.0a1 から 0.4.0a1 への更新](./docs/manual/common/WEBUI_BACKUP.md#030a1-から-040a1-への更新) |
+| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) ／ [0.4.0a1 から 0.5.0a1 への更新](./docs/manual/common/WEBUI_BACKUP.md#040a1-から-050a1-への更新) |
 | 利用する版の検証範囲と制限を確認する | [リリースノート一覧](./docs/releases/README.md) |
 
 ## 収集したデータでできること

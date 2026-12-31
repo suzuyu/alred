@@ -15,23 +15,29 @@ export function BastionConnection({
   value,
   onChange,
   lockedRoute,
+  selectOnlyRoute = false,
   routesPath,
   purpose = "bastion",
   disabled = false,
   onChoices,
   initialAuth,
   labelOverride,
+  setupLogin = false,
+  compactStoredKey = false,
 }: {
   project: string;
   scope: string;
   request: (path: string, body?: object) => Promise<any>;
   lockedRoute?: string;
+  selectOnlyRoute?: boolean;
   routesPath?: string;
   purpose?: "bastion" | "server";
   disabled?: boolean;
-  onChoices?: (items: any[]) => void;
-  initialAuth?: { method: string; username: string };
+  onChoices?: (items: any[], state: "loading" | "ready" | "error") => void;
+  initialAuth?: { method: string; username: string; route_id?: string };
   labelOverride?: string;
+  setupLogin?: boolean;
+  compactStoredKey?: boolean;
   value: any;
   onChange: (v: any) => void;
 }) {
@@ -43,9 +49,9 @@ export function BastionConnection({
   useEffect(() => {
     let active = true;
     setItems([]);
-    onChoices?.([]);
+    onChoices?.([], "loading");
     setError("");
-    onChange(null);
+    if (!initialAuth?.route_id) onChange(null);
     if ((project && scope) || routesPath)
       void request(
         routesPath ||
@@ -57,14 +63,24 @@ export function BastionConnection({
               ? v.items.filter((r: any) => r.id === lockedRoute)
               : v.items;
             setItems(choices);
-            onChoices?.(choices);
-            if (lockedRoute && choices.length)
+            onChoices?.(choices, "ready");
+            const choice = initialAuth?.route_id
+              ? choices.find(
+                  (r: any) =>
+                    r.id === initialAuth.route_id &&
+                    r.methods.includes(initialAuth.method),
+                )
+              : (lockedRoute || selectOnlyRoute) && choices.length === 1
+                ? choices[0]
+                : null;
+            if (initialAuth?.route_id && !choice) onChange(null);
+            if (choice)
               onChange({
-                route_id: lockedRoute,
+                route_id: choice.id,
                 method:
-                  initialAuth && choices[0].methods.includes(initialAuth.method)
+                  initialAuth && choice.methods.includes(initialAuth.method)
                     ? initialAuth.method
-                    : choices[0].default_method,
+                    : choice.default_method,
                 username: initialAuth?.username || "",
                 password: "",
                 key_passphrase: "",
@@ -72,14 +88,44 @@ export function BastionConnection({
           }
         })
         .catch((e) => {
-          if (active) setError(e.message);
+          if (active) {
+            onChoices?.([], "error");
+            if (initialAuth?.route_id) onChange(null);
+            setError(e.message);
+          }
         });
     return () => {
       active = false;
     };
-  }, [project, scope, lockedRoute, routesPath]);
+  }, [project, scope, lockedRoute, routesPath, selectOnlyRoute]);
   const route = items.find((r) => r.id === value?.route_id);
   const update = (v: object) => onChange({ ...value, ...v });
+  if (
+    compactStoredKey &&
+    route &&
+    items.length === 1 &&
+    route.methods.length === 1 &&
+    value.method === "stored-key"
+  )
+    return (
+      <section aria-label={label + " の接続設定"}>
+        <p>SSH 経路　{route.id} ／ {route.profile_id}（保存済み鍵）</p>
+        <details>
+          <summary>鍵のパスフレーズを入力（必要な場合のみ）</summary>
+          <label>
+            SSH 鍵のパスフレーズ（今回のみ）
+            <TextInput
+              id={formId + "-passphrase"}
+              isDisabled={disabled}
+              type="password"
+              value={value.key_passphrase}
+              onChange={(_, key_passphrase) => update({ key_passphrase })}
+              autoComplete="off"
+            />
+          </label>
+        </details>
+      </section>
+    );
   return (
     <section
       aria-label={
@@ -90,7 +136,15 @@ export function BastionConnection({
         disabled={disabled}
         style={{ border: 0, padding: 0, margin: 0 }}
       >
-        <Title headingLevel="h3">{label}</Title>
+        <Title headingLevel="h3">
+          {setupLogin ? "SSH 接続情報（現在ログインできるユーザー）" : label}
+        </Title>
+        {setupLogin && (
+          <p>
+            初回診断には現在 SSH
+            接続できるユーザーを指定します。ラボの運用ユーザーは下で選びます。
+          </p>
+        )}
         {error && <Alert isInline variant="warning" title={error} />}
         <FormGroup
           label={purpose === "server" ? `${label} 経路` : "SSH 踏み台経路"}
@@ -182,7 +236,9 @@ export function BastionConnection({
                 <FormGroup
                   label={
                     purpose === "server"
-                      ? `${label} ユーザー名`
+                      ? setupLogin
+                        ? "SSH ログインユーザー名"
+                        : `${label} ユーザー名`
                       : "踏み台ユーザー名"
                   }
                   fieldId={`${formId}-user`}
@@ -197,7 +253,9 @@ export function BastionConnection({
                 <FormGroup
                   label={
                     purpose === "server"
-                      ? `${label} パスワード（今回だけ）`
+                      ? setupLogin
+                        ? "SSH ログインパスワード（今回だけ）"
+                        : `${label} パスワード（今回だけ）`
                       : "踏み台パスワード（今回だけ）"
                   }
                   fieldId={`${formId}-password`}

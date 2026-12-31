@@ -434,6 +434,8 @@ def parse_overlay_running_config(text: str) -> dict[str, Any]:
                 item["ipv6_nd_suppress_ra"] = True
             elif re.match(r"^\s+ip forward\s*$", line):
                 item["ip_forward"] = True
+            elif re.match(r"^\s+ipv6 forward\s*$", line):
+                item["ipv6_forward"] = True
             elif re.match(r"^\s+fabric forwarding mode anycast-gateway\s*$", line):
                 item["anycast_gateway"] = True
             elif re.match(r"^\s+shutdown\s*$", line):

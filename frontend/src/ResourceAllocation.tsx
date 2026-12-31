@@ -1,3 +1,4 @@
+import { cidrBound } from "./LabNetworkInput";
 import { AllocationYaml } from "./AllocationYaml";
 import { VlanPolicyPanel, VlanSelection, VlanStatistics } from "./VlanPolicy";
 import { CliCode } from "./OfflineAnalysis";
@@ -1091,47 +1092,6 @@ function ReservationList({
   );
 }
 
-function cidrBound(cidr: string): [bigint, bigint, number] | null {
-  const [address, length] = cidr.split("/");
-  const v6 = address.includes(":"),
-    bits = v6 ? 128 : 32,
-    prefix = Number(length);
-  if (!length || !Number.isInteger(prefix) || prefix < 0 || prefix > bits)
-    return null;
-  try {
-    let n = 0n;
-    if (v6) {
-      const halves = address.split("::");
-      const left = halves[0] ? halves[0].split(":") : [],
-        right = halves[1] ? halves[1].split(":") : [];
-      const parts =
-        halves.length === 2
-          ? [
-              ...left,
-              ...Array(8 - left.length - right.length).fill("0"),
-              ...right,
-            ]
-          : left;
-      if (parts.length !== 8) return null;
-      for (const part of parts) {
-        if (!/^[0-9a-f]{1,4}$/i.test(part)) return null;
-        n = (n << 16n) + BigInt(`0x${part}`);
-      }
-    } else {
-      const parts = address.split(".");
-      if (parts.length !== 4) return null;
-      for (const part of parts) {
-        if (!/^\d+$/.test(part) || Number(part) > 255) return null;
-        n = (n << 8n) + BigInt(part);
-      }
-    }
-    const size = 1n << BigInt(bits - prefix),
-      start = (n / size) * size;
-    return [start, start + size - 1n, bits];
-  } catch {
-    return null;
-  }
-}
 const contains = (parent: string, child: string) => {
   const p = cidrBound(parent),
     c = cidrBound(child);

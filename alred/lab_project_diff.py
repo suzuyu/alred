@@ -1,7 +1,6 @@
 """Read-only, integrity-checked generated Lab comparison; no live observation."""
 import difflib
 import hashlib
-import json
 import os
 import stat
 
@@ -9,29 +8,15 @@ MAX_CONFIG_VIEW = 2 * 1024**2
 MAX_DIFF_VIEW = 16 * 1024**2
 
 from .collection_export import sanitize_log
-from .lab_project_sources import _files, verify_source
+from .lab_project_sources import _files, completed_state, verify_source
 from .parsing import read_links_csv
-from .project import encoded, fail, parse_inventory
+from .project import fail, parse_inventory
 
 
 def read_generation(project, lab_id, generation_id):
     root, source = verify_source(project, lab_id, generation_id)
     with project.locked(readonly=True) as db:
-        path = project.path(root.relative_to(project.root) / 'generation.json')
-        try:
-            state = json.loads(path.read_text())
-            valid = (state.get('schema_version') == 1 and state.get('generation_id') == generation_id
-                and state.get('status') == 'TOPOLOGY_READY'
-                and db.execute('SELECT 1 FROM audit WHERE action=? AND plan_id=?', ('lab.topology.generate', generation_id)).fetchone() is not None
-                and state.get('source_sha256') == hashlib.sha256(encoded(source).encode()).hexdigest()
-                and state.get('files') == _files(root / 'generated'))
-        except (OSError, ValueError, TypeError, AttributeError):
-            valid = False
-        if not valid:
-            fail('生成済み Lab の成果物が未完成または変更されています。', 'PROJECT_LAB_GENERATION')
-        required = {'hosts.lab.yaml', 'links_confirmed.csv', 'topology.clab.yaml'}
-        if not required <= state['files'].keys():
-            fail('生成済み Lab の必須成果物がありません。', 'PROJECT_LAB_GENERATION')
+        state = completed_state(project, db, root, source, generation_id)
         hosts = parse_inventory((root / 'generated/hosts.lab.yaml').read_text(), 'hosts-yaml')
         if any('startup-config/' + name + '_run.txt' not in state['files'] for name in hosts):
             fail('台帳に対応する startup Config がありません。', 'PROJECT_LAB_GENERATION')

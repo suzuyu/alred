@@ -9,7 +9,7 @@ from pathlib import Path
 from ..collection_catalog import encoded, sha
 from ..collection_export import prepare, create
 from ..project_collections import ProjectCollections
-from .config import WebUIError, private_directory, read_private, atomic_private
+from .config import WebUIError, read_private, atomic_private
 from .audit_usage import require_capacity
 from .iam import roles_for
 from .preview_publication import previewed, receipt_key
@@ -90,8 +90,8 @@ class CollectionExports:
             on_missing=body.on_missing,
         )
 
-    @previewed
-    def prepare(self, token, project, body):
+    def fixed_input(self, token, project, body):
+        """Authorize inventory and resolve the fixed catalog plan without issuing a confirmation."""
         visible = self.inventory.read(token, project, body.scope_id)
         with self.store.transaction() as db:
             actor = self.jobs.access(db, token)
@@ -178,6 +178,13 @@ class CollectionExports:
             expires=self.store.clock() + 1200,
             payload=payload,
         )
+        return fixed, maintenance_notice
+
+    @previewed
+    def prepare(self, token, project, body):
+        fixed, maintenance_notice = self.fixed_input(token, project, body)
+        payload = fixed["payload"]
+        plan, rows, size = payload["plan"], payload["rows"], payload["source_bytes"]
         ident = self._preview_claim
         raw = encoded(fixed)
         if len(raw) > 4 * 1024**2:
@@ -194,7 +201,7 @@ class CollectionExports:
             entries=plan["snapshot"]["entries"],
             expires_at=fixed["expires"],
             cli="cd "
-            + shlex.quote(str(registered.root))
+            + shlex.quote(payload["project_root"])
             + "\n"
             + shlex.join(
                 [
@@ -258,6 +265,10 @@ class CollectionExports:
         payload = fixed["payload"]
         from .preview_publication import verified_receipt
         receipt = verified_receipt(self, fixed, body.confirmation)
+        if (self.kind == "evidence-create" and payload["evidence_options"]["profile"] == "digital-twin"
+                and any(e["kind"] == "config" and not e["record_id"]
+                        for e in payload["plan"]["snapshot"]["entries"])):
+            failure("Config が不足しています。対象を確認してください。")
         from .auto_dispatch import bind
         bind(payload)
         with self.store.transaction("enqueue") as db:

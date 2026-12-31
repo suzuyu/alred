@@ -114,7 +114,7 @@ for (const directory of [...packages].sort()) {
     notices += "Same license and notices as " + sharedNotices.get(text) + ".\n";
   }
 }
-for (const name of ["swagger-ui", "dompurify"]) {
+for (const name of ["swagger-ui", "js-yaml", "dompurify"]) {
   if (!components.some((pkg) => pkg.name === name)) {
     throw new Error("Missing Swagger UI dependency: " + name);
   }

@@ -26,7 +26,7 @@ def check_runtime(directory):
     openssl_version.argtypes = [ctypes.c_int]
     openssl_version.restype = ctypes.c_char_p
     actual = openssl_version(0).decode("ascii")
-    if actual != _ssl.OPENSSL_VERSION or actual.split()[1] != "3.5.10+alred.20261222":
+    if actual != _ssl.OPENSSL_VERSION or actual.split()[1] != "3.5.10+alred.20261229":
         raise ValueError("inconsistent packaged OpenSSL")
     mapped = {
         Path(line.split(maxsplit=5)[5].strip())

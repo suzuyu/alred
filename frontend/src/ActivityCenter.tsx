@@ -26,6 +26,8 @@ import { jobTitle } from "./jobKinds";
 import "./activity.css";
 
 export type Activity = {
+  trial_pattern?: string;
+  trial_passed?: boolean;
   id: string;
   version: string;
   target: "ai" | "job" | "approval";
@@ -65,6 +67,7 @@ const titles: Record<string, string> = {
   "ai-agent": "AI Agent",
 };
 function status(row: Activity) {
+  if (row.trial_passed === false) return <UserClockIcon />;
   if (row.state === "succeeded")
     return (
       <CheckCircleIcon color="var(--pf-t--global--color--status--success--default)" />
@@ -355,7 +358,7 @@ export function ActivityCenter({
                   readStateScreenReaderText={row.read ? "既読" : "未読"}
                   onKeyDown={(e) => e.stopPropagation()}
                   variant={
-                    row.state === "failed"
+                    row.state === "failed" || row.trial_passed === false
                       ? "danger"
                       : row.state === "succeeded"
                         ? "success"

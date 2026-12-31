@@ -41,6 +41,7 @@ except ImportError as exc:
 from .runtime_config import device_guard, load_runtime_config
 from .runtime_locks import LockError
 
+from .lab_endpoint_routes import static_routes, validate_addresses
 from .constants import (
     ADDITIONAL_RUNNING_CONFIG_COMMANDS_MAP,
     DEFAULT_CISCO_N9KV_KIND_ENV,
@@ -60,7 +61,6 @@ from .constants import (
     DEFAULT_KIND_CLUSTER_IMAGE,
     DEFAULT_KIND_CLUSTER_KIND,
     DEFAULT_KIND_CLUSTER_STARTUP_CONFIG_TEMPLATE,
-    DEFAULT_KIND_NODE_BIND,
     DEFAULT_KIND_NODE_INIT_SCRIPT,
     DEFAULT_LINUX_KIND_IMAGE,
     DEFAULT_LINUX_NODE_BIND,
@@ -3443,6 +3443,39 @@ def deep_merge_dicts(base: Dict[str, Any], overlay: Dict[str, Any]) -> Dict[str,
     return base
 
 
+def _migrate_kind_extras(overlay: Dict[str, Any], base: Dict[str, Any]) -> None:
+    """Translate only known old kind fields before applying this layer's precedence."""
+    layout = overlay.get("topology", {})
+    if not isinstance(layout, dict):
+        return
+    for section in ("kinds", "nodes"):
+        entries = layout.get(section)
+        if not isinstance(entries, dict):
+            continue
+        for name, node in entries.items():
+            if not isinstance(node, dict) or "extras" not in node:
+                continue
+            previous = base.get("topology", {}).get(section, {}).get(name)
+            inherited = previous.get("kind") if isinstance(previous, dict) else None
+            kind = name if section == "kinds" else node.get("kind", inherited)
+            extras = node["extras"]
+            if not isinstance(extras, dict) or "k8s_kind" not in extras:
+                if kind == DEFAULT_KIND_CLUSTER_KIND:
+                    raise ValueError(f"{name}: k8s-kind の extras は使用できません。")
+                continue
+            old = extras["k8s_kind"]
+            deploy = old.get("deploy") if isinstance(old, dict) else None
+            if (kind != DEFAULT_KIND_CLUSTER_KIND or set(extras) != {"k8s_kind"}
+                    or not isinstance(deploy, dict) or set(old) != {"deploy"}
+                    or not deploy or set(deploy) - {"kubeconfig", "wait"}):
+                raise ValueError(f"{name}: extras の指定を確認し、k8s-kind 直下に kubeconfig と wait を指定してください。")
+            for key, value in deploy.items():
+                if not isinstance(value, str) or (key in node and node[key] != value):
+                    raise ValueError(f"{name}: {key} の形式または extras との競合を確認してください。")
+            del node["extras"]
+            node.update(deploy)
+
+
 def apply_clab_merge_file(
     topology_data: Dict[str, Any],
     merge_path: str | None,
@@ -3465,6 +3498,7 @@ def apply_clab_merge_file(
         return topology_data
 
     merge_data = load_yaml(merge_path)
+    _migrate_kind_extras(merge_data, topology_data)
     deep_merge_dicts(topology_data, merge_data)
     logger.info("Merged %s file: %s", label, merge_path)
     return topology_data
@@ -3634,6 +3668,7 @@ def apply_linux_csv_overlay(
     topology_data: Dict[str, Any],
     linux_csv_path: str | None,
     logger: Logger,
+    *, route_inputs=None,
 ) -> Set[str]:
     """
     Append linux nodes/links from CSV into topology data.
@@ -3668,24 +3703,35 @@ def apply_linux_csv_overlay(
         reader = csv.DictReader(f)
         if not reader.fieldnames:
             raise ValueError(f"linux csv has no header: {linux_csv_path}")
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("Linux の CSV 列が重複しています。")
         missing_headers = [h for h in required if h not in reader.fieldnames]
         if missing_headers:
             raise ValueError(f"linux csv missing headers: {', '.join(missing_headers)}")
 
         for row in reader:
+            if None in row or None in row.values():
+                raise ValueError("CSV の列数を確認してください。複数の宛先は空白で区切ります。")
             hostname = str(row.get("hostname", "")).strip()
             if not hostname:
                 continue
 
+            env = {field: (row.get(field) or "").strip() for field in
+                   ("VLAN_ID", "IP_CIDR", "DEF_GW", "IPV6_CIDR", "DEF_GW6")}
+            if "SET_DEFAULT_ROUTE" in row:
+                choice = (row["SET_DEFAULT_ROUTE"] or "").strip() or "false"
+                if choice not in ("true", "false"):
+                    raise ValueError("SET_DEFAULT_ROUTE は true または false で指定してください。")
+                env["SET_DEFAULT_ROUTE"] = choice
+            validate_addresses(env, replace=env.get("SET_DEFAULT_ROUTE") == "true")
+            route_row = {**row, **env}
+            routes = static_routes(route_row, kind=False, management=topology_data.get("mgmt"))
+            if routes and route_inputs is not None:
+                route_inputs.append((False, route_row))
+            env.update(routes)
             nodes[hostname] = {
                 "kind": "linux",
-                "env": {
-                    "VLAN_ID": str(row.get("VLAN_ID", "")).strip(),
-                    "IP_CIDR": str(row.get("IP_CIDR", "")).strip(),
-                    "DEF_GW": str(row.get("DEF_GW", "")).strip(),
-                    "IPV6_CIDR": str(row.get("IPV6_CIDR", "")).strip(),
-                    "DEF_GW6": str(row.get("DEF_GW6", "")).strip(),
-                },
+                "env": env,
                 "binds": [DEFAULT_LINUX_NODE_BIND],
                 "exec": [DEFAULT_LINUX_NODE_EXEC],
                 "group": "server",
@@ -3716,6 +3762,7 @@ def apply_kind_cluster_csv_overlay(
     topology_data: Dict[str, Any],
     kind_cluster_csv_path: str | None,
     logger: Logger,
+    *, legacy_preview: bool = False, route_inputs=None,
 ) -> Set[str]:
     """
     Append kind cluster nodes/links from CSV into topology data.
@@ -3750,11 +3797,15 @@ def apply_kind_cluster_csv_overlay(
         reader = csv.DictReader(f)
         if not reader.fieldnames:
             raise ValueError(f"kind cluster csv has no header: {kind_cluster_csv_path}")
+        if len(set(reader.fieldnames)) != len(reader.fieldnames):
+            raise ValueError("kind の CSV 列が重複しています。")
         missing_headers = [h for h in required if h not in reader.fieldnames]
         if missing_headers:
             raise ValueError(f"kind cluster csv missing headers: {', '.join(missing_headers)}")
 
         for row in reader:
+            if None in row or None in row.values():
+                raise ValueError("CSV の列数を確認してください。複数の宛先は空白で区切ります。")
             cluster = str(row.get("cluster", "")).strip()
             host_part = str(row.get("hostname", "")).strip()
             if not cluster or not host_part:
@@ -3766,14 +3817,8 @@ def apply_kind_cluster_csv_overlay(
                     "kind": DEFAULT_KIND_CLUSTER_KIND,
                     "startup-config": DEFAULT_KIND_CLUSTER_STARTUP_CONFIG_TEMPLATE.format(cluster=cluster),
                     "group": "kind-cluster",
-                    "extras": {
-                        "k8s_kind": {
-                            "deploy": {
-                                "kubeconfig": f"k8s_kind/{cluster}/kubeconfig-{cluster}",
-                                "wait": "0s",
-                            }
-                        }
-                    },
+                    "kubeconfig": f"k8s_kind/{cluster}/kubeconfig-{cluster}",
+                    "wait": "0s",
                 }
                 added_nodes.add(cluster_node)
 
@@ -3786,6 +3831,16 @@ def apply_kind_cluster_csv_overlay(
             def_gw6 = str(row.get("DEF_GW6", "")).strip()
             routes6 = str(row.get("ROUTES6", "")).strip()
 
+            if not re.fullmatch(r"[1-9][0-9]{0,3}", vlan_id) or int(vlan_id) > 4094:
+                raise ValueError("kind の VLAN_ID は 1～4094 で指定してください。")
+            validate_addresses(dict(IP_CIDR=ip_cidr, DEF_GW=def_gw, IPV6_CIDR=ipv6_cidr, DEF_GW6=def_gw6), replace=False)
+            # Only the viewer may reproduce the obsolete, unexecutable empty destinations.
+            route_row = dict(row, IP_CIDR=ip_cidr, DEF_GW=def_gw, IPV6_CIDR=ipv6_cidr, DEF_GW6=def_gw6)
+            routes = static_routes(route_row, kind=True, management=topology_data.get("mgmt"))
+            if routes and route_inputs is not None:
+                route_inputs.append((True, route_row))
+            route4 = f"{routes4} via {def_gw}" if legacy_preview else routes.get("ROUTES4", "")
+            route6 = f"{routes6} via {def_gw6}" if legacy_preview else routes.get("ROUTES6", "")
             script_lines = [
                 "sh -lc '",
                 f'  export VLAN_ID="{vlan_id}";',
@@ -3796,8 +3851,8 @@ def apply_kind_cluster_csv_overlay(
                 '  export MTU="9000";',
                 '  export SET_DEFAULT_ROUTE="false";',
                 "",
-                f'  export ROUTES4="{routes4} via {def_gw}";',
-                f'  export ROUTES6="{routes6} via {def_gw6}";',
+                f'  export ROUTES4="{route4}";',
+                f'  export ROUTES6="{route6}";',
                 "",
                 "  ls -l /scripts || true;",
                 f"  {DEFAULT_KIND_NODE_INIT_SCRIPT}",
@@ -3806,7 +3861,6 @@ def apply_kind_cluster_csv_overlay(
 
             nodes[node_name] = {
                 "kind": "ext-container",
-                "binds": [DEFAULT_KIND_NODE_BIND],
                 "exec": ["\n".join(script_lines)],
                 "group": "kind-cluster",
             }
@@ -3839,6 +3893,43 @@ def _kind_member_role(host_part: str) -> str:
     return "worker"
 
 
+def render_kind_cluster_config(roles: List[str], linux_host_path: str) -> str:
+    """Render the standard kind startup file for generation or read-only review."""
+    class _KindYamlDumper(yaml.SafeDumper):
+        def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
+            return super().increase_indent(flow, False)
+
+    data: Dict[str, Any] = {
+        "kind": "Cluster",
+        "apiVersion": "kind.x-k8s.io/v1alpha4",
+        "networking": {"ipFamily": "dual"},
+        "nodes": [],
+    }
+    nodes_data: List[Dict[str, Any]] = data["nodes"]
+    for role in roles:
+        nodes_data.append(
+            {
+                "role": role,
+                "extraMounts": [
+                    {
+                        "hostPath": linux_host_path,
+                        "containerPath": DEFAULT_KIND_CLUSTER_CONFIG_CONTAINER_MOUNT_PATH,
+                        "readOnly": True,
+                    }
+                ],
+            }
+        )
+
+    yaml_text = yaml.dump(
+        data,
+        Dumper=_KindYamlDumper,
+        sort_keys=False,
+        allow_unicode=True,
+        width=4096,
+    )
+    return yaml_text
+
+
 def generate_kind_cluster_config_files(
     kind_cluster_csv_path: str | None,
     logger: Logger,
@@ -3852,10 +3943,6 @@ def generate_kind_cluster_config_files(
     """
     if not kind_cluster_csv_path:
         return []
-
-    class _KindYamlDumper(yaml.SafeDumper):
-        def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
-            return super().increase_indent(flow, False)
 
     csv_path = Path(kind_cluster_csv_path)
     if not csv_path.exists():
@@ -3885,34 +3972,7 @@ def generate_kind_cluster_config_files(
         cluster_dir.mkdir(parents=True, exist_ok=True)
         out_path = cluster_dir / DEFAULT_KIND_CLUSTER_CONFIG_FILENAME_TEMPLATE.format(cluster=cluster)
 
-        data: Dict[str, Any] = {
-            "kind": "Cluster",
-            "apiVersion": "kind.x-k8s.io/v1alpha4",
-            "networking": {"ipFamily": "dual"},
-            "nodes": [],
-        }
-        nodes_data: List[Dict[str, Any]] = data["nodes"]
-        for role in roles:
-            nodes_data.append(
-                {
-                    "role": role,
-                    "extraMounts": [
-                        {
-                            "hostPath": linux_host_path,
-                            "containerPath": DEFAULT_KIND_CLUSTER_CONFIG_CONTAINER_MOUNT_PATH,
-                            "readOnly": True,
-                        }
-                    ],
-                }
-            )
-
-        yaml_text = yaml.dump(
-            data,
-            Dumper=_KindYamlDumper,
-            sort_keys=False,
-            allow_unicode=True,
-            width=4096,
-        )
+        yaml_text = render_kind_cluster_config(roles, linux_host_path)
         write_text(str(out_path), yaml_text.splitlines())
         written_paths.append(out_path)
 
@@ -3956,7 +4016,7 @@ def apply_cisco_n9kv_kind_defaults(
     logger: Logger,
 ) -> Dict[str, Any]:
     """
-    If any topology.nodes entry has kind=cisco_n9kv, apply safe boot defaults.
+    Fill missing cisco_n9kv settings using the Lite basic boot profile.
     """
     topology = topology_data.get("topology", {})
     if not isinstance(topology, dict):
@@ -3989,7 +4049,7 @@ def apply_cisco_n9kv_kind_defaults(
         env.setdefault(k, v)
 
     logger.info(
-        "Applied boot-safe defaults for kind %s; startup-config remains explicit (raw_dir=%s)",
+        "Applied N9Kv Lite defaults for missing values for kind %s; startup-config remains explicit (raw_dir=%s)",
         DEFAULT_CISCO_N9KV_KIND_NAME,
         raw_dir,
     )
@@ -4123,7 +4183,20 @@ class DoubleQuotedString(str):
     """YAML dumper hint for double-quoted scalar."""
 
 
-class ClabYamlDumper(yaml.SafeDumper):
+class _ClabCommandDumper(yaml.SafeDumper):
+    """Keep multiline shell commands readable without changing their values."""
+
+    def represent_scalar(self, tag, value, style=None):
+        if tag == "tag:yaml.org,2002:str" and "\n" in value:
+            style = "|"
+        return super().represent_scalar(tag, value, style)
+
+
+def dump_endpoint_topology(topology):
+    return yaml.dump(topology, Dumper=_ClabCommandDumper, sort_keys=False)
+
+
+class ClabYamlDumper(_ClabCommandDumper):
     """Custom YAML dumper for clab topology output."""
 
     def increase_indent(self, flow: bool = False, indentless: bool = False) -> Any:
@@ -5833,6 +5906,9 @@ def cmd_transform_config(args: argparse.Namespace) -> None:
     else:
         hosts_path = resolve_hosts_path(args.hosts, required=True)
     inventory_data = load_yaml(hosts_path)
+    if getattr(args, "_lab_target_hosts", None) is not None:
+        original = inventory_data["all"]["hosts"]
+        inventory_data["all"]["hosts"] = {h: original[h] for h in args._lab_target_hosts}
     parameter_spec, parameter_source_sha256 = load_lab_transform_parameters(
         getattr(args, "lab_parameters", None)
     )
@@ -5967,6 +6043,12 @@ def cmd_transform_config(args: argparse.Namespace) -> None:
             **({"credential_resolver": resolver} if resolver is not None else {}),
         )
         transformed_text = adapter_result.text
+        if hasattr(args, "_lab_l3vni"):
+            from .lab_reproduction import convert
+            transformed_text = convert(transformed_text, args._lab_l3vni[source_hostname])
+        if parameter_spec.get("management", {}).get("external"):
+            from .lab_management import nx_config
+            transformed_text = nx_config(transformed_text, transformed_inventory["all"]["hosts"][target_hostname]["ansible_host"], parameter_spec["management"])
         for warning in adapter_result.warnings:
             logger.warning(
                 "LAB TRANSFORM WARN host=%s id=%s message=%s",
@@ -6118,6 +6200,8 @@ def cmd_evidence_package_create(args: argparse.Namespace) -> None:
             ) from exc
         source = None
     else:
+        if getattr(args, "include_lab_groups", False):
+            raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: 所属情報には Project の固定入力が必要です。")
         if getattr(args, "include_dci_boundaries", False):
             raise EvidencePackageError("EVIDENCE_INVALID_SOURCE: DCI 境界には --project-dir と --latest-saved／--source-snapshot が必要です。")
         if args.target_hosts or args.target_hosts_match or args.at_or_before:
@@ -6290,6 +6374,11 @@ def cmd_evidence_package_verify(args: argparse.Namespace) -> None:
 
 def cmd_evidence_package_import(args: argparse.Namespace) -> None:
     """Safely import a verified portable evidence archive."""
+    reuse = getattr(args, "reuse_identical", False)
+    if reuse and (not args.bundle or args.keep_latest_packages != 0):
+        raise EvidencePackageError(
+            "EVIDENCE_INVALID_SOURCE: --reuse-identical requires --bundle and --keep-latest-packages 0"
+        )
     bundle = args.bundle
     checksum_file = args.checksum_file
     source_selection = "explicit"
@@ -6317,6 +6406,7 @@ def cmd_evidence_package_import(args: argparse.Namespace) -> None:
     result = import_evidence_package(
         bundle,
         output_dir=args.output_dir,
+        reuse_identical=reuse,
         checksum_file=checksum_file,
         acknowledge_sensitive_config=args.acknowledge_sensitive_config,
         imported_at=datetime.now().astimezone(),
@@ -6371,6 +6461,31 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
         target_hosts_match=getattr(args, "target_hosts_match", None),
     )
     scan_hostnames = {host["hostname"] for host in selected}
+    from .lab_delivery import check_execution, change_login, BOOTSTRAP, KIND
+    generated = getattr(args, "generated_lab_sha256", None)
+    rotate = getattr(args, "change_lab_login", False)
+    if rotate and not generated:
+        raise ClabApplyError("管理ユーザーの変更は生成計画の照合値が必要です。")
+    def check_generated(prepared=None):
+        if generated is None:
+            return None
+        if prepared is not None:
+            if {host["hostname"] for host, _, _ in prepared} != scan_hostnames:
+                raise ClabApplyError("投入対象が生成計画と一致しません。")
+            for host, lines, _ in prepared:
+                name = host["hostname"]
+                path = Path(args.input_dir) / f"{name}_run.txt"
+                if (host["ip"] != inventory_hosts[name]["ip"] or host["device_type"] != "nxos"
+                        or Path(host["config_path"]).absolute() != path.absolute()
+                        or lines != load_config_lines(str(path))):
+                    raise ClabApplyError("投入先または Config が生成計画と一致しません。")
+        return check_execution(args, inventory_hosts, scan_hostnames)
+    delivery = check_generated()
+    verify_only = delivery in ("startup", "legacy")
+    if generated:
+        args._check_generated = check_generated
+        if not args.credentials and not args.username and not args.password:
+            args.username, args.password = BOOTSTRAP[KIND]
     attempt_id = datetime.now().astimezone().strftime("apply-%Y%m%dT%H%M%S%z-%f")
     attempt_root = Path(getattr(args, "output_dir", "output/clab-apply-config")) / attempt_id
     attempt_root.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -6431,6 +6546,7 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
             state.get("runtime"),
             state.get("health"),
         )
+    check_generated()
     manifest_document: Dict[str, Any] | None = None
     config_paths: Dict[str, Path] = {}
     if args.lab_transform_manifest:
@@ -6598,7 +6714,7 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
                 if connection is not None:
                     connection.disconnect()
 
-    mutation_hosts = sorted(scan_hostnames - set(reused_hosts))
+    mutation_hosts = [] if verify_only else sorted(scan_hostnames - set(reused_hosts))
     warning_hosts = sorted(
         hostname for hostname, findings in risk_by_host.items()
         if hostname in mutation_hosts
@@ -6628,11 +6744,8 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
         and not os.environ.get("ALRED_USERNAME")
         and not os.environ.get("ALRED_PASSWORD")
     ):
-        args.username = "admin"
-        args.password = "admin"
-        logger.warning(
-            "Using cisco_n9kv bootstrap credential admin:admin; production credential fallback is disabled"
-        )
+        args.username, args.password = BOOTSTRAP[KIND]
+        logger.warning("Using cisco_n9kv bootstrap credential; production credential fallback is disabled")
     args.write_memory = False
     args._capture_command_results = True
     args._builtin_cli_error_allowlist = build_nxos_clab_cli_error_allowlist()
@@ -6643,6 +6756,7 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
             for hostname, credentials in post_credentials_by_hostname.items()
             if hostname in mutation_hosts
         }
+    check_generated()
     if mutation_hosts:
         args.target_hosts = ",".join(mutation_hosts)
         args.target_hosts_match = "exact"
@@ -6743,7 +6857,11 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
             )
         return matches[0]
 
-    for hostname in push_result["pushed_hosts"]:
+    check_generated()
+    verification_targets = sorted(scan_hostnames) if verify_only else push_result["pushed_hosts"]
+    if generated and set(verification_targets) != scan_hostnames:
+        raise ClabApplyError("投入・確認対象が生成計画と一致しません。実行結果を確認してください。")
+    for hostname in verification_targets:
         host = inventory_hosts[hostname]
         device = manifest_devices.get(hostname)
         try:
@@ -6858,14 +6976,35 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
                     ("\n".join(verification["diff"]) + "\n").encode("utf-8"),
                 )
         except Exception as exc:
-            logger.error("CLAB VERIFY FAILED host=%s error=%s", hostname, exc)
+            failure = type(exc).__name__ if generated else f"{type(exc).__name__}: {exc}"
+            logger.error("CLAB VERIFY FAILED host=%s error=%s", hostname, failure)
             verification_results[hostname] = {
                 "status": "UNKNOWN",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": failure,
             }
         finally:
             if connection is not None:
                 connection.disconnect()
+
+    if rotate and not reconnect_failures and all(
+        verification_results.get(name, {}).get("status") == "VERIFIED"
+        for name in scan_hostnames
+    ):
+        try:
+            login = change_login(sorted(scan_hostnames), inventory_hosts,
+                                 lambda h: post_apply_credentials(h["hostname"], h, None), check_generated)
+        except (ClabApplyError, EOFError, KeyboardInterrupt) as exc:
+            atomic_write_bytes(
+                attempt_root, attempt_root / "apply-result.yaml",
+                yaml.safe_dump(dict(attempt_id=attempt_id, status="INCOMPLETE", delivery=delivery,
+                                    generated_lab_sha256=generated, pushed_hosts=push_result["pushed_hosts"],
+                                    stage="change_login", topology_sha256=topology_hash)).encode("utf-8"),
+            )
+            if isinstance(exc, ClabApplyError):
+                raise
+            raise ClabApplyError("管理ユーザー設定を中断しました。機器ごとの状態を確認してください。") from None
+        bootstrap_results.update(login)
+        reconnect_failures.extend(h for h, status in login.items() if status != "RECONNECTED")
 
     with_diff = sorted(
         hostname for hostname, result in verification_results.items()
@@ -6923,6 +7062,7 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
     verification_failures = sorted(
         hostname for hostname, result in verification_results.items()
         if result.get("status") not in {"VERIFIED", "VERIFIED_WITH_DIFF"}
+        or (rotate and result.get("status") != "VERIFIED")
     )
     failed_saves = sorted(
         hostname for hostname, status in save_results.items()
@@ -6957,6 +7097,7 @@ def cmd_clab_apply_config(args: argparse.Namespace) -> None:
             if args.lab_transform_manifest else None
         ),
         "readiness": readiness,
+        **({"delivery": delivery, "generated_lab_sha256": generated} if generated else {}),
         "reused_verified_hosts": sorted(reused_hosts),
         "pushed_hosts": push_result["pushed_hosts"],
         "failed_hosts": overall_failures,
@@ -8483,6 +8624,8 @@ def cmd_push_config_dir(args: argparse.Namespace) -> Dict[str, Any]:
             f"Proceed with push to {len(prepared_targets)} reachable hosts? "
             "[yes/no]: "
         ).strip().lower()
+        if getattr(args, "_check_generated", None) and answer == "yes":
+            args._check_generated(prepared_targets)
         if answer != "yes":
             logger.info("Aborted by user input: %s", answer)
             return {
@@ -10044,20 +10187,24 @@ def cmd_generate_clab(args: argparse.Namespace) -> None:
         nodes=nodes,
         include_nodes=args.include_nodes,
     )
-    linux_csv_nodes = apply_linux_csv_overlay(topology_data, args.linux_csv, logger)
-    kind_cluster_csv_nodes = apply_kind_cluster_csv_overlay(topology_data, args.kind_cluster_csv, logger)
-    generate_kind_cluster_config_files(args.kind_cluster_csv, logger)
-    generate_kind_cluster_support_script(args.kind_cluster_csv or args.linux_csv, logger)
+    route_inputs = []
+    linux_csv_nodes = apply_linux_csv_overlay(topology_data, args.linux_csv, logger, route_inputs=route_inputs)
+    kind_cluster_csv_nodes = apply_kind_cluster_csv_overlay(topology_data, args.kind_cluster_csv, logger, route_inputs=route_inputs)
     generated_links = deepcopy(topology_data["topology"].get("links", []))
     generated_node_names = set(nodes.keys()) | linux_csv_nodes | kind_cluster_csv_nodes
     topology_data = apply_clab_merge_file(topology_data, args.clab_merge, logger, "clab-merge")
     topology_data = apply_clab_merge_file(topology_data, args.clab_lab_profile, logger, "clab-lab-profile")
+    # The management networks may have been supplied by the merge layers.
+    for is_kind, route_row in route_inputs:
+        static_routes(route_row, kind=is_kind, management=topology_data.get("mgmt"))
     topology_data["name"] = args.name
     site_label_count = apply_site_labels_to_topology_data(topology_data, sites)
     apply_n9kv_startup_delay(topology_data, getattr(args, "n9kv_startup_delay", None), logger)
     topology_data = apply_linux_kind_defaults(topology_data, logger)
     topology_data = apply_cisco_n9kv_kind_defaults(topology_data, get_raw_dir("raw"), logger)
     topology_data = finalize_clab_topology_data(topology_data, generated_links, generated_node_names, roles)
+    generate_kind_cluster_config_files(args.kind_cluster_csv, logger)
+    generate_kind_cluster_support_script(args.kind_cluster_csv or args.linux_csv, logger)
     write_text(args.output, render_clab_yaml_lines(topology_data, generated_node_names, roles))
 
     logger.info("Skipped %d links by min-confidence=%s", skipped_by_confidence, args.min_confidence)
@@ -16277,6 +16424,9 @@ def _direct_health_collect(
     for attribute in ("_ssh_bastion_session", "_ssh_bastion_record", "_collection_checkpoint", "_collection_ssh_options", "_runtime_credentials_only", "_resolved_runtime_config", "runtime_config", "_reservation_capability", "work_lease"):
         if hasattr(args, attribute):
             setattr(collect_args, attribute, getattr(args, attribute))
+    if getattr(args, "_cli_lab", False):
+        collect_args._lab_project_root = args._lab_project_root
+        collect_args._lab_runtime_binding_id = args._lab_runtime_binding_id
     started_at = now_in_timezone(workspace.timezone)
     args._health_collection_started_at = started_at
     collection_phase = f"{phase}_collect"
@@ -17417,6 +17567,8 @@ def cmd_health_check_phase(args: argparse.Namespace) -> int:
         workspace = open_operation_workspace(args.operations_root, args.change_id)
         _apply_health_followup_execution_context(args, workspace)
         from .collection_hook import capture, publish
+        from .project_capabilities import prepare_collection
+        prepare_collection(args, workspace)
         catalog = capture(args)
         result = execute(workspace, args)
         publish(catalog, workspace, "after")
@@ -17483,6 +17635,8 @@ def cmd_health_check_phase(args: argparse.Namespace) -> int:
     workspace = _snapshot_workspace(args)[0] if phase == "before" else open_operation_workspace(args.operations_root, args.change_id)
     if phase == "before":
         args.change_id = workspace.change_id
+    from .project_capabilities import prepare_collection
+    prepare_collection(args, workspace)
     from .ssh_bastion_cli import health_configured
     with health_configured(args, workspace):
         if phase == "rollback" and args.collect and (workspace.operation_root / "plan/desired_candidate.json").is_file():
@@ -17571,6 +17725,9 @@ def _execute_health_phase(args, phase, logging_time_range, catalog_context):
             args.change_id,
         )
         _publish_before_attempt(workspace, before_attempt)
+        if getattr(args, "_cli_lab", False) and args.collect:
+            from .project_capabilities import check_before
+            check_before(args, workspace, record=True, attempt=before_attempt["attempt_id"])
         if not (workspace.operation_root / CONTEXT_RELATIVE_PATH).exists():
             _write_health_execution_context(
                 args,
@@ -19791,6 +19948,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     evidence_source_group.add_argument("--latest-saved", action="store_true", help="Use fixed latest per-device Project catalog data")
     evidence_source_group.add_argument("--source-snapshot", help="Use a fixed EvidenceCatalogInput JSON")
+    p_evidence_create.add_argument("--include-lab-groups", action="store_true", help="Include selected Site, role, display priorities and Fabric IDs in a protected digital-twin Project package")
     p_evidence_create.add_argument("--include-dci-boundaries", action="store_true", help="Include verified unmanaged PE and closed-service references for fully selected Project DCI domains")
     p_evidence_create.add_argument("--project-dir", help="Project containing the shared collection catalog")
     p_evidence_create.add_argument("--target-hosts", nargs="+", help="Select catalog hostnames")
@@ -19940,6 +20098,10 @@ def build_parser() -> argparse.ArgumentParser:
             "Keep latest COUNT verified imports per profile and sensitivity; "
             "0 disables pruning (default: ALRED_EVIDENCE_IMPORT_KEEP_LATEST or 3)"
         ),
+    )
+    p_evidence_import.add_argument(
+        "--reuse-identical", action="store_true",
+        help="Reuse the same verified archive without updating the import or latest. Requires --bundle and --keep-latest-packages 0",
     )
     p_evidence_import.set_defaults(func=cmd_evidence_package_import)
 
@@ -20865,6 +21027,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_clab_apply_input = p_clab_apply.add_mutually_exclusive_group(required=True)
     p_clab_apply_input.add_argument("--lab-transform-manifest")
     p_clab_apply_input.add_argument("--input-dir")
+    p_clab_apply.add_argument("--generated-lab-sha256", help="Bind the generated Project inputs and verify startup nodes without pushing again")
+    p_clab_apply.add_argument("--change-lab-login", action="store_true", help="Prompt for a new lab login only after successful Config verification")
     p_clab_apply.add_argument("--file-suffix", default="")
     p_clab_apply.add_argument("--file-hostname-include", action="store_true")
     p_clab_apply_errors = p_clab_apply.add_mutually_exclusive_group()
@@ -21141,8 +21305,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not add role-based group to topology.nodes",
     )
     p_gen.set_defaults(group_by_role=True)
-    p_gen.add_argument("--linux-csv", help="CSV file for linux server nodes/links overlay")
-    p_gen.add_argument("--kind-cluster-csv", help="CSV file for kind cluster/ext-container nodes/links overlay")
+    p_gen.add_argument("--linux-csv", help="CSV file for linux server nodes/links overlay (optional SET_DEFAULT_ROUTE=true/false, omitted keeps management route, ROUTES4/ROUTES6: space-separated CIDRs)")
+    p_gen.add_argument("--kind-cluster-csv", help="CSV for kind cluster/ext-container nodes and links (Containerlab 0.81+, ROUTES4/ROUTES6: space-separated CIDRs)")
     p_gen.add_argument("--clab-merge", help="YAML file to deep-merge into generated topology")
     p_gen.add_argument("--clab-lab-profile", help="YAML file for lab/server settings to merge after --clab-merge")
     p_gen.add_argument(
@@ -21827,12 +21991,14 @@ def main() -> None:
     # Its raw Config and command files must be private from creation.
     if args.command == "health-check" and getattr(args, "collect", False):
         os.umask(0o077)
-    apply_password_prompt_options(args)
     from .collection_catalog import CatalogError
     from .project import ProjectError
     from .ssh_bastion import BastionError
     from .desired_state import DesiredError
     try:
+        from .project_capabilities import require_cli_access
+        require_cli_access(args)
+        apply_password_prompt_options(args)
         if hasattr(args, "runtime_config") and args.command != "webui":
             args._resolved_runtime_config = load_runtime_config(args.runtime_config)
         result = args.func(args)

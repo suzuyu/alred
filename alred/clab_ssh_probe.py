@@ -44,7 +44,8 @@ class SSHProbeRunner:
         return dict(total_bytes=unit*total,available_bytes=unit*available,
                     inode_available_percent=100*free_inodes/inodes if inodes else None,uid=int(identity['stdout'].strip()))
 
-    def _execute(self, expected, *, input_stream=None, input_size=None, keep_output=True, capture_stderr=False):
+    def _execute(self, expected, *, input_stream=None, input_size=None, keep_output=True, capture_stderr=False,
+                 timeout=None):
         if input_stream is not None and (type(input_size) is not int or input_size < 0):
             raise ProbeError("固定した入力サイズが必要です。")
         self.check()
@@ -53,10 +54,10 @@ class SSHProbeRunner:
         channel = None
         output, errors, total = bytearray(), bytearray(), 0
         pending, sent, closed_input = b"", 0, input_stream is None
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         try:
             channel = transport.open_session(timeout=self.timeout)
-            channel.settimeout(max(0.001, deadline - time.monotonic()))
+            channel.settimeout(max(0.001, min(self.timeout, deadline - time.monotonic())))
             (self.before_command or self.check)()
             command = shlex.join(('env', '-i', 'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                                   'LANG=C.UTF-8', 'LC_ALL=C.UTF-8', *expected))

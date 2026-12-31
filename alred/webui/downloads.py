@@ -57,6 +57,8 @@ def resolve(jobs, token, ident, artifact_id=None):
             from .artifact_sources import path_for
             source = FileSource(path_for(root, item), item['sha256'], item['size'])
             filename = relative.name
+            if payload.get('kind')=='lab-transfer' and filename=='lab-transfer.json' and b'"external_cli"' in checked_bytes(source.path,item['sha256'],4 * 1024**2):
+                raise WebUIError('WEBUI_JOB_RESULT','旧転送記録は履歴の概要から確認してください。',409)
     policy = policy_read(jobs.store.state)
     maximum = policy['max_artifact_bytes' if artifact_id is not None else 'max_archive_bytes']
     if maximum and source.size > maximum:

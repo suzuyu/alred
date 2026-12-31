@@ -25,7 +25,7 @@ RUN yum install -y \
     && yum clean all \
     && rm -rf /var/cache/yum
 
-# OpenSSL advisory 2026-12-22. Only the second patch's CHANGES.md
+# OpenSSL advisories 2026-12-22 and 2026-12-29. Only the second patch's CHANGES.md
 # entry targets a newer tree. Apply its complete source and test changes.
 ARG OPENSSL_VERSION=3.5.10
 ARG OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
@@ -40,7 +40,19 @@ RUN curl -fsSLO "https://github.com/openssl/openssl/releases/download/openssl-${
     && echo "507437f7344d6bcf6b4255c9e8d16f4799b0e75f205561f2881d042990d016ae  dtls.patch" | sha256sum -c - \
     && sed -n '/^diff --git a\/ssl\/ssl_local.h /,$p' dtls.patch > dtls-code.patch \
     && patch -p1 --fuzz=0 --batch --forward < dtls-code.patch \
-    && sed -i 's/^BUILD_METADATA=$/BUILD_METADATA=alred.20261222/' VERSION.dat \
+    && curl -fsSL https://github.com/openssl/openssl/commit/03ac1828829ae7f5cc5a382cf91856ec474dd3b0.patch -o handshake.patch \
+    && echo "67fbbfa565cb4f00162f4892b61312c65af168c62efbf8cf4dbe3c5304c057a9  handshake.patch" | sha256sum -c - \
+    && patch -p1 --fuzz=0 --batch --forward < handshake.patch \
+    && curl -fsSL https://github.com/openssl/openssl/commit/1de0360563458bbcef1f0411bef00824f04601e1.patch -o rsa.patch \
+    && echo "2e334e3f4d2ec7c7d96ada0a9540a41048409e9c24db55db6975313dd8ad64e9  rsa.patch" | sha256sum -c - \
+    && patch -p1 --fuzz=0 --batch --forward < rsa.patch \
+    && curl -fsSL https://github.com/openssl/openssl/commit/9174ab1d126ac2b10b38c9ca825fa7330f4250f1.patch -o ccm-params.patch \
+    && echo "a5a735bae0b31036c0913b0375b7724695c62a234bd9ab762d8a6bac9e372e28  ccm-params.patch" | sha256sum -c - \
+    && patch -p1 --fuzz=0 --batch --forward < ccm-params.patch \
+    && curl -fsSL https://github.com/openssl/openssl/commit/f89bf3e87a0927178b054f1de40df9b84c83b2f2.patch -o ccm-update.patch \
+    && echo "ce39035f8708c740eccff97f7798ecb285037f14cc890ed719d4977a96841da1  ccm-update.patch" | sha256sum -c - \
+    && patch -p1 --fuzz=0 --batch --forward < ccm-update.patch \
+    && sed -i 's/^BUILD_METADATA=$/BUILD_METADATA=alred.20261229/' VERSION.dat \
     && ./Configure \
         --prefix="${OPENSSL_PREFIX}" \
         --openssldir="${OPENSSL_PREFIX}" \
@@ -108,7 +120,7 @@ RUN curl -fsSLO "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PY
         LDFLAGS="-L/opt/libffi/lib -Wl,-rpath,/opt/libffi/lib -L/opt/expat/lib -Wl,-rpath,/opt/expat/lib -L${OPENSSL_PREFIX}/lib64 -L${OPENSSL_PREFIX}/lib -Wl,-rpath,${PYTHON_PREFIX}/lib" \
     && make -j"$(nproc)" \
     && make install \
-    && "${PYTHON_BIN}" -c "import pyexpat, sqlite3, ssl, sys; assert pyexpat.EXPAT_VERSION == 'expat_${EXPAT_VERSION}'; assert ssl.OPENSSL_VERSION.split()[1] == '${OPENSSL_VERSION}+alred.20261222'; assert sys.version.split()[0] == '${PYTHON_VERSION}'; assert sqlite3.sqlite_version == '3.54.1'" \
+    && "${PYTHON_BIN}" -c "import pyexpat, sqlite3, ssl, sys; assert pyexpat.EXPAT_VERSION == 'expat_${EXPAT_VERSION}'; assert ssl.OPENSSL_VERSION.split()[1] == '${OPENSSL_VERSION}+alred.20261229'; assert sys.version.split()[0] == '${PYTHON_VERSION}'; assert sqlite3.sqlite_version == '3.54.1'" \
     && "${PYTHON_BIN}" -c "import ctypes, _ctypes; f = ctypes.CDLL(_ctypes.__file__).ffi_get_version; f.restype = ctypes.c_char_p; assert f() == b'3.8.3'" \
     && cd /work \
     && rm -rf "Python-${PYTHON_VERSION}" "Python-${PYTHON_VERSION}.tgz"

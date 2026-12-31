@@ -1,5 +1,6 @@
 """CLI adapter for the offline Project service."""
 
+import argparse
 import json
 import os
 from contextlib import redirect_stdout
@@ -8,6 +9,7 @@ import sys
 
 from .project import Project, ProjectError, MAX_INPUT, load_text
 from .portable_evidence import EvidencePackageError
+from .collection_catalog import CatalogError
 from .lab_transform import LabTransformError
 from .schema import DocumentValidationError, UnsupportedSchemaError
 
@@ -16,10 +18,32 @@ LAB_OPTIONS = ('lab_id', 'evidence_import', 'lab_parameters', 'clab_lab_profile'
                'containerlab_server', 'ssh_bastion_route')
 
 
+def composition_plan(project, args, actor, *, preview=False):
+    from .lab_composition_plan import prepare
+    if not preview and (
+        args.project_command != "plan" or not args.lab_composition or not args.accept_composition
+        or not args.lab_id or args.containerlab_server != "local" or args.ssh_bastion_route != "direct"
+        or any((args.generation_id, args.hosts, args.input_format, args.inventory_mode, args.roles,
+                args.sites, args.device_groups, args.dci, args.from_reference, args.confirmation))
+    ):
+        raise ProjectError("PROJECT_INPUT_INVALID", "構成計画には確認済みの定義と確認値、Lab ID、local／direct を指定してください。")
+    with redirect_stdout(sys.stderr):
+        return prepare(
+            project, args.lab_id, read_input(args.input if preview else args.lab_composition),
+            actor=actor, directory=args.evidence_import, acknowledged=args.acknowledge_sensitive_config,
+            lab_parameters=args.lab_parameters, clab_lab_profile=args.clab_lab_profile,
+            fabric_definition=args.fabrics, design=load_text(read_input(args.lab_design)) if args.lab_design else None,
+            template_origin=load_text(read_input(args.lab_template_origin)) if args.lab_template_origin else None,
+            accept=None if preview else args.accept_composition,
+        )
+
+
 def lab_plan(project, args, actor):
+    if args.lab_composition or args.accept_composition:
+        return composition_plan(project, args, actor)
     if args.generation_id:
         if (not args.lab_id or args.containerlab_server != 'local' or args.ssh_bastion_route != 'direct'
-                or any((args.evidence_import, args.lab_parameters, args.clab_lab_profile, args.fabrics,
+                or any((args.lab_design, args.evidence_import, args.lab_parameters, args.clab_lab_profile, args.fabrics,
                         args.hosts, args.input_format, args.inventory_mode, args.roles, args.sites, args.device_groups, args.dci,
                         args.from_reference, args.confirmation, args.acknowledge_sensitive_config, args.lab_template_origin))):
             raise ProjectError('PROJECT_INPUT_INVALID', '固定世代の計画は --lab-id、--generation-id、--containerlab-server local、--ssh-bastion-route direct のみで指定してください。')
@@ -32,33 +56,14 @@ def lab_plan(project, args, actor):
             or any((args.hosts, args.input_format, args.inventory_mode, args.roles, args.sites, args.device_groups, args.dci,
                     args.from_reference, args.confirmation))):
         raise ProjectError('PROJECT_INPUT_INVALID', 'Lab 計画には --lab-id、--evidence-import、--lab-parameters、--clab-lab-profile、--fabrics、--containerlab-server local、--ssh-bastion-route direct を指定し、通常台帳の入力とは分けてください。')
-    from .lab_project_sources import freeze_source
-    from .lab_project_generation import render_configs, render_topology
-    from .lab_project_diff import read_generation
-    from .lab_project_sources import verify_source
-    import csv
-    baseline = project.inspect()
-    previous = baseline.get('lab')
-    mapping = []
-    if previous:
-        if previous['lab_id'] != args.lab_id:
-            raise ProjectError('PROJECT_LAB_GENERATION', '公開済み Lab ID と一致させてください。')
-        read_generation(project, args.lab_id, previous['generation_id'])
-        root, _ = verify_source(project, args.lab_id, previous['generation_id'])
-        with (root / 'generated/node-map.csv').open(newline='') as stream:
-            mapping = list(csv.DictReader(stream))
-    record = freeze_source(project, args.lab_id, args.evidence_import,
-                           lab_parameters=args.lab_parameters, clab_lab_profile=args.clab_lab_profile,
-                           fabric_definition=args.fabrics, acknowledge_sensitive_config=args.acknowledge_sensitive_config,
-                           actor=actor, template_origin=load_text(read_input(args.lab_template_origin)) if args.lab_template_origin else None)
-    ident = record['generation_id']
-    # CLI process only: keep Project stdout machine-readable JSON while the
-    # existing handlers retain their file logs and progress on stderr.
+    from .virtual_lab import generate
     with redirect_stdout(sys.stderr):
-        render_configs(project, args.lab_id, ident, previous_mapping=mapping)
-        render_topology(project, args.lab_id, ident)
-    return project.plan_lab(args.lab_id, ident, server_id=args.containerlab_server,
-                            route_id=args.ssh_bastion_route, actor=actor, expected_base=baseline['current'])
+        return generate(project, args.lab_id, args.evidence_import, actor=actor,
+                        lab_parameters=args.lab_parameters, clab_lab_profile=args.clab_lab_profile,
+                        fabric_definition=args.fabrics, acknowledge_sensitive_config=args.acknowledge_sensitive_config,
+                        server_id=args.containerlab_server, route_id=args.ssh_bastion_route,
+                        design=load_text(read_input(args.lab_design)) if args.lab_design else None,
+                        template_origin=load_text(read_input(args.lab_template_origin)) if args.lab_template_origin else None)
 
 
 def read_input(path):
@@ -73,20 +78,85 @@ def read_input(path):
 def run(args):
     try:
         actor = f"cli:uid:{os.getuid()}" if hasattr(os, "getuid") else "cli:local"
-        if args.project_command == "init":
+        if args.project_command == "lab-estimate":
+            from .lab_sizing import estimate
+            result = estimate(load_text(sys.stdin.read(MAX_INPUT + 1) if args.lab_design == "-" else read_input(args.lab_design)))
+        elif args.project_command == "init":
             root = Path(args.directory)
             if not root.exists():
                 root.mkdir(mode=0o700)  # Parent must already exist; never guess a base.
-            result = Project(root).init(args.name, args.environment, actor=actor, backend=args.backend)
+            result = Project(root).init(args.name, args.environment, actor=actor, backend=args.backend,
+                                        reference_only=args.reference_only)
         else:
             project = Project(args.project_dir)
             if args.project_command == "inspect":
                 result = project.inspect()
                 result.pop("plan", None)
+            elif args.project_command == "lab-composition":
+                from . import lab_composition
+                from . import lab_composition_transfer as transfer
+                if args.composition_action == "export":
+                    draft=lab_composition.show(project,args.lab_id,args.draft_id)
+                    result=transfer.write_archive(transfer.export(draft,disclose=args.confirm_disclosure,revision=args.expected_revision),args.output)
+                elif args.composition_action == "import":
+                    result=transfer.restore(project,args.lab_id,transfer.read(args.archive,transfer.LIMIT),transfer.read(args.checksum_file,128),
+                        directory=args.evidence_import,actor=actor,acknowledged=args.acknowledge_sensitive_config)
+                elif args.composition_action == "show":
+                    result = lab_composition.show(project, args.lab_id, args.draft_id)
+                elif args.composition_action == "check":
+                    result = composition_plan(project, args, actor, preview=True)
+                else:
+                    result = lab_composition.save(
+                        project, args.lab_id, read_input(args.input), actor=actor,
+                        directory=args.evidence_import, acknowledged=args.acknowledge_sensitive_config,
+                        draft_id=args.draft_id, expected_revision=args.expected_revision,
+                    )
+            elif args.project_command == "lab-material-diff":
+                from .lab_material_diff import compare
+                result=compare(project,args.base,other=Project(args.other_lab_dir) if args.other_lab_dir else None,
+                    candidate=args.candidate,archive=args.archive,sha256=args.sha256,
+                    source=Project(args.source_project_dir) if args.source_project_dir else None,material_id=args.material_id)
+            elif args.project_command == "lab-policy":
+                from .lab_policy import policy
+                result=policy(project,actor=actor,base=args.base,revision=args.revision,purpose=args.purpose,
+                              pinned=args.pinned,observed_from=args.observed_from,observed_until=args.observed_until)
+            elif args.project_command == "source-files":
+                from .source_files import read_files, review
+                result = review(project, read_files(args.input), actor=actor,
+                    inventory=load_text(read_input(args.mapping)) if args.mapping else None,
+                    acquired_at=args.acquired_at,include_from=args.include_from,
+                    accept=args.accept,confirm_source=args.confirm_source)
+            elif args.project_command in {"source-add", "source-list", "source-use"}:
+                from . import source_material
+                if args.project_command == "source-list":
+                    result = {"items": source_material.history(project)}
+                elif args.project_command == "source-add":
+                    result = source_material.add(project, args.archive, args.checksum_file,
+                        actor=actor, confirm_source=args.confirm_source)
+                else:
+                    result = source_material.use(project, Project(args.source_project_dir),
+                        args.material_id, confirm_disclosure=args.confirm_disclosure)
+            elif args.project_command == 'lab-compare':
+                from .lab_comparison import compare
+                result = compare(project, args.inspection_id)
+                if args.probe_plan is not None:
+                    from .lab_communication import preview
+                    result = preview(result,load_text(args.probe_plan,max_bytes=4096))
+                if args.report_format:
+                    from .lab_report import render
+                    result = render(result, args.report_format)
+            elif args.project_command == 'lab-history':
+                from .virtual_lab import history
+                result = history(project, offset=args.offset, limit=args.limit)
+            elif args.project_command == 'lab-clone':
+                from .virtual_lab import clone
+                with redirect_stdout(sys.stderr):
+                    plan = clone(Project(args.source_project_dir), project, args.source_lab_id,
+                                 args.generation_id, args.lab_id, args.management_subnet, actor=actor, target_hosts=args.target_hosts, target_hosts_match=args.target_hosts_match)
+                result = {k: plan[k] for k in ('id', 'project_id', 'base', 'lab', 'rows', 'warnings')}
             elif args.project_command == 'cable-plan':
                 from .cable_plan_drafts import read, save
                 from .cable_plan import read as read_csv
-                from .collection_catalog import CatalogError
                 path = Path(args.source_report).absolute()
                 if path.is_symlink() or path.resolve() != path or not path.is_file() or path.stat().st_size > 64 * 1024**2:
                     raise ProjectError('CABLE_PLAN_INVALID', '観測帳票は実 path の 64 MiB 以下の通常 JSON file を指定してください。')
@@ -110,13 +180,13 @@ def run(args):
             elif args.project_command == "changes":
                 result = project.reference_changes(args.source)
             elif args.project_command == 'diff':
-                from .lab_project_diff import compare
+                from .virtual_lab import detail
                 planned = project.saved_plan(args.plan_id)
                 lab = planned.get('lab')
                 if not lab:
                     raise ProjectError('PROJECT_LAB_GENERATION_REQUIRED', '固定済み Lab 計画の plan ID を指定してください。')
-                prior = project.saved_plan(planned['base']).get('lab') if planned['base'] else None
-                result = compare(project, lab['lab_id'], prior['generation_id'] if prior else None, lab['generation_id'])
+                saved = detail(project, planned)
+                result = dict(saved['diff'], build=saved['build'], source_management=saved['source_management'], package_sha256=saved['package_sha256'])
                 result.update(plan_id=planned['id'], base_inventory_revision=planned['base'], inventory_changes=planned['changes'])
             elif args.project_command == 'lab-bundle':
                 from .lab_project_bundle import create_bundle
@@ -207,7 +277,8 @@ def run(args):
                     args.confirmation,
                     *(getattr(args, name) for name in LAB_OPTIONS),
                     args.generation_id,
-                    args.lab_template_origin,
+                    args.lab_design, args.lab_template_origin,
+                    args.lab_composition, args.accept_composition,
                     True if args.acknowledge_sensitive_config else None,
                 ]
                 if args.plan_id:
@@ -218,7 +289,7 @@ def run(args):
                         )
                     result = project.publish(args.plan_id, actor)
                 else:
-                    if args.generation_id or args.lab_template_origin or any(getattr(args, name) for name in LAB_OPTIONS) or args.acknowledge_sensitive_config:
+                    if args.lab_composition or args.accept_composition or args.generation_id or args.lab_design or args.lab_template_origin or any(getattr(args, name) for name in LAB_OPTIONS) or args.acknowledge_sensitive_config:
                         plan = lab_plan(project, args, actor)
                     elif args.from_reference:
                         if (
@@ -294,7 +365,7 @@ def run(args):
                         result = project.publish(plan["id"], actor)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except ProjectError as exc:
+    except (ProjectError, CatalogError) as exc:
         print(f"{exc.code}: {exc}", file=sys.stderr)
         return 2
     except (EvidencePackageError, LabTransformError, DocumentValidationError, UnsupportedSchemaError) as exc:
@@ -330,8 +401,48 @@ def add_parser(subparsers):
     init.add_argument("--directory", required=True)
     init.add_argument("--name", required=True)
     init.add_argument("--environment", required=True)
-    init.add_argument("--backend", choices=["containerlab"], help="Initialize an isolated lab backend; omit for a regular Project")
+    purpose = init.add_mutually_exclusive_group()
+    purpose.add_argument("--backend", choices=["containerlab"], help="Initialize an isolated lab backend; omit for a regular Project")
+    purpose.add_argument("--reference-only", action="store_true", help="Store source material only. No device access or inventory publication.")
     init.set_defaults(func=run)
+    for action, help_text in (
+        ("lab-material-diff", "Compare fixed evidence with an adopted generation offline"),
+        ("lab-policy", "Review or change adopted lab purpose and generation pin"),
+        ("source-files", "Review or register offline NX-OS files in a reference Project"),
+        ("source-add", "Verify and register a sanitized package in a reference Project"),
+        ("source-list", "List material generations in a reference Project"),
+        ("source-use", "Import a fixed reference generation into an independent lab Project"),
+    ):
+        sub = commands.add_parser(action, help=help_text)
+        sub.add_argument("--project-dir", required=True)
+        if action == "lab-material-diff":
+            sub.add_argument("--base",required=True)
+            for option in ("other-lab-dir","candidate","archive","sha256","source-project-dir","material-id"):
+                sub.add_argument("--"+option)
+        elif action == "lab-policy":
+            from .lab_policy import PURPOSES
+            sub.add_argument("--base")
+            sub.add_argument("--revision",type=int)
+            sub.add_argument("--purpose",choices=PURPOSES)
+            sub.add_argument("--observed-from")
+            sub.add_argument("--observed-until")
+            sub.add_argument("--pinned",action=argparse.BooleanOptionalAction)
+        elif action == "source-files":
+            sub.add_argument("--input", action="append", required=True)
+            sub.add_argument("--mapping", help="Optional hostname mapping YAML")
+            sub.add_argument("--acquired-at", help="Operator-supplied observation timestamp including time zone")
+            sub.add_argument("--include-from", help="Explicit generation for omitted hosts")
+            sub.add_argument("--accept", help="SHA-256 of the reviewed selection")
+            sub.add_argument("--confirm-source", action="store_true")
+        elif action == "source-add":
+            sub.add_argument("--archive", required=True)
+            sub.add_argument("--checksum-file", required=True)
+            sub.add_argument("--confirm-source", action="store_true", required=True)
+        elif action == "source-use":
+            sub.add_argument("--source-project-dir", required=True)
+            sub.add_argument("--material-id", required=True)
+            sub.add_argument("--confirm-disclosure", action="store_true", required=True)
+        sub.set_defaults(func=run)
     inspect = commands.add_parser(
         "inspect", help="Show current inventory and pending publication"
     )
@@ -356,6 +467,32 @@ def add_parser(subparsers):
     diff.add_argument('--project-dir', required=True)
     diff.add_argument('--plan-id', required=True)
     diff.set_defaults(func=run)
+    comparison = commands.add_parser('lab-compare', help='Compare one fixed Lab inspection with the published generation offline')
+    comparison.add_argument('--project-dir', required=True)
+    comparison.add_argument('--inspection-id', required=True, help='SHA-256 from a completed Lab inspection')
+    extra = comparison.add_mutually_exclusive_group()
+    extra.add_argument('--probe-plan', help='Preview a bounded Lab probe from a JSON path selection without transmission')
+    extra.add_argument('--report-format', choices=('html','csv'), help='Return sanitized report content and SHA-256 for this inspection')
+    comparison.set_defaults(func=run)
+    history = commands.add_parser('lab-history', help='List saved Lab plans and publication history without contacting devices')
+    history.add_argument('--project-dir', required=True)
+    history.add_argument('--limit', type=int, default=50, help='Plans per page (1-100)')
+    history.add_argument('--offset', type=int, default=0)
+    history.set_defaults(func=run)
+    clone = commands.add_parser('lab-clone', help='Rebuild a sanitized Lab generation as a candidate in an empty Lab Project')
+    clone.add_argument('--project-dir', required=True, help='Destination Project')
+    clone.add_argument('--source-project-dir', required=True)
+    clone.add_argument('--source-lab-id', required=True)
+    clone.add_argument('--generation-id', required=True, help='Fixed source generation')
+    clone.add_argument('--lab-id', required=True, help='New Lab ID')
+    clone.add_argument('--management-subnet', required=True, help='New, non-overlapping management IPv4 subnet')
+    clone.add_argument('--target-hosts', nargs='+', help='Subset of network devices in the source generation')
+    clone.add_argument("--target-hosts-match", choices=["exact", "contains"], default=None,
+                       help="Match names in the source generation (default: exact)")
+    clone.set_defaults(func=run)
+    estimate = commands.add_parser('lab-estimate', help='Estimate offline CPU, memory and disk requirements')
+    estimate.add_argument('--lab-design', required=True, help='Planning JSON or YAML file (or - for stdin) with count or hosts, optional resources and Lite preset (minimum or recommended)')
+    estimate.set_defaults(func=run)
     bundle = commands.add_parser('lab-bundle', help='Package a fixed Lab generation and relative startup configs; never deploy')
     bundle.add_argument('--project-dir', required=True)
     bundle.add_argument('--lab-id', required=True)
@@ -363,6 +500,33 @@ def add_parser(subparsers):
     bundle.add_argument('--output', required=True, help='New tar.gz archive; never overwrite')
     bundle.add_argument('--execution-directory', help='Absolute POSIX directory on execution server; required to bind kind hostPath, does not deploy')
     bundle.set_defaults(func=run)
+    composition = commands.add_parser("lab-composition", help="Edit an offline Lab composition draft")
+    actions = composition.add_subparsers(dest="composition_action", required=True)
+    for action in ("save", "show", "check","export","import"):
+        cmd = actions.add_parser(action)
+        cmd.add_argument("--project-dir", required=True)
+        cmd.add_argument("--lab-id", required=True)
+        if action in ("save","show","export"):
+            cmd.add_argument("--draft-id", required=action != "save")
+        if action=="export":
+            cmd.add_argument("--expected-revision",type=int,required=True)
+            cmd.add_argument("--output",required=True)
+            cmd.add_argument("--confirm-disclosure",action="store_true",required=True)
+        elif action=="import":
+            cmd.add_argument("--archive",required=True)
+            cmd.add_argument("--checksum-file",required=True)
+            cmd.add_argument("--evidence-import",required=True)
+            cmd.add_argument("--acknowledge-sensitive-config",action="store_true")
+        elif action != "show":
+            cmd.add_argument("--input", required=True)
+            cmd.add_argument("--evidence-import", help="Verified digital-twin import for a new lab")
+            cmd.add_argument("--acknowledge-sensitive-config", action="store_true")
+            if action == "save":
+                cmd.add_argument("--expected-revision", type=int)
+            else:
+                for name in ("lab-parameters", "clab-lab-profile", "fabrics", "lab-design", "lab-template-origin"):
+                    cmd.add_argument("--" + name)
+        cmd.set_defaults(func=run)
     endpoints = commands.add_parser('lab-endpoints', help='Inspect Lab attachment candidates or create a new offline generation; never deploy')
     endpoints.add_argument('--diagram-hosts', help='Comma-separated fixed host names to draw (1-500)')
     endpoints.add_argument('--diagram-neighbors', action='store_true', help='Include direct neighbors of the selected hosts, one hop only')
@@ -419,7 +583,13 @@ def add_parser(subparsers):
         p.add_argument("--confirmation", help="Hash returned by project changes")
         p.add_argument("--input-format", choices=["hosts-txt", "hosts-yaml"])
         p.add_argument("--inventory-mode", choices=["merge", "replace"])
+        p.add_argument('--lab-design', help='Optional JSON or YAML file with hosts, QEMU allocations, resources and Lite preset (minimum or recommended)')
         p.add_argument('--lab-template-origin', help='Optional fixed template origin JSON exported with the parameter snapshot')
+        if name == "plan":
+            p.add_argument("--lab-composition", help="LabComposition YAML validated by project lab-composition check")
+            p.add_argument("--accept-composition", help="Confirmation hash from project lab-composition check")
+        else:
+            p.set_defaults(lab_composition=None, accept_composition=None)
         p.add_argument('--generation-id', help='Plan an existing immutable Lab generation instead of importing Evidence')
         p.add_argument('--lab-id', help='Explicit Lab ID for an isolated Containerlab Project')
         p.add_argument('--evidence-import', help='Verified imported digital-twin directory; no device connection')

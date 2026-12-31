@@ -1,6 +1,7 @@
 """Authorized latest-state SSE snapshots; device execution stays in the worker."""
 
 import asyncio
+import sqlite3
 import time
 
 from starlette.concurrency import run_in_threadpool
@@ -30,6 +31,11 @@ async def stream(jobs, token, ident, cursor, user, limits, disconnected):
                 return
             try:
                 value, revision = await run_in_threadpool(read, jobs, token, ident)
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):
+                    raise
+                yield frame("stream-error",dict(code="WEBUI_STORAGE_UNAVAILABLE",message="管理データの混雑が解消するまで状態の再取得を待ちます。操作は再送しません。"))
+                return
             except WebUIError as exc:
                 yield frame("stream-error", dict(code=exc.code, message=str(exc)))
                 return

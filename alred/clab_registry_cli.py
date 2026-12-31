@@ -14,7 +14,9 @@ from .webui.config import WebUIError
 
 def run(args):
     try:
-        with transaction(args.store) as db:
+        from .clab_sharing import changing
+        from contextlib import ExitStack
+        with ExitStack() as locks, transaction(args.store) as db:
             common.initialize(db)
             if args.server_config:
                 if args.id is None or args.revision is None:
@@ -23,12 +25,14 @@ def run(args):
                 text = read_input(args.server_config)
                 if inspect_capacity(Path(args.store).absolute().parent, len(text.encode()) * 4 + 65536)["status"] not in {"ok", "warning"}:
                     raise common.ServerError("登録情報の保存容量を確保できません。", "CLAB_SERVER_CAPACITY")
+                if args.revision:
+                    locks.enter_context(changing(args.store, args.id))
                 common.save(db, args.id, load_text(text), expected_revision=args.revision,
                             actor='cli', at=datetime.now(timezone.utc).isoformat())
             elif args.revision is not None:
                 raise common.ServerError('--revision は --server-config と合わせて指定してください。')
             identifiers = [args.id] if args.id else [row[0] for row in db.execute('SELECT id FROM clab_servers ORDER BY id')]
-            result = dict(items=[common.view(db, ident) for ident in identifiers])
+            result = dict(items=[common.view(db, ident, include_cpu=True) for ident in identifiers])
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (common.ServerError, ProjectError, WebUIError) as exc:

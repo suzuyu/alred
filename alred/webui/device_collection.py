@@ -158,6 +158,9 @@ class DeviceCollection(OfflineAnalysis):
             fixed['roles_definition'] = published['plan']['definitions']['roles']
             from ..lab_access import require_project_device_access
             lab=require_project_device_access(service,hosts=fixed['rows'],ssh_port=body.ssh_port,route=body.bastion,probe=False)
+            expected_binding = getattr(body,'lab_binding_id',None)
+            if expected_binding and (not lab or lab['id']!=expected_binding or body.purpose!='inspection'):
+                invalid('ラボ点検の対象が変わりました。ラボ一覧からやり直してください。',409)
             if lab: fixed['lab_runtime']=lab
             from ..fabric_collection import partition
             groups = partition(fixed['rows'], published['fabrics'])

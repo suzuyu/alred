@@ -107,7 +107,7 @@ def validate(document):
             if (
                 not name(ident)
                 or not required <= set(p)
-                or set(p) - required - {"username", "credential_ref", "allowed_users"}
+                or set(p) - required - {"username", "credential_ref", "allowed_users", "server_via"}
             ):
                 raise ValueError()
             host = p["host"]
@@ -146,6 +146,14 @@ def validate(document):
                 or not set(p["purposes"]) <= {"bastion", "server"}
             ):
                 raise ValueError()
+            if "server_via" in p:
+                via = p["server_via"]
+                if not name(via) or via not in routes or p["purposes"] != ["server"]:
+                    fail("実行サーバー専用の接続先と登録済みの踏み台経路を指定してください。")
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    fail("踏み台経由の実行サーバーには IP アドレスを指定してください。")
             relative(p["host_key_ref"])
         for ident, r in routes.items():
             required = {
@@ -184,7 +192,8 @@ def validate(document):
             ):
                 raise ValueError()
             destinations = r["allowed_destinations"]
-            if not isinstance(destinations, list) or not 1 <= len(destinations) <= 1000:
+            if (not isinstance(destinations, list) or len(destinations) > 1000
+                    or not destinations and profiles[r["hops"][0]]["purposes"] != ["server"]):
                 raise ValueError()
             for d in destinations:
                 if set(d) != {"cidr", "ports"} or not isinstance(d["cidr"], str):
@@ -199,6 +208,14 @@ def validate(document):
                     )
                 ):
                     raise ValueError()
+        for p in profiles.values():
+            if "server_via" in p:
+                via = routes[p["server_via"]]
+                gateway = profiles[via["hops"][0]]
+                if ("bastion" not in gateway["purposes"]
+                        or "stored-key" not in gateway["allowed_auth_methods"]
+                        or not destination_allowed(via, ipaddress.ip_address(p["host"]), p["port"])):
+                    fail("登録済み鍵を使用し、実行サーバーの IP とポートを許可した踏み台経路を選択してください。")
     except BastionError:
         raise
     except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
@@ -209,7 +226,7 @@ def validate(document):
     return document
 
 
-def read_regular(path, *, private=False, maximum=1024**2):
+def read_regular(path, *, private=False, maximum=1024**2, missing_ok=False):
     path = Path(path).absolute()
     if any(p.is_symlink() for p in (path, *path.parents)):
         fail("SSH 設定・鍵の path に symlink は使用できません。")
@@ -235,7 +252,9 @@ def read_regular(path, *, private=False, maximum=1024**2):
         if len(raw) > maximum:
             fail("SSH 設定・鍵のサイズ上限を超えています。")
         return raw
-    except OSError:
+    except OSError as exc:
+        if missing_ok and isinstance(exc, FileNotFoundError):
+            return b""
         raise BastionError(
             "SSH_ROUTE_INVALID", "SSH 設定・鍵を読み取れません。"
         ) from None
@@ -305,6 +324,68 @@ class ChannelLease:
 
     def __exit__(self, *exc):
         self.close()
+
+
+def destination_allowed(route, ip, port):
+    return any(ip in ipaddress.ip_network(d["cidr"]) and port in d["ports"]
+               for d in route["allowed_destinations"])
+
+
+def host_key_state(base, profile, *, purpose):
+    """Read only pinned host keys. A missing file does not constitute trust."""
+    target = "実行サーバー" if purpose == "server" else "踏み台"
+    path = base / relative(profile["host_key_ref"])
+    try:
+        raw = read_regular(path, missing_ok=True)
+    except BastionError as exc:
+        fail(f"{target}の known_hosts を読み取れません。{exc}", "SSH_BASTION_HOST_KEY")
+    known = paramiko.HostKeys()
+    host, port = profile["host"], profile["port"]
+    identity = host if port == 22 else f"[{host}]:{port}"
+    try:
+        for line in raw.decode("utf-8").splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            entry = paramiko.hostkeys.HostKeyEntry.from_line(line)
+            if entry is None or entry.key is None:
+                raise ValueError()
+            for hostname in entry.hostnames:
+                existing = known.lookup(hostname)
+                if (
+                    existing is not None
+                    and entry.key.get_name() in existing
+                    and existing[entry.key.get_name()] != entry.key
+                ):
+                    raise ValueError()
+                known.add(hostname, entry.key.get_name(), entry.key)
+        known.lookup(identity)  # Also validate hashed host entries.
+    except (ValueError, UnicodeError, paramiko.SSHException, paramiko.hostkeys.InvalidHostKey):
+        raise BastionError(
+            "SSH_BASTION_HOST_KEY",
+            f"{target}の known_hosts の形式・公開鍵・重複する鍵を確認してください。",
+        ) from None
+    return known, sha(raw), identity
+
+
+def trust_digest(document, profile, base):
+    target = sha(read_regular(base / relative(profile["host_key_ref"])))
+    if "server_via" not in profile:
+        return target
+    route = document["ssh_routes"][profile["server_via"]]
+    gateway = document["ssh_profiles"][route["hops"][0]]
+    jump = sha(read_regular(base / relative(gateway["host_key_ref"])))
+    return sha(encoded([target, jump]))
+
+
+def server_gateway(document, profile, base, *, project, origin, check, timeout=15):
+    gateway = Session(document, profile["server_via"], base, Credentials("stored-key"),
+                      project=project, origin=origin, check=check, timeout=timeout)
+    try:
+        gateway.authorize(profile["host"], profile["port"])
+        return gateway
+    except BaseException:
+        gateway.close()
+        raise
 
 
 class Session:
@@ -388,30 +469,15 @@ class Session:
         self._channels = set()
         self._failed = False
         self._closed = False
-        self._host_keys = paramiko.HostKeys()
-        try:
-            raw = read_regular(self.base / relative(self.profile["host_key_ref"]))
-            self.known_hosts_sha256 = sha(raw)
-            for line in raw.decode("utf-8").splitlines():
-                if not line.strip() or line.lstrip().startswith("#"):
-                    continue
-                entry = paramiko.hostkeys.HostKeyEntry.from_line(line)
-                if entry is None or entry.key is None:
-                    raise ValueError()
-                for hostname in entry.hostnames:
-                    existing = self._host_keys.lookup(hostname)
-                    if (
-                        existing is not None
-                        and entry.key.get_name() in existing
-                        and existing[entry.key.get_name()] != entry.key
-                    ):
-                        raise ValueError()
-                    self._host_keys.add(hostname, entry.key.get_name(), entry.key)
-        except (ValueError, UnicodeError, paramiko.SSHException):
-            raise BastionError(
+        self._host_keys, self.known_hosts_sha256, self._identity = host_key_state(
+            self.base, self.profile, purpose=purpose
+        )
+        if not self._host_keys.lookup(self._identity):
+            target = "実行サーバー" if purpose == "server" else "踏み台"
+            fail(
+                f"{target}のホスト鍵が未登録です。接続先とポートを確認し、別経路で照合したホスト鍵を登録してください。",
                 "SSH_BASTION_HOST_KEY",
-                "踏み台の known_hosts の形式・公開鍵を確認してください。",
-            ) from None
+            )
         self._key = None
         if credentials.method == "stored-key":
             raw = read_regular(
@@ -431,6 +497,21 @@ class Session:
                     "踏み台の秘密鍵形式・実行時 passphrase を確認してください。",
                     "SSH_BASTION_KEY",
                 )
+
+        self._gateway = None
+        if "server_via" in self.profile:
+            self._gateway = server_gateway(
+                document, self.profile, self.base, project=project,
+                origin=origin, check=check, timeout=timeout
+            )
+            self.known_hosts_sha256 = sha(encoded(
+                [self.known_hosts_sha256, self._gateway.known_hosts_sha256]
+            ))
+
+    def allows_origin(self, origin):
+        return allowed(origin, self.route["allowed_origins"]) and (
+            self._gateway is None or self._gateway.allows_origin(origin)
+        )
 
     def description(self):
         """Non-secret, stable connection identity for fixed previews and replay."""
@@ -463,10 +544,7 @@ class Session:
                 "SSH_ROUTE_NOT_ALLOWED",
                 "最終宛先は台帳の IP と port を指定してください。",
             ) from None
-        if not any(
-            ip in ipaddress.ip_network(d["cidr"]) and port in d["ports"]
-            for d in self.route["allowed_destinations"]
-        ):
+        if not destination_allowed(self.route, ip, port):
             fail(
                 "最終宛先の IP／port が踏み台経路で許可されていません。",
                 "SSH_ROUTE_NOT_ALLOWED",
@@ -494,24 +572,20 @@ class Session:
                 return self._transport
             sock, transport = None, None
             try:
-                sock = socket.create_connection(
-                    (self.profile["host"], self.profile["port"]), timeout=self.timeout
-                )
+                endpoint = (self.profile["host"], self.profile["port"])
+                if self._gateway is not None:
+                    sock = self._gateway.open(*endpoint)
+                else:
+                    sock = socket.create_connection(endpoint, timeout=self.timeout)
                 transport = paramiko.Transport(sock)
                 transport.auth_timeout = self.timeout
                 transport.banner_timeout = self.timeout
                 transport.start_client(timeout=self.timeout)
                 self.check()
-                identity = (
-                    self.profile["host"]
-                    if self.profile["port"] == 22
-                    else f"[{self.profile['host']}]:{self.profile['port']}"
-                )
-                if not self._host_keys.check(
-                    identity, transport.get_remote_server_key()
-                ):
+                if not self._host_keys.check(self._identity, transport.get_remote_server_key()):
+                    target = "実行サーバー" if self.purpose == "server" else "踏み台"
                     fail(
-                        "踏み台の SSH host key が未登録または変更されています。別経路で確認して登録してください。",
+                        f"{target}の SSH host key が登録された鍵と一致しません。接続を中止しました。管理者に確認してください。",
                         "SSH_BASTION_HOST_KEY",
                     )
                 if self.credentials.method == "runtime-password":
@@ -616,6 +690,8 @@ class Session:
             if transport is not None:
                 transport.close()
         finally:
+            if self._gateway is not None:
+                self._gateway.close()
             if error is not None:
                 raise error
 

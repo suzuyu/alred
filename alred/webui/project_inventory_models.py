@@ -110,6 +110,7 @@ class IdentityCandidate(Reply):
 
 class ProjectInventoryReply(Reply):
     initialized: bool
+    reference_only: bool = False
     current: str | None
     pending: str | bool | None
     can_manage: bool

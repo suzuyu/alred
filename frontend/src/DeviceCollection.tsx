@@ -347,6 +347,7 @@ export function DeviceCollection({
   ).length;
   const body = {
     ...(overlayWork ? { overlay_work: overlayWork } : {}),
+    ...(handoff?.labBinding && !discarded ? {lab_binding_id: handoff.labBinding} : {}),
     extra_show_commands: extraShowCommands,
     bastion,
     scope_id: scopeId,
@@ -366,7 +367,10 @@ export function DeviceCollection({
     ssh_port: Number(port),
     access_mode: access,
   };
+  const fixedLab = !!handoff?.labBinding && !discarded;
+  const labMatches = !fixedLab || (purpose==="inspection" && observation?.inventory_revision===handoff?.inventory && JSON.stringify([...finalTargets].sort())===JSON.stringify(handoff?.targets));
   const valid =
+    labMatches &&
     !!projectId &&
     !!scopeId &&
     observationReady &&
@@ -448,8 +452,9 @@ export function DeviceCollection({
         <Alert
           isInline
           variant="info"
-          title="AI Chat から通常点検の対象を引き継ぎました。"
+          title={fixedLab?"仮想ラボから通常点検の対象を引き継ぎました。":"AI Chat から通常点検の対象を引き継ぎました。"}
         >
+          {fixedLab&&!labMatches&&observationReady&&<p>対象が変更されました。ラボ一覧で選択し直してください。</p>}
           引き継ぎ時の対象は {handoff.groups.length} Fabric、{handoff.targets.length} 台です。
           機器アクセス、対象、Profile、接続条件を確認してください。関連機器の自動追加は初期 OFF です。
         </Alert>

@@ -176,6 +176,8 @@ class RemoteFiles:
         # Standard SFTP CREATE|EXCL: a previous file must never be truncated.
         with self.client.open(str(path),'wx') as outgoing:
             outgoing.chmod(mode)
+            if size >= 16*1024**2 and isinstance(outgoing,paramiko.SFTPFile):
+                outgoing.set_pipelined(True)
             while True:
                 self.checkpoint();self.ensure_capacity(2*1024**2)
                 block=incoming.read(min(1024**2,size-count+1))
@@ -194,6 +196,16 @@ class RemoteFiles:
         info=self.client.lstat(str(path));self._private(info,False)
         if info.st_size!=size or stat.S_IMODE(info.st_mode)!=mode: raise ProbeError('remote file の size／mode が一致しません。')
         digest=hashlib.sha256();count=0
+        if size >= 16*1024**2 and isinstance(self.client,paramiko.SFTPClient):
+            # Hash on the authenticated server without refetching a multi-GiB file.
+            result = self.probe._execute(("sha256sum","--",str(path)))
+            if result["returncode"] or result["stdout"] != f"{sha256}  {path}\n":
+                raise ProbeError("remote file の hash が一致しません。")
+            after=self.client.lstat(str(path))
+            self._private(after,False)
+            if after.st_size!=size or stat.S_IMODE(after.st_mode)!=mode:
+                raise ProbeError("remote file の検証中に size／mode が変化しました。")
+            return
         with self.client.open(str(path),'rb') as incoming:
             while True:
                 self.checkpoint()

@@ -53,6 +53,30 @@ def source_lock(store, path):
         lease.release()
 
 
+def topology_definition(store, project, settings, kind):
+    """Read a validated rendering definition in the same order for both diagrams."""
+    filename = {
+        "location_rules": "location-rules",
+        "transceiver_catalog": "transceiver-catalog",
+        "cable_colors": "CableColor",
+    }.get(kind, kind)
+    source = project.path(f"settings/{filename}.yaml")
+    with source_lock(store, source):
+        raw = regular(source)
+    if raw is None and settings and kind in settings.definitions:
+        source = settings.definitions[kind]
+        with source_lock(store, source):
+            raw = regular(source)
+    if raw is not None:
+        validate(kind, parse(raw))
+    content = raw.decode("utf-8") if raw is not None else yaml.safe_dump(DEFAULTS[kind])
+    return content, dict(
+        path=str(source) if raw is not None else None,
+        sha256=digest(content.encode()),
+        builtin=raw is None,
+    )
+
+
 def regular(path):
     for part in [path, *path.parents]:
         if part.is_symlink():
