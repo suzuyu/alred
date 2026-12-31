@@ -370,6 +370,7 @@ class ProjectInventory:
                             "name": registry["name"],
                             "environment": registry["environment"],
                             "backend": state.get('project', {}).get('backend'),
+                            "reference_only": state["project"].get("purpose") == "reference",
                             "lab": state.get('lab'),
                             "root": str(project.root),
                             "revision": scopes[ident]["revision"],
@@ -425,6 +426,7 @@ class ProjectInventory:
                                 owner=owner, registry=registry)
                 result = {
                     "initialized": project.path("project.yaml").is_file(),
+                    "reference_only": state.get("project", {}).get("purpose") == "reference",
                     "current": state["current"],
                     "pending": state["pending"] if owner else bool(state["pending"]),
                     "can_manage": owner,
@@ -534,13 +536,19 @@ class ProjectInventory:
             require_capacity(self.store, project.root, additional_bytes=32 * 1024**2)
             principal = "web:" + actor["user_id"]
             if action == "initialize":
+                reference_only = getattr(body, "reference_only", False)
+                if reference_only and not actor["system_admin"]:
+                    raise WebUIError("WEBUI_IAM_FORBIDDEN", "参照専用 Project の初期化には管理者権限が必要です。", 403)
                 result = project.init(
                     registry["name"],
                     registry["environment"],
                     self.expected_identity(db, ident),
                     principal,
                     backend=getattr(body, 'backend', None),
+                    reference_only=reference_only,
                 )
+                from .role_policy import remember_reference
+                remember_reference(db, ident, result["project"])
             elif action in {"plan", "reference-plan", "host-plan"}:
                 state = project.inspect()
                 self.require_identity(db, ident, state)
@@ -578,6 +586,11 @@ class ProjectInventory:
             elif action == "publish":
                 self.require_identity(db, ident, project.inspect())
                 draft = project.saved_plan(body.plan_id)
+                if draft.get('lab'):
+                    from .virtual_lab import generation_origin
+                    if not self.jobs or not self.jobs.lab_scope_allowed(db, actor['user_id'], dict(project=ident)):
+                        raise WebUIError("WEBUI_IAM_FORBIDDEN", "Lab の機密参照・台帳変更権限が必要です。", 403)
+                    generation_origin(self, db, actor, ident, project, draft['lab']['lab_id'], draft['lab']['generation_id'])
                 self.sync(db, ident, draft)
                 result = project.publish(body.plan_id, principal)
             elif action == "link-identity":
@@ -611,6 +624,8 @@ class ProjectInventory:
                         "UPDATE project_registry SET environment=? WHERE scope_id=?",
                         (candidate["environment"], ident),
                     )
+                from .role_policy import remember_reference
+                remember_reference(db, ident, state["project"])
                 db.execute(
                     "INSERT INTO project_identities VALUES (?,?)",
                     (ident, state["project"]["id"]),

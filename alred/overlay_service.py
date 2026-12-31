@@ -115,6 +115,10 @@ def _finalize_l2_service(item: dict[str, Any]) -> None:
     )
 
 
+def _svi_ipv6_forwarding(svi: Mapping[str, Any]) -> bool:
+    return bool(svi.get("ipv6_forward") or svi.get("ipv6_use_link_local_only"))
+
+
 def _l3vni_binding(
     hostname: str,
     vrf: str,
@@ -122,6 +126,7 @@ def _l3vni_binding(
     config: Mapping[str, Any],
     *,
     nve_associate_vrf: bool,
+    allow_ipv6_forward: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     mapped_vlans = sorted(
         int(vlan)
@@ -132,7 +137,10 @@ def _l3vni_binding(
         vlan
         for vlan in mapped_vlans
         if config.get("svis", {}).get(str(vlan), {}).get("vrf") == vrf
-        and config.get("svis", {}).get(str(vlan), {}).get("ip_forward")
+        and (
+            config["svis"][str(vlan)].get("ip_forward")
+            or (allow_ipv6_forward and _svi_ipv6_forwarding(config["svis"][str(vlan)]))
+        )
     ]
     diagnostic: dict[str, Any] | None = None
     if not mapped_vlans:

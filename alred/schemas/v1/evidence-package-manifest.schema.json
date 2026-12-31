@@ -364,7 +364,8 @@
             "canonical_links_confirmed",
             "canonical_links_candidates",
             "canonical_link_diagnostics",
-            "canonical_dci_boundaries"
+            "canonical_dci_boundaries",
+            "canonical_lab_groups"
           ]
         },
         "path": {

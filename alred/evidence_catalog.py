@@ -286,6 +286,7 @@ def create(
     *,
     profile,
     output_dir,
+    include_lab_groups=False,
     config_content="sanitized",
     disclosure_preset=None,
     acknowledge_sensitive_config=False,
@@ -295,6 +296,10 @@ def create(
     from .runtime_capacity import inspect_capacity
 
     validate(service, plan)
+    groups = None
+    if include_lab_groups:
+        from .lab_groups import grouping
+        groups = grouping(plan["rows"], service.state["plan"]["definitions"])
     parent = Path(output_dir).absolute()
     if any(p.is_symlink() for p in [parent, *parent.parents]):
         fail("出力先と親 directory に symlink は使用できません。")
@@ -333,6 +338,7 @@ def create(
             created_at=created_at or datetime.now().astimezone(),
             check=capacity,
             dci_boundaries=plan.get("dci_boundaries"),
+            lab_groups=groups,
         )
         capacity()
         return dict(
@@ -380,6 +386,7 @@ def from_args(args):
         service,
         plan,
         profile=args.profile,
+        include_lab_groups=getattr(args,"include_lab_groups",False),
         output_dir=args.output_dir,
         config_content=args.config_content,
         disclosure_preset=args.disclosure_preset,
@@ -414,7 +421,8 @@ def prepare_sources(service, sources, *, rows, supplement=False):
                 ]
             )
         )
-        for host in selected_hosts & set(manifest["spec"]["hosts"]):
+        assigned = source.get("assigned_hosts", selected_hosts)
+        for host in selected_hosts & assigned & set(manifest["spec"]["hosts"]):
             device = service.device(host)
             for kind in ("config", "log"):
                 ident = sha(

@@ -8,9 +8,12 @@ import ipaddress
 import re
 
 from .lab_endpoint_candidates import pair_candidates
-from .project import fail
+from .lab_endpoint_routes import destinations, validate_addresses
+from .project import fail, ProjectError
 
 LINUX = ('hostname', 'VLAN_ID', 'IP_CIDR', 'DEF_GW', 'IPV6_CIDR', 'DEF_GW6', 'LEAF1', 'LEAF1_IF', 'LEAF2', 'LEAF2_IF')
+LINUX_ROUTE = LINUX + ('SET_DEFAULT_ROUTE',)
+LINUX_STATIC = LINUX_ROUTE + ('ROUTES4', 'ROUTES6')
 KIND = ('cluster', 'hostname', 'VLAN_ID', 'IP_CIDR', 'DEF_GW', 'ROUTES4', 'IPV6_CIDR', 'DEF_GW6', 'ROUTES6', 'LEAF1', 'LEAF1_IF', 'LEAF2', 'LEAF2_IF')
 NAME = re.compile(r'[a-z][a-z0-9]*(?:-[a-z0-9]+)*')
 
@@ -48,6 +51,10 @@ def address(value, gateway, family):
         invalid('IP／prefix は候補 Gateway と同じ subnet の未重複 unicast を指定してください。')
 
 
+def member_roles(count):
+    return {'control-plane', 'worker'} | {f'worker{i}' for i in range(2, count)}
+
+
 def prepare(context, linux, kind):
     if not isinstance(linux, list) or not isinstance(kind, list) or len(linux) + len(kind) > 1000:
         invalid('追加行は Linux／kind 合計 1000 行以内の配列で指定してください。')
@@ -59,15 +66,23 @@ def prepare(context, linux, kind):
             invalid('kind 行は object で指定してください。')
         cluster = name(row.get('cluster'))
         role = row.get('hostname')
-        if role not in {'control-plane', 'worker'} or role in clusters.setdefault(cluster, set()):
-            invalid('kind は control-plane／worker を各 1 行指定してください。')
-        clusters[cluster].add(role)
+        members = clusters.setdefault(cluster, set())
+        if not isinstance(role, str) or role in members:
+            invalid('kind の hostname が不正または重複しています。')
+        members.add(role)
     for cluster, roles in clusters.items():
-        if roles != {'control-plane', 'worker'} or cluster in names:
-            invalid('cluster 名の衝突、または kind member の不足があります。')
+        expected = member_roles(len(roles))
+        if roles != expected:
+            invalid('kind は control-plane を 1 台、worker を 1 台以上指定してください。2 台目から worker2、worker3 の順で欠番なく指定します。')
+        if cluster in names:
+            invalid('cluster 名が既存機器と重複しています。')
         names.add(cluster)
     outputs = {}
-    for category, rows, fields in (('linux', linux, LINUX), ('kind', kind, KIND)):
+    # Keep legacy canonical bytes for immutable generations and saved drafts.
+    columns = LINUX_ROUTE if any(isinstance(r, dict) and 'SET_DEFAULT_ROUTE' in r for r in linux) else LINUX
+    if any(isinstance(row, dict) and ('ROUTES4' in row or 'ROUTES6' in row) for row in linux):
+        columns = LINUX_STATIC
+    for category, rows, fields in (('linux', linux, columns), ('kind', kind, KIND)):
         normalized = []
         for row in rows:
             if not isinstance(row, dict) or set(row) - set(fields):
@@ -76,8 +91,6 @@ def prepare(context, linux, kind):
             if node in names:
                 invalid('node 名が既存機器または追加行と重複しています。')
             names.add(node)
-            if row.get('ROUTES4') or row.get('ROUTES6'):
-                invalid('この追加 adapter の route 指定は未対応です。')
             ports = [row.get(k) for k in ('LEAF1', 'LEAF1_IF', 'LEAF2', 'LEAF2_IF')]
             if any(not isinstance(v, str) for v in ports):
                 invalid('両 Leaf と物理 port を指定してください。')
@@ -86,12 +99,23 @@ def prepare(context, linux, kind):
             if isinstance(raw_vlan, bool) or not re.fullmatch(r'[1-9][0-9]{0,3}', str(raw_vlan)):
                 invalid('VLAN_ID は整数で指定してください。')
             vlan = int(raw_vlan)
+
+            def reject(message, *, ports_only=False):
+                error = ProjectError("PROJECT_LAB_ENDPOINT_INPUT", message)
+                error.lab_focus = dict(
+                    hosts=[h for h in (ports[0], ports[2]) if h in context["hosts"]],
+                    vlan=None if ports_only else vlan,
+                )
+                raise error
+
             choices = [v for v in selection['vlans'] if v['vlan'] == vlan and v['selectable']]
             if len(choices) != 1:
-                invalid('選択したポート／VLAN は追加候補として確認できません。')
+                details = next((v["reasons"] for v in selection["vlans"] if v["vlan"] == vlan), [])
+                reject("選択したポート／VLAN は追加候補として確認できません。" +
+                       " ".join((selection["reasons"] + details)[:3]))
             endpoints = {(ports[0], ports[1]), (ports[2], ports[3])}
             if occupied & endpoints:
-                invalid('追加行の物理 port が重複しています。')
+                reject('追加行の物理 port が重複しています。', ports_only=True)
             occupied.update(endpoints)
             gw = choices[0]['gateway']
             result = {k: '' for k in fields}
@@ -100,18 +124,35 @@ def prepare(context, linux, kind):
             domain = (gw['vrf'], 'vni', gw['l2vni']) if gw['l2vni'] else (gw['vrf'], 'pair', tuple(sorted((ports[0], ports[2]))), vlan)
             any_address = False
             for family, field, gf in ((4, 'IP_CIDR', 'DEF_GW'), (6, 'IPV6_CIDR', 'DEF_GW6')):
-                ip, gateway = address(row.get(field, ''), gw, family)
+                try:
+                    ip, gateway = address(row.get(field, ''), gw, family)
+                except ProjectError as exc:
+                    reject(str(exc))
                 if row.get(gf) and row[gf] != gateway:
-                    invalid('指定 Gateway が候補と一致しません。')
+                    reject('指定 Gateway が候補と一致しません。')
                 result[field], result[gf] = ip, gateway
                 if ip:
                     any_address = True
                     key = (domain, str(ipaddress.ip_interface(ip).ip))
                     if key in addresses:
-                        invalid('同一 segment 内で追加 IP が重複しています。')
+                        reject('同一 segment 内で追加 IP が重複しています。')
                     addresses.add(key)
             if not any_address:
-                invalid('IPv4 または IPv6 のアドレスを指定してください。')
+                reject('IPv4 または IPv6 のアドレスを指定してください。')
+            if 'SET_DEFAULT_ROUTE' in fields:
+                if result['SET_DEFAULT_ROUTE'] not in ('', 'true', 'false'):
+                    reject('SET_DEFAULT_ROUTE は true または false で指定してください。')
+                result['SET_DEFAULT_ROUTE'] = result['SET_DEFAULT_ROUTE'] or 'false'
+            try:
+                validate_addresses(result, replace=result.get('SET_DEFAULT_ROUTE') == 'true')
+                for family in (4, 6):
+                    field = f'ROUTES{family}'
+                    if field in fields:
+                        result[field] = ' '.join(destinations(
+                            result[field], family, result, kind=category == 'kind',
+                            management=context.get('management')))
+            except ValueError as exc:
+                reject(f'{node} の設定を確認してください。{exc}')
             normalized.append(result)
         out = io.StringIO(newline='')
         writer = csv.DictWriter(out, fieldnames=fields, lineterminator='\n')
@@ -130,7 +171,7 @@ def read_csv(text, kind=False):
     try:
         reader = csv.DictReader(io.StringIO(text), strict=True)
         fields = reader.fieldnames or []
-        allowed = KIND if kind else LINUX
+        allowed = KIND if kind else LINUX_STATIC
         required = {'hostname', 'VLAN_ID', 'LEAF1', 'LEAF1_IF', 'LEAF2', 'LEAF2_IF'}
         if kind:
             required.add('cluster')

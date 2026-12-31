@@ -1,7 +1,9 @@
 """Explicit admin local image change and read-only unknown-attempt observation."""
 import json
+import os
 import secrets
 import shlex
+from time import monotonic
 
 from .. import clab_servers
 from ..clab_image_install_service import install,reconcile
@@ -11,10 +13,18 @@ from .audit_usage import require_capacity
 from .clab_connection import project_context,prepare,execution
 from .offline_analysis import checked_bytes
 from .large_files import MAX_MANIFEST
+from .storage_error import image_input_diagnostic
 
 
 def invalid(message,code='CLAB_IMAGE_LOAD_CHANGED'):
     raise WebUIError(code,message,409)
+
+
+def _read_input(folder, expected):
+    directory = folder / "private-inputs"
+    if directory.is_symlink():
+        invalid("確認結果の保存先が変わっています。")
+    return checked_bytes(directory / "preview.json", expected, 64 * 1024)
 
 
 def source(jobs,row,action):
@@ -34,7 +44,7 @@ def source(jobs,row,action):
     else:
         if payload.get('kind')!='clab-image-load' or row['state'] not in {'succeeded','failed','cancelled','unknown'}:
             invalid('停止・完了した元の Image 導入 job を選択してください。稼働中の load は再送・照会しません。')
-        raw=checked_bytes(folder/'private-inputs/preview.json',payload['preview_sha256'],64*1024)
+        raw = _read_input(folder, payload["preview_sha256"])
     return payload,raw
 
 
@@ -76,12 +86,9 @@ def submit(jobs,token,body,ip):
         require_capacity(store,additional_bytes=16*1024**2)
         ident,now=secrets.token_hex(16),store.clock()
         fixed['attempt_id']=body.source_job if body.action=='observe' else ident
-        payload=dict(fixed,kind='clab-image-load' if body.action=='load' else 'clab-image-load-observe',owner=actor['user_id'],
+        payload=dict(fixed,preview_on_worker=True,kind='clab-image-load' if body.action=='load' else 'clab-image-load-observe',owner=actor['user_id'],
             rows=[],required_scopes=[],state=dict(current=None),mutation=body.action=='load',reason=body.reason,
             actor_name=actor['username'])
-        private_directory(jobs.root);private_directory(jobs.root/ident)
-        folder=jobs.root/ident/'private-inputs';private_directory(folder)
-        atomic_private(folder/'preview.json',raw)
         db.execute("INSERT INTO jobs(id,actor,project,request_key,request_hash,payload,state,created,updated) VALUES(?,?,NULL,?,?,?,'queued',?,?)",
             (ident,actor['user_id'],body.request_key,fingerprint,json.dumps(payload),now,now))
         created=True
@@ -94,28 +101,50 @@ def submit(jobs,token,body,ip):
         return reply
 
 
+class ImageInputSaveError(WebUIError):
+    """Only raised before opening a transport or writing a load intent."""
+
+
+def _save_input(folder, raw, expected):
+    directory = folder / "private-inputs"
+    started = monotonic()
+    try:
+        # A new worker owns this directory exclusively. Never repair a partial attempt.
+        directory.mkdir(mode=0o700)
+        atomic_private(directory / "preview.json", raw)
+        # atomic_private synced the leaf. Persist the newly created parent entries
+        # before an uncertain Docker result could require a later observation.
+        for parent in (folder, folder.parent):
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return _read_input(folder, expected)
+    except (OSError, WebUIError) as exc:
+        raise ImageInputSaveError(getattr(exc, "code", "WEBUI_JOB_STORAGE"),
+                                  "導入前確認のコピーを保存・検証できません。", 409) from exc
+    finally:
+        image_input_diagnostic(monotonic() - started)
+
+
 def execute(jobs,folder,payload,check,credentials=None):
     store=jobs.store
+    from .clab_image_previews import revalidate_image
+
     def checked():
-        check()
-        with store.transaction() as db:
-            account=db.execute('SELECT enabled,system_admin FROM users WHERE id=?',(payload['owner'],)).fetchone()
-            if not account or not account['enabled'] or not account['system_admin']:
-                raise WebUIError('CLAB_SERVER_DENIED','管理権限が変更されています。',403)
-            if clab_servers.get(db,payload['server']['id'])!=payload['server']: invalid('サーバー登録が変更されています。')
-            identity,root=project_context(jobs,db,payload['server'],payload['project_id'],expected_root=payload['project_root'])
-            if identity!=payload['project_identity'] or root!=payload['project_root']: invalid('Project identity が変更されています。')
-            registered=db.execute('SELECT revision,inspection,projects FROM clab_image_artifacts WHERE id=?',(payload['artifact_id'],)).fetchone()
-            if not registered or sha(encoded(list(registered)))!=payload['artifact_registration_sha256']: invalid('Image 登録が変更されています。')
-            original=db.execute('SELECT * FROM jobs WHERE id=?',(payload['source_job'],)).fetchone()
-            if not original or sha(original['payload'].encode())!=payload['source_payload_sha256']: invalid('元の確認・導入 job が変更されています。')
-            if payload.get('server_connection'):
-                from .bastion_execution import verify
-                verify(payload['server_connection'])
-            _,raw=source(jobs,original,payload['action'])
-            if sha(raw)!=payload['preview_sha256']: invalid('元の固定確認が変更されています。')
-    checked()
-    accepted=json.loads(checked_bytes(folder/'private-inputs/preview.json',payload['preview_sha256'],64*1024))
+        revalidate_image(jobs, payload, check, source=source)
+
+    raw = revalidate_image(jobs, payload, check, source=source)
+    if payload.get("preview_on_worker") is True:
+        saved = _save_input(folder, raw, payload["preview_sha256"])
+        checked()
+    elif "preview_on_worker" not in payload:
+        # Old jobs already have their admission copy. Missing evidence stays missing.
+        saved = _read_input(folder, payload["preview_sha256"])
+    else:
+        invalid("確認結果の保存方式を確認してください。")
+    accepted = json.loads(saved)
     common=dict(directory=payload['project_root'],server_store=store.path,image_store=store.path,
         image_root=store.state/'image-artifacts',journal_root=store.state/'image-load-journals',attempt=payload['attempt_id'],
         revalidate=checked,check=check)
@@ -139,7 +168,7 @@ def execute(jobs,folder,payload,check,credentials=None):
     from .offline_analysis import publish
     verified=result['state']=='IMAGE_PRESENT_VERIFIED'
     acknowledged=result['reply'] is None or result['reply']['returncode']==0
-    with store.transaction() as db:
+    with store.transaction("image_load") as db:
         store.audit(db,payload['owner'],'clab.image.'+payload['action'],'success' if verified and acknowledged else 'failed',
             json.dumps(dict(attempt_id=payload['attempt_id'],server_id=payload['server']['id'],artifact_id=payload['artifact_id'],state=result['state'],reply=result['reply']['returncode'] if result['reply'] else None)))
     return publish(folder,payload,checked,'image-load-result.json','' if payload.get('server_connection') else shlex.join(argv),

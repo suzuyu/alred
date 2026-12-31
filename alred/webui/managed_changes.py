@@ -157,6 +157,8 @@ class ManagedChanges(DirectChanges):
             starting=True,
             action=body.action,
         )
+        if source.get("before_lab_runtime") != payload.get("lab_runtime"):
+            fail("Before 収集時の稼働先と一致しません。")
         verify_before_route(workspace, payload)
         if (
             source["project"] != payload["project"]
@@ -236,7 +238,8 @@ def execute(jobs, folder, payload, check, journal, credentials):
             targets = {r["hostname"] for r in source["rows"]}
             dependencies = dependency_hosts(workspace, payload["action"])
             if (
-                receipt["sha256"] != payload["approval_sha256"]
+                source.get("before_lab_runtime") != payload.get("lab_runtime")
+                or receipt["sha256"] != payload["approval_sha256"]
                 or (source.get("lab_probe") if payload["action"] == "apply" else None) != payload.get("lab_probe")
                 or str(workspace.operations_root) != payload["operation_root"]
                 or sha(encoded(source["rows"])) != payload["plan_rows_sha256"]

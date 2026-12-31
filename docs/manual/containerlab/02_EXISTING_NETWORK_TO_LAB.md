@@ -1,5 +1,7 @@
 # Existing Network to Lab
 
+WebUI では「仮想ラボ」→「ラボを作成」から始めます。[収集資料と作成先を選ぶ](10_WEBUI_AND_CLI_WORKFLOW.md#収集資料と作成先を選ぶ)を参照してください。以下は CLI で作成する場合の例です。
+
 ## 1. 目的と現行 workflow
 
 商用環境の収集結果から Digital Twin 用 config と Containerlab topology を生成する。Evidence Package の入力は、

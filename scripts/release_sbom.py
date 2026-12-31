@@ -22,7 +22,7 @@ import sysconfig
 import uuid
 
 
-STANDARD_OPENSSL = "3.5.10+alred.20261222"
+STANDARD_OPENSSL = "3.5.10+alred.20261229"
 STANDARD_FFI = "3.8.3"
 
 # CentOS 7 files reviewed for the standard binary. Bind file-specific notices
@@ -564,7 +564,7 @@ def verify_swagger_inventory(web, lock):
     """Trace the shipped reference page to the exact locked browser inputs."""
     bundle = "../alred/webui/static/assets/swagger/swagger-ui-bundle.js"
     inputs = web.get("outputs", {}).get(bundle, {}).get("inputs", {})
-    for name in ("swagger-ui", "dompurify"):
+    for name in ("swagger-ui", "js-yaml", "dompurify"):
         packages = {
             path.rpartition("node_modules/")[0] + "node_modules/" + name
             for path, use in inputs.items()
@@ -596,6 +596,7 @@ def verify(binary, evidence, version, document):
         "npm:@patternfly/react-core",
         "npm:swagger-ui",
         "npm:dompurify",
+        "npm:js-yaml",
         "web:assets/swagger/swagger-ui-bundle.js",
         "web:THIRD_PARTY_LICENSES.txt",
         "web:assets/LICENSE.txt",

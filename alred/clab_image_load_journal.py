@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import stat
 
+from .clab_image_archive import matches_id
 from .clab_servers import ServerError
 from .clab_image_load_plan import encoded, stamp, capacity_record
 from .clab_environment import repository, ProbeError, TAG
@@ -94,7 +95,9 @@ def validated_plan(plan,confirmation):
     # Validate the exact pins before any filesystem write.
     server=plan['server'];artifact=plan['artifact']
     if (not isinstance(server,dict) or set(server)!={'id','revision','daemon_id','docker_endpoint','probe_completed_at','probe_sha256'}
-            or not isinstance(artifact,dict) or set(artifact)!={'archive_sha256','archive_bytes','reference','canonical_reference','image_id','platform'}
+            or not isinstance(artifact,dict) or ('manifest_digest' in artifact and (not isinstance(artifact['manifest_digest'], str)
+                or not re.fullmatch('sha256:[a-f0-9]{64}', artifact['manifest_digest'])))
+            or set(artifact) - {'manifest_digest'} !={'archive_sha256','archive_bytes','reference','canonical_reference','image_id','platform'}
             or not isinstance(artifact.get('archive_sha256'),str) or not re.fullmatch('[a-f0-9]{64}',artifact['archive_sha256'])
             or not isinstance(artifact.get('image_id'),str) or not re.fullmatch('sha256:[a-f0-9]{64}',artifact['image_id'])):
         fail('導入計画の server／archive／Image ID を確認してください。')
@@ -116,7 +119,7 @@ def validated_plan(plan,confirmation):
     except (ValueError,ProbeError) as exc:
         raise ServerError('導入計画の TAG が不正です。','CLAB_IMAGE_LOAD_JOURNAL') from exc
     if plan['state']=='ALREADY_PRESENT':
-        if plan['existing_image_id']!=artifact['image_id'] or plan['estimate'] is not None:
+        if not matches_id(artifact, plan['existing_image_id']) or plan['estimate'] is not None:
             fail('導入不要の計画と現在の Image ID が一致しません。')
     else:
         estimate=plan['estimate']
@@ -239,7 +242,7 @@ class ImageLoadJournal:
                 stamp(value['observed_at'])
                 expected=self.request['plan']
                 actual=(value['daemon_id']==expected['server']['daemon_id'] and value['reference']==expected['artifact']['canonical_reference']
-                        and value['image_id']==expected['artifact']['image_id'] and value['platform']==expected['artifact']['platform'])
+                        and matches_id(expected['artifact'], value['image_id']) and value['platform']==expected['artifact']['platform'])
                 if value['matches']!=actual: fail('Image journal の観測判定が固定内容と一致しません。')
         if 'reply.json' in values and 'intent.json' not in values: fail('load intent がない応答記録です。')
         observations=[n for n in values if OBSERVATION.fullmatch(n)]
@@ -309,7 +312,7 @@ class ImageLoadJournal:
             if count>=1000: fail('Image attempt の観測上限です。新しい管理照会として確認してください。')
             artifact=self.request['plan']['artifact'];server=self.request['plan']['server']
             matches=(daemon_id==server['daemon_id'] and reference==artifact['canonical_reference']
-                     and image_id==artifact['image_id'] and platform==artifact['platform'])
+                     and matches_id(artifact, image_id) and platform==artifact['platform'])
             value=dict(schema_version=1,request_sha256=self.request_sha256,phase='IMAGE_OBSERVATION',
                        sequence=count+1,observed_at=timestamp.isoformat(),daemon_id=daemon_id,
                        reference=reference,image_id=image_id,platform=platform,matches=matches)

@@ -43,6 +43,8 @@ class Jobs:
     def __init__(self, store, iam, lock_path=None):
         self.store, self.iam = store, iam
         from .device_collection import CredentialVault
+        from .lab_inspection import InspectionCache
+        self.lab_inspections = InspectionCache()
         self.credentials = CredentialVault()
         self.runtime = None
         self.lab_route_profile = None
@@ -61,15 +63,23 @@ class Jobs:
         return root / ident
 
     def permitted(self, db, actor, payload, *, execution=True):
+        if execution and payload.get('restoration'):
+            return False  # Restored history is never an executable job.
         from .project_dci import guard_permitted
+        from .role_policy import reference_only
+        from ..project_capabilities import reference_job_allowed
+        if payload.get("project") and reference_only(db, payload["project"]) and not reference_job_allowed(payload):
+            return False
+        if payload.get('web_origin'):
+            from .virtual_lab import allowed
+            if not allowed(self, db, actor, payload['project'], payload['web_origin']):
+                return False
         if not guard_permitted(self.store, db, actor, payload):
             return False
         if execution and payload.get("allocation"):
             from ..allocation_vlan import web_permitted
             if not web_permitted(self, db, actor, payload):
                 return False
-        if execution and payload.get('restoration'):
-            return False  # Restored history is never an executable job.
         if execution and payload.get('kind') == 'topology-generate' and payload.get('plan',{}).get('package'):
             source = db.execute('SELECT * FROM jobs WHERE id=?',(payload['plan']['package']['import_job'],)).fetchone()
             if source is None or not has_published_result(source):
@@ -87,8 +97,12 @@ class Jobs:
                 authorized_server(self, db, payload)
             except (ServerError, WebUIError, BastionError, OSError):
                 return False
-        if payload.get('kind') in {'clab-server-probe','clab-image-register','clab-image-load-preview','clab-image-load','clab-image-load-observe','backup-create'}:
+        if payload.get('kind') in {'clab-server-setup','clab-server-probe','clab-image-register','clab-image-load-preview','clab-image-load','clab-image-load-observe','backup-create'}:
             account = db.execute('SELECT system_admin FROM users WHERE id=?', (actor,)).fetchone()
+            if payload.get("onboard"):
+                return bool(account and account["system_admin"] and actor==payload["owner"] and all(self.lab_scope_allowed(db,actor,dict(project=k)) for k in payload.get("project_scopes",[payload["project_scope"]])))
+            if payload.get("kind")=="clab-server-setup" and payload["setup"]["stage"]=="smoke":
+                return bool(account and account["system_admin"] and actor==payload["owner"] and self.lab_scope_allowed(db,actor,dict(project=payload["smoke_project"])))
             return bool(account and account['system_admin'])
         if payload.get('kind') in {'lab-project-plan', 'lab-endpoint-generation', 'lab-transfer'}:
             return self.lab_scope_allowed(db, actor, payload)
@@ -114,6 +128,8 @@ class Jobs:
                 )
             )
         if payload.get("kind") == "evidence-import":
+            if payload.get("lab") and not self.lab_scope_allowed(db, actor, payload):
+                return False
             from .role_policy import permits
             scopes, grants = self.iam._graph(db, actor)
             permission = 'evidence_import_sensitive' if payload['sensitive'] else 'evidence_import'
@@ -157,6 +173,11 @@ class Jobs:
             "SELECT * FROM users WHERE id=?", (row["actor"],)
         ).fetchone()
         payload = json.loads(row["payload"])
+        from .role_policy import reference_only
+        from ..project_capabilities import reference_job_allowed
+        if row["project"] and reference_only(db, row["project"]):
+            if payload.get("project") != row["project"] or not reference_job_allowed(payload):
+                return False
         if payload.get("kind")=="ai-turn":
             from .ai_turns import eligible
             return eligible(self,db,row)
@@ -291,6 +312,10 @@ class Jobs:
     def public(self, row):
         payload = json.loads(row["payload"])
         result = json.loads(row["result"]) if row["result"] else None
+        if payload.get("smoke_id") and not (result or {}).get("test_id"):
+            result = dict(result or {}, setup_stage="smoke", pattern=payload["setup"].get("pattern","linux"), test_id=payload["smoke_id"],
+                          server_id=payload["server"]["id"], smoke_project=payload["smoke_project"],
+                          phase="not_started" if row["error"] == "CLAB_SMOKE_NOT_STARTED" else row["state"])
         from .temporary_analysis import expired, worker_stopped
         temporary = bool(payload.get("temporary"))
         data_expired = temporary and expired(self.store, row)
@@ -324,7 +349,7 @@ class Jobs:
             return False
         roles = roles_for(scopes, grants, payload['project'])
         return 'owner' in roles and all(permits(db, payload['project'], roles, permission)
-                                       for permission in ('inventory_write', 'secret_read'))
+                                       for permission in ('iam_manage', 'inventory_write', 'secret_read'))
 
     def readable(self, db, actor, payload):
         if payload.get("kind") == "ai-turn":
@@ -332,7 +357,8 @@ class Jobs:
         if payload.get('kind') == 'lab-transfer':
             # Historical evidence remains readable after route/server revisions
             # change; execution still requires the exact accepted registration.
-            return self.lab_scope_allowed(db, actor, payload)
+            from .virtual_lab import allowed
+            return self.lab_scope_allowed(db, actor, payload) and allowed(self, db, actor, payload['project'], payload.get('web_origin'))
         if payload.get("kind") != "overlay-plan":
             return self.permitted(db, actor, payload, execution=False)
         from .role_policy import permits
@@ -436,20 +462,70 @@ class Jobs:
                 "next_before": rows[-1]["cursor"] if len(rows) == 200 else None,
             }
 
+    def _same_job(self, db, token, user_id, original, *, readonly):
+        actor, row = self.access(db, token, original["id"], readonly=readonly)
+        if actor["user_id"] != user_id or any(
+            row[key] != original[key] for key in ("actor", "project", "created", "payload")
+        ):
+            raise WebUIError("WEBUI_CONFLICT", "対象が変わりました。実行状態を再取得してください。", 409)
+        return actor, row
+
+    def image_status(self, token, ident):
+        from .collection_progress import read
+
+        with self.store.read_snapshot() as db:
+            actor, original = self.access(db, token, ident, readonly=True)
+            if json.loads(original["payload"]).get("kind") != "clab-image-register":
+                missing()
+        if original["state"] in ACTIVE:
+            progress = read(self.store, ident)
+            with self.store.read_snapshot() as db:
+                _, row = self._same_job(db, token, actor["user_id"], original, readonly=True)
+                if row["state"] in ACTIVE:
+                    return dict(self.public(row), image_progress=progress)
+        # A completion during the file read needs the normal terminal audit.
+        with self.store.transaction("job_detail_audit") as db:
+            actor, row = self._same_job(db, token, actor["user_id"], original, readonly=False)
+            return self._job_reply(db, actor, row, audit=True)
+
     def detail(self, token, ident, *, audit=True):
-        with self.store.transaction() as db:
-            actor, row = self.access(db, token, ident)
-            if audit:
-                self.store.audit(db, actor["user_id"], "job.read", "success", ident)
-            reply = self.public(row)
-            if reply["kind"] == "overlay-plan":
-                reply["overlay_withdrawn"] = self.overlay_withdrawn(db, actor, ident)
-                from .overlay_plan_status import current
-                reply["overlay_work_status"] = current(self, db, actor, ident)
-            if reply["input_source"] == "device":
-                from .collection_progress import read
-                reply["progress"] = read(self.store, ident)
+        with self.store.read_snapshot() as db:
+            actor, original = self.access(db, token, ident, readonly=True)
+            payload = json.loads(original["payload"])
+            smoke = (payload.get("kind") == "clab-server-setup" and payload.get("smoke_id")
+                     and payload["setup"]["action"] == "run")
+            device = payload.get("input_source") == "device"
+            if not audit and not (smoke or device):
+                return self._job_reply(db, actor, original, audit=False)
+
+        # Even a read snapshot can block a rollback-journal writer at commit.
+        extra = {}
+        if smoke and original["state"] == "running":
+            from .clab_servers import trial_progress
+            extra["smoke_phase"] = trial_progress(self.store, payload, extra)
+        if device:
+            from .collection_progress import read
+            extra["progress"] = read(self.store, ident)
+
+        with (self.store.transaction("job_detail_audit") if audit else self.store.read_snapshot()) as db:
+            actor, row = self._same_job(db, token, actor["user_id"], original, readonly=not audit)
+            reply = self._job_reply(db, actor, row, audit=audit)
+            if row["state"] != "running":
+                extra.pop("smoke_phase", None)
+                extra.pop("smoke_guests", None)
+            reply.update(extra)
             return reply
+
+    def _job_reply(self, db, actor, row, *, audit):
+        ident = row["id"]
+        if audit:
+            self.store.audit(db, actor["user_id"], "job.read", "success", ident)
+        reply = self.public(row)
+        if reply["kind"] == "overlay-plan":
+            reply["overlay_withdrawn"] = self.overlay_withdrawn(db, actor, ident)
+            from .overlay_plan_status import current
+            reply["overlay_work_status"] = current(self, db, actor, ident)
+        return reply
 
     def cancel(self, token, ident, reason):
         if not reason.strip():

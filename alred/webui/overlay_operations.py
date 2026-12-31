@@ -136,6 +136,15 @@ class OverlayOperations:
         )
 
     def authorized(self, db, actor, row, payload):
+        from ..lab_access import reservation_context
+        from ..project import ProjectError
+        _, backend = self.inventory.registered(db,row["project"])
+        try:
+            context = reservation_context(backend,payload["rows"])
+        except ProjectError:
+            fail("Before の稼働先を確認できません。ラボの登録と台帳を確認してください。")
+        if context != payload.get("before_lab_runtime"):
+            fail("Before 収集時とラボの稼働先が異なります。再収集・再計画してください。")
         if not payload.get("preparation_input") and payload["before_ref"].get("input_source") != "device":
             fail(
                 "外部ログの before から作った計画は承認できません。機器から取得した before で計画を作成してください。"

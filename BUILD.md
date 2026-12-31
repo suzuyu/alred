@@ -43,7 +43,7 @@ Packet Runner のコードと猫のアニメーションは ChatGPT を利用し
 
 WebUI のビルドでは使用したパッケージの版とライセンス本文を `static/THIRD_PARTY_LICENSES.txt` にまとめ、ルートの LICENSE と合わせた `static/assets/LICENSE.txt` を生成します。画面を含む wheel や単体バイナリを再構成する場合もこれらを含め、「alred 情報」から閲覧できることを確認してください。単体バイナリにはルートの LICENSE と第三者表示も収録します。ネイティブライブラリの配布条件は下記を参照してください。
 
-API リファレンスは `swagger-ui` のブラウザー向け ES モジュールを esbuild で組み立てます。DOMPurify も lock から解決し、配布版の検証時に両部品の版を JavaScript のビルド記録と照合します。依存を更新したときは、固定した依存一覧と最終バイナリの SBOM の両方を診断してください。
+API リファレンスは `swagger-ui` のブラウザー向け ES モジュールを esbuild で組み立てます。DOMPurify と js-yaml も lock から解決し、配布版の検証時に 3 部品の版を JavaScript のビルド記録と照合します。依存を更新したときは、固定した依存一覧と最終バイナリの SBOM の両方を診断してください。
 
 ## 隔離ビルド
 
@@ -88,7 +88,7 @@ SBOM では上流が宣言したライセンス、ビルドイメージ内の RP
 標準 glibc 2.17 版では、パッケージ・ランタイム・収録ネイティブファイルの版またはライセンスが欠けると、SBOM 検証は対象の識別子を表示して失敗します。CPython 標準拡張の版は収録元の CPython の版です。`acknowledgement: declared` は上流のライセンス宣言を示します。拡張に含まれる第三者コードの条件は、該当するソースの表示も確認してください。[CPython のライセンスと第三者表示](https://docs.python.org/3.11/license.html)
 
 標準の glibc 2.17 版では、CPython、libffi 3.8.3、OpenSSL、Expat、cffi、cryptography の固定ソースを SHA-256 で照合します。
-[OpenSSL の勧告](https://openssl-library.org/news/secadv/20261222.txt)に対応するため、3.5.10 に上流の修正 2 件を適用し、実測版を `3.5.10+alred.20261222` として区別します。
+[12 月 22 日](https://openssl-library.org/news/secadv/20261222.txt)と[12 月 29 日](https://openssl-library.org/news/secadv/20261229.txt)の勧告に対応するため、OpenSSL 3.5.10 に上流の修正 6 件を順に適用し、実測版を `3.5.10+alred.20261229` として区別します。各パッチの SHA-256 と適用順は [Dockerfile](packaging/linux/Dockerfile.glibc217)を参照してください。
 cryptography は Rust と maturin をビルダー内で取得して上流の Cargo.lock からビルドし、CPython と同じ OpenSSL を動的に読み込みます。ビルドには Rust の配布サイトと crates.io への接続も必要です。
 SBOM の `libssl.so.3`、`libcrypto.so.3`、`ossl-modules/legacy.so` と `_rust.abi3.so` の `alred:bundled-openssl-version` が同じ修正済み版であること、`_ctypes` と `_cffi_backend` が同じ `libffi.so.8` を使うことを検証します。
 この構成は標準バイナリに適用されます。個別の Python 環境で PyPI から導入した wheel の OpenSSL は別途確認してください。

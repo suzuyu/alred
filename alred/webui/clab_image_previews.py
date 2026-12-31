@@ -55,24 +55,63 @@ def submit(jobs,token,body,ip):
         return reply
 
 
+def revalidate_image(jobs, payload, check, *, source=None):
+    """Pin DB inputs on both sides of the filesystem checks, without a writer."""
+    from .clab_connection import project_service, inspect_project
+    from .project_inventory import ProjectInventory
+
+    server, project = payload["server"], payload["project_id"]
+    inventory = ProjectInventory(jobs.iam, jobs)
+
+    def snapshot():
+        check()
+        with jobs.store.read_snapshot() as db:
+            account = db.execute(
+                "SELECT enabled,system_admin FROM users WHERE id=?", (payload["owner"],)
+            ).fetchone()
+            if not account or not account["enabled"] or not account["system_admin"]:
+                raise WebUIError("CLAB_SERVER_DENIED", "管理権限が変更されています。", 403)
+            if clab_servers.get(db, server["id"]) != server:
+                raise WebUIError("CLAB_SERVER_CONFLICT", "実行サーバーが変更されています。", 409)
+            service = project_service(jobs, db, server, project, expected_root=payload["project_root"])
+            if (str(service.root) != payload["project_root"]
+                    or inventory.expected_identity(db, project) != payload["project_identity"]):
+                raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "Project identity が変更されています。", 409)
+            row = db.execute(
+                "SELECT revision,inspection,projects FROM clab_image_artifacts WHERE id=?",
+                (payload["artifact_id"],),
+            ).fetchone()
+            if not row or sha(encoded(list(row))) != payload["artifact_registration_sha256"]:
+                raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "Image 登録が変更されています。", 409)
+            original = None
+            if source is not None:
+                original = db.execute(
+                    "SELECT id,state,payload,result FROM jobs WHERE id=?", (payload["source_job"],)
+                ).fetchone()
+                if not original or sha(original["payload"].encode()) != payload["source_payload_sha256"]:
+                    raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "元の確認・導入 job が変更されています。", 409)
+            return service, original
+
+    service, original = snapshot()
+    if inspect_project(service)["project"]["id"] != payload["project_identity"]:
+        raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "Project identity が変更されています。", 409)
+    if payload.get("server_connection"):
+        from .bastion_execution import verify
+        verify(payload["server_connection"])
+    raw = None
+    if source is not None:
+        _, raw = source(jobs, original, payload["action"])
+        if sha(raw) != payload["preview_sha256"]:
+            raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "元の固定確認が変更されています。", 409)
+    if snapshot()[1] != original:
+        raise WebUIError("CLAB_IMAGE_LOAD_CHANGED", "照合中に元の job が変更されています。", 409)
+    return raw
+
+
 def execute(jobs,folder,payload,check,credentials=None):
     store,server=jobs.store,payload['server']
     def checked():
-        check()
-        with store.transaction() as db:
-            account=db.execute('SELECT enabled,system_admin FROM users WHERE id=?',(payload['owner'],)).fetchone()
-            if not account or not account['enabled'] or not account['system_admin']:
-                raise WebUIError('CLAB_SERVER_DENIED','管理権限が変更されています。',403)
-            if clab_servers.get(db,server['id'])!=server: raise WebUIError('CLAB_SERVER_CONFLICT','実行サーバーが変更されています。',409)
-            identity,root=project_context(jobs,db,server,payload['project_id'],expected_root=payload['project_root'])
-            if identity!=payload['project_identity'] or root!=payload['project_root']:
-                raise WebUIError('CLAB_IMAGE_LOAD_CHANGED','Project identity が変更されています。',409)
-            row=db.execute('SELECT revision,inspection,projects FROM clab_image_artifacts WHERE id=?',(payload['artifact_id'],)).fetchone()
-            if not row or sha(encoded(list(row)))!=payload['artifact_registration_sha256']:
-                raise WebUIError('CLAB_IMAGE_LOAD_CHANGED','Image 登録が変更されています。',409)
-            if payload['server_connection']:
-                from .bastion_execution import verify
-                verify(payload['server_connection'])
+        revalidate_image(jobs, payload, check)
     checked()
     with execution(jobs,payload['server_connection'],server,credentials,checked) as session:
         result=preview(directory=payload['project_root'],server_store=store.path,image_store=store.path,
@@ -90,6 +129,6 @@ def execute(jobs,folder,payload,check,credentials=None):
         from .bastion_execution import cli_options
         cli=cli+' '+shlex.join(cli_options(payload['server_connection'])) if payload['server_connection']['cli_allowed'] else ''
     from .offline_analysis import publish
-    with store.transaction() as db:
+    with store.transaction("image_preview") as db:
         store.audit(db,payload['owner'],'clab.image.preview','success',json.dumps(dict(server_id=server['id'],artifact_id=payload['artifact_id'],state=result['plan']['state'])))
     return publish(folder,payload,checked,'image-preview.json',cli,dict(image_load_preview_state=result['plan']['state']),archive=False)

@@ -93,6 +93,26 @@ def _string(data, name):
     return value
 
 
+def local_image_list(endpoint):
+    """Read the daemon and tags without changing the saved environment diagnosis."""
+    run = LocalProbeRunner(endpoint=endpoint)
+
+    def read(name):
+        result = run(name, run.expected(name))
+        if result["returncode"] != 0:
+            raise ProbeError("Docker の一覧を取得できません。")
+        return result["stdout"]
+
+    def daemon():
+        return _string(_object(read("docker_info")), "ID")
+
+    ident = daemon()
+    images, _ = image_rows(read("docker_images"))
+    if ident != daemon():
+        raise ProbeError("取得中に Docker daemon が変更されました。")
+    return dict(daemon_id=ident, images=images, completed_at=datetime.now(timezone.utc).isoformat())
+
+
 def probe(run, *, server_id, revision, endpoint, check=lambda: None, now=lambda: datetime.now(timezone.utc)):
     """run(name, argv) returns {returncode, stdout}; no arbitrary command input.
 
@@ -177,6 +197,7 @@ class LocalProbeRunner:
             raise ProbeError('登録済み binary の絶対 path が必要です。')
         self.endpoint, self.binaries = endpoint, dict(selected)
         self.timeout, self.maximum, self.check = timeout, maximum, check
+        self.before_command = None
 
     def expected(self,name):
         return fixed_command(name,self.endpoint)
@@ -192,27 +213,29 @@ class LocalProbeRunner:
             raise ProbeError('固定 probe command と一致しません。')
         return self._execute(expected)
 
-    def _execute(self, expected, *, input_fd=None):
+    def _execute(self, expected, *, input_fd=None, stdout_sink=None, timeout=None, proxy_env=None):
         """Private transport hook for fixed subclass commands, never API argv."""
         import os
         import selectors
         import signal
         import subprocess
         import time
+        if proxy_env and (expected[0] != "containerlab" or set(proxy_env) != {"HTTP_PROXY","HTTPS_PROXY","NO_PROXY"}):
+            raise ProbeError("Proxy の設定を確認してください。")
         binary = self.binaries[expected[0]]
-        self.check()
+        (self.before_command or self.check)()
         if binary is None:
             return dict(returncode=127, stdout='')
         try:
             process = subprocess.Popen([binary, *expected[1:]], stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
                 pass_fds=() if input_fd is None else (input_fd,),
-                env={'PATH': os.defpath, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'})
+                env={'PATH': os.defpath, 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', **(proxy_env or {})})
         except FileNotFoundError:
             return dict(returncode=127, stdout='')
         except PermissionError:
             return dict(returncode=126, stdout='')
-        deadline = time.monotonic() + self.timeout
+        deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
         output, total = bytearray(), 0
         selector, finished = None, False
         try:
@@ -228,6 +251,9 @@ class LocalProbeRunner:
                     chunk = os.read(key.fileobj.fileno(), 65536)
                     if not chunk:
                         selector.unregister(key.fileobj)
+                        continue
+                    if key.data and stdout_sink is not None:
+                        stdout_sink(chunk)
                         continue
                     total += len(chunk)
                     if total > self.maximum:

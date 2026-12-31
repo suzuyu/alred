@@ -31,10 +31,17 @@ def _path(value):
             and '..' not in value.split('/') and str(PurePosixPath(value)) == value)
 
 
+CPU_RATIOS = ("1", "1.25", "1.5", "2", "2.5", "3", "4")
+
+
+def cpu_policy(server):
+    return server.get("cpu_policy", {"ratio": "2", "revision": 0})
+
+
 def validate(value):
     fields = {'name', 'transport', 'ssh_profile', 'runtime_root', 'docker_endpoint',
               'allowed_projects', 'enabled'}
-    if not isinstance(value, dict) or set(value) != fields:
+    if not isinstance(value, dict) or set(value) - {'allow_create_root', 'operator_setup', 'kind_profiles', 'cpu_policy'} != fields or type(value.get('allow_create_root',False)) is not bool:
         raise ServerError('実行サーバーの登録項目を確認してください。')
     if (not isinstance(value['name'], str) or not 1 <= len(value['name'].strip()) <= 128
             or any(ord(c) < 32 for c in value['name'])
@@ -47,11 +54,23 @@ def validate(value):
     if ((value['transport'] == 'local' and value['ssh_profile'] is not None)
             or (value['transport'] == 'ssh' and not _id(value['ssh_profile']))):
         raise ServerError('SSH 接続では共通 profile を指定し、local では未指定にしてください。')
+    if 'operator_setup' in value:
+        from .clab_operator import valid_policy
+        if value['transport'] != 'ssh' or not valid_policy(value['operator_setup']):
+            raise ServerError('SSH 専用ユーザー名と自動設定の許可項目を確認してください。')
     projects = value['allowed_projects']
     if (not isinstance(projects, list) or not projects or len(projects) > 1000
             or any(not _id(p) and p != '*' for p in projects)
             or len(set(projects)) != len(projects) or ('*' in projects and projects != ['*'])):
         raise ServerError('利用可能 Project の ID または全 Project を指定してください。')
+    policy = cpu_policy(value)
+    if (not isinstance(policy, dict) or set(policy) != {"revision", "ratio"}
+            or type(policy["revision"]) is not int or policy["revision"] < 0
+            or policy["ratio"] not in CPU_RATIOS):
+        raise ServerError("CPU オーバーコミット許容倍率と設定の版を確認してください。")
+    if "kind_profiles" in value:
+        from .lab_kind_options import validate_profiles
+        validate_profiles(value["kind_profiles"])
     return deepcopy(value)
 
 
@@ -71,11 +90,15 @@ def _transaction(db):
         raise ServerError('サーバー管理には呼出元の transaction が必要です。')
 
 
-def get(db, server_id):
+def get(db, server_id, *, include_cpu=False):
     row = db.execute('SELECT revision,config FROM clab_servers WHERE id=?', (server_id,)).fetchone()
     if row is None:
         raise ServerError('登録済み実行サーバーがありません。', 'CLAB_SERVER_NOT_FOUND')
-    return dict(id=server_id, revision=row[0], **validate(json.loads(row[1])))
+    server = dict(id=server_id, revision=row[0], **validate(json.loads(row[1])))
+    # Placement, SSH identity, network reservations and probe snapshots stay stable.
+    if not include_cpu:
+        server.pop("cpu_policy", None)
+    return server
 
 
 def save(db, server_id, config, *, expected_revision, actor, at):
@@ -89,7 +112,25 @@ def save(db, server_id, config, *, expected_revision, actor, at):
         raise ServerError('登録が更新されています。内容を再確認してください。', 'CLAB_SERVER_CONFLICT')
     if old is None and db.execute("SELECT count(*) FROM clab_servers").fetchone()[0] >= 1000:
         raise ServerError("実行サーバーの登録上限（1000 件）です。", "CLAB_SERVER_LIMIT")
-    revision = expected_revision + 1
+    existing = get(db, server_id, include_cpu=True) if old else {}
+    current = cpu_policy(existing)
+    requested = value.pop("cpu_policy", current)
+    if requested["revision"] != current["revision"]:
+        raise ServerError("CPU 許容倍率が変更されました。一覧を更新してください。", "CLAB_SERVER_CONFLICT")
+    cpu_changed = requested["ratio"] != current["ratio"]
+    stored = {k: v for k, v in existing.items() if k not in {"id", "revision", "cpu_policy"}}
+    defaults = dict(kind_profiles=[], allow_create_root=False)
+    same = bool(old) and {**defaults, **stored} == {**defaults, **value}
+    if same:
+        # Preserve the exact stored representation used by old transfer receipts.
+        value = stored
+    if cpu_changed or "cpu_policy" in existing:
+        value["cpu_policy"] = dict(ratio=requested["ratio"], revision=current["revision"] + int(cpu_changed))
+    if same and not cpu_changed:
+        db.execute('INSERT INTO clab_server_events(actor,action,server_id,revision,at) VALUES (?,?,?,?,?)',
+                   (actor, 'server.unchanged', server_id, expected_revision, at))
+        return get(db, server_id)
+    revision = expected_revision + int(not same)
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True)
     if old:
         updated = db.execute('UPDATE clab_servers SET revision=?,config=? WHERE id=? AND revision=?',
@@ -103,6 +144,10 @@ def save(db, server_id, config, *, expected_revision, actor, at):
             raise ServerError('登録が更新されています。', 'CLAB_SERVER_CONFLICT') from exc
     db.execute('INSERT INTO clab_server_events(actor,action,server_id,revision,at) VALUES (?,?,?,?,?)',
                (actor, 'server.update' if old else 'server.create', server_id, revision, at))
+    if cpu_changed:
+        policy = value["cpu_policy"]
+        db.execute('INSERT INTO clab_server_events(actor,action,server_id,revision,at) VALUES (?,?,?,?,?)',
+                   (actor, f"server.cpu.{policy['revision']}.{policy['ratio']}", server_id, revision, at))
     return get(db, server_id)
 
 
@@ -150,8 +195,8 @@ def finish_probe(db, probe_id, result, *, actor, at):
                (actor, 'probe.complete', row[0], row[1], at))
 
 
-def view(db, server_id):
-    server = get(db, server_id)
+def view(db, server_id, *, include_cpu=False):
+    server = get(db, server_id, include_cpu=include_cpu)
     def item(row):
         return None if row is None else dict(id=row[0], revision=row[1], state=row[2],
                                             result=json.loads(row[3]) if row[3] else None)

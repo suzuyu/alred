@@ -261,22 +261,16 @@ def local_db(state):
     """Open existing private state only; never create or migrate a database."""
     root = Path(state).expanduser().absolute()
     path = root / "accounts.sqlite3"
-    for target in (
-        root,
-        path,
-        root / "initialized.json",
-        *[
-            p
-            for p in (
-                Path(str(path) + "-wal"),
-                Path(str(path) + "-shm"),
-                Path(str(path) + "-journal"),
-            )
-            if p.exists() or p.is_symlink()
-        ],
-    ):
-        info = target.lstat()
-        if target.is_symlink() or (
+    sidecars = tuple(Path(str(path) + s) for s in ("-wal", "-shm", "-journal"))
+    for target in (root, path, root / "initialized.json", *sidecars):
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            # SQLite can remove a sidecar as another connection commits.
+            if target in sidecars:
+                continue
+            raise
+        if (
             not stat.S_ISDIR(info.st_mode)
             if target == root
             else not stat.S_ISREG(info.st_mode)

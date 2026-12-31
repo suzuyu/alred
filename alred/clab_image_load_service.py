@@ -6,7 +6,9 @@ import hashlib
 import re
 import os
 from pathlib import Path
+import sqlite3
 import stat
+import time
 
 from . import clab_image_catalog as catalog
 from .clab_image_archive import inspect_archive
@@ -50,18 +52,36 @@ def pinned_source(*,directory,server_store,image_store,image_root,server_id,serv
                   artifact_id,artifact_revision,session=None,revalidate=lambda:None,check=lambda:None):
     """Pin registry rows, canonical Project and private source identity once."""
     project=Project(directory);metadata=project.inspect()['project']
-    server,scope=registration(server_store,server_id,project,metadata['id'],session=session)
-    if type(server_revision) is not int or server['revision']!=server_revision:
-        fail('実行サーバーの登録 revision が変更されています。','CLAB_SERVER_CONFLICT')
-    initial=_artifact(image_store,artifact_id,artifact_revision,(metadata['id'],scope))
+
+    def read_pins():
+        # Only retry closed registry reads. Never repeat a probe or a load.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                current, scope = registration(server_store, server_id, project, metadata['id'], session=session)
+                if type(server_revision) is not int or current['revision'] != server_revision:
+                    fail('実行サーバーの登録 revision が変更されています。', 'CLAB_SERVER_CONFLICT')
+                artifact = _artifact(image_store, artifact_id, artifact_revision, (metadata['id'], scope))
+                return current, scope, artifact
+            except sqlite3.OperationalError as exc:
+                if (getattr(exc, 'sqlite_errorcode', 0) & 255) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.2)
+                check()
+                if time.monotonic() >= deadline:
+                    raise
+
+    server, scope, initial = read_pins()
     root=Path(image_root).absolute();archive=root/'sha256'/artifact_id/'image.tar'
     inspection_path=archive.parent/'inspection.json'
     signatures=(_signature(archive),_signature(inspection_path))
     def checked():
         check();revalidate();check()
-        current,current_scope=registration(server_store,server_id,project,metadata['id'],session=session)
+        current, current_scope, current_artifact = read_pins()
         if (current!=server or current_scope!=scope or project.inspect()['project']!=metadata
-                or _artifact(image_store,artifact_id,artifact_revision,(metadata['id'],scope))!=initial
+                or current_artifact!=initial
                 or (_signature(archive),_signature(inspection_path))!=signatures):
             fail('確認中に Project・サーバー・Image object が変更されています。再確認してください。')
     return project,metadata,server,initial,root,archive,checked
@@ -91,6 +111,8 @@ def preview(*,directory,server_store,image_store,image_root,server_id,server_rev
     checked()
     loaded=catalog.load(root,artifact_id,check=check)
     inspection=inspect_archive(archive,check=check)
+    if 'manifest_digest' not in loaded:
+        inspection.pop('manifest_digest', None)
     if inspection!=loaded or inspection!=initial['inspection']:
         fail('Image archive の実検査と登録済み metadata が一致しません。')
     checked()

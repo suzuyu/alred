@@ -1,6 +1,7 @@
 """Stable Project-local device identities, independent of Web account storage."""
 
 from copy import deepcopy
+import hashlib
 import re
 
 
@@ -73,7 +74,7 @@ def correct_binding(previous, original, hostname, new_id, environment):
     return registry
 
 
-def plan_identities(rows, environment, previous=None):
+def plan_identities(rows, environment, previous=None, *, clone_project=None):
     """Resolve unambiguous first registrations and preserve retired identities.
 
     Unresolved identities do not prevent inventory publication. They cannot be
@@ -125,6 +126,9 @@ def plan_identities(rows, environment, previous=None):
                     "機器 ID 候補の文字・長さが未対応です。明示 ID の指定が必要です。"
                 )
                 continue
+            if clone_project is not None:
+                suffix = hashlib.sha256(f"{clone_project}/{ident}".encode()).hexdigest()[:24]
+                ident = f"{ident[:228]}-{suffix}"
             if ident.casefold() in used_ids:
                 unresolved[host] = (
                     "機器 ID 候補が既存・廃止済み ID と競合しています。再利用できません。"

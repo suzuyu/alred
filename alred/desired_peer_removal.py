@@ -1,11 +1,9 @@
 """Verify a virtual vPC peer-link when retiring both placements of a created VLAN."""
 
 from datetime import datetime
-import ipaddress
-import re
 
 from .allocation_observation import config_resources
-from .allocation_vpc import keepalive
+from .allocation_vpc import virtual_peer_endpoint as _endpoint, virtual_peers_match
 from .desired_state import effective, fail
 from .desired_transit_origin import _creation, _sources, _svi
 from .health.commands import normalize_command
@@ -13,83 +11,6 @@ from .health.manifest import generation_hashes
 from .health.parsers import parse_nxos_command
 from .health.route_leak_sources import _read_source
 from .schema import canonical_sha256
-from .transform import split_config_sections
-
-
-def _endpoint(body):
-    sections = [
-        [line.strip() for line in block if line.strip()]
-        for block in split_config_sections(body)
-    ]
-    sections = [section for section in sections if section]
-    domains = [s for s in sections if s[0].startswith("vpc domain ")]
-    links = [s for s in sections if "vpc peer-link" in s[1:]]
-    if len(domains) != 1 or len(links) != 1:
-        return None
-    domain, link = domains[0], links[0]
-    port = re.fullmatch(r"interface (port-channel([1-9][0-9]{0,4}))", link[0])
-    domain_id = re.fullmatch(r"vpc domain ([1-9][0-9]{0,3})", domain[0])
-    virtual = [line for line in domain[1:] if line.startswith("virtual peer-link")]
-    ka = keepalive(body)
-    if not port or not domain_id or not ka or ka.get("invalid") or len(virtual) != 1:
-        return None
-    addresses = re.fullmatch(
-        r"virtual peer-link destination ([0-9.]+) source ([0-9.]+)(?: dscp [0-9]+)?",
-        virtual[0],
-    )
-    if not addresses:
-        return None
-    destination, source = addresses.groups()
-    try:
-        endpoints = [ipaddress.IPv4Address(ip) for ip in (source, destination)]
-    except ValueError:
-        return None
-    if source == destination or any(
-        ip.is_unspecified or ip.is_multicast for ip in endpoints
-    ):
-        return None
-    loopbacks = [s for s in sections if f"ip address {source}/32" in s[1:]]
-    if (
-        len(loopbacks) != 1
-        or not re.fullmatch(r"interface loopback[0-9]+", loopbacks[0][0], re.I)
-        or any(line.startswith("vrf member ") for line in loopbacks[0][1:])
-    ):
-        return None
-    if any(
-        re.match(rf"channel-group {port[2]}(?:\s|$)", line)
-        for s in sections
-        for line in s[1:]
-    ):
-        return None
-    allowed = {
-        "switchport",
-        "switchport mode trunk",
-        "switchport trunk allowed vlan all",
-        "spanning-tree port type network",
-        "vpc peer-link",
-        "no shutdown",
-    }
-    if (
-        link.count("vpc peer-link") != 1
-        or link.count("switchport mode trunk") != 1
-        or any(
-            line not in allowed
-            and not re.fullmatch(
-                r"description .+|storm-control (?:broadcast|multicast|unicast) level [0-9.]+|storm-control action (?:shutdown|trap)",
-                line,
-            )
-            for line in link[1:]
-        )
-    ):
-        return None
-    return dict(
-        domain=int(domain_id[1]),
-        port=port[1],
-        source=source,
-        destination=destination,
-        keepalive=ka,
-        config_sha256=canonical_sha256([domain, link, loopbacks[0]]),
-    )
 
 
 def _operational(snapshot, path, host, endpoint, vlan, *, present):
@@ -155,19 +76,7 @@ def review(store, candidate, bodies, *, before=None, before_path=None):
     if not vlan or (states[1].get("vlan"), states[1]["vni"]) != (vlan, vni):
         return {}
     ends = [_endpoint(bodies[h]) for h in hosts]
-    if not all(ends):
-        return {}
-    a, b = ends
-    if (
-        a["domain"] != b["domain"]
-        or a["source"] != b["destination"]
-        or b["source"] != a["destination"]
-        or a["keepalive"]["vrf"] != b["keepalive"]["vrf"]
-        or any(
-            ends[i]["keepalive"]["source"] != ends[1 - i]["keepalive"]["destination"]
-            for i in (0, 1)
-        )
-    ):
+    if not virtual_peers_match(*ends):
         return {}
     with store._read() as db:
         works = (

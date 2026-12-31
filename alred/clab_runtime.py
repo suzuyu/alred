@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import difflib
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -73,6 +74,24 @@ def sanitized_semantic_config(text: str) -> str:
     return "\n".join(lines).rstrip() + ("\n" if lines else "")
 
 
+def _management_defaults(text: str) -> tuple[int, list[str]]:
+    """Keep management defaults scoped to their NX-OS VRF."""
+    sections = 0
+    management = False
+    routes = []
+    for line in text.splitlines():
+        command = " ".join(line.lower().split())
+        if not command or command.startswith(("!", "#")):
+            continue
+        if not line[0].isspace():
+            management = command == "vrf context management"
+            if management:
+                sections += 1
+        elif management and re.match(r"^ip route (?:0\.0\.0\.0(?:/0)?|default)(?: |$)", command):
+            routes.append(command)
+    return sections, routes
+
+
 def verify_nxos_lab_running_config(expected: str, current: str) -> dict[str, Any]:
     """Compare security and connectivity invariants without requiring byte equality."""
     expected_lines = sanitized_semantic_config(expected).splitlines()
@@ -82,6 +101,9 @@ def verify_nxos_lab_running_config(expected: str, current: str) -> dict[str, Any
     for line in current_lines:
         current_counts[line] = current_counts.get(line, 0) + 1
     missing: list[str] = []
+    sections, routes = _management_defaults(expected)
+    if len(routes) == 1 and (sections != 1 or _management_defaults(current) != (1, routes)):
+        missing.append("management VRF: expected a single matching IPv4 default route")
     for line in expected_lines:
         if current_counts.get(line, 0) > 0:
             current_counts[line] -= 1
@@ -143,6 +165,14 @@ def load_clab_node_deadlines(
     return lab_name, deadlines
 
 
+def _readiness(runtime: str, health: str | None, *, docker: bool = False) -> str:
+    if runtime in {"exited", "dead", "removing"}:
+        return "failed"
+    if runtime == "running" and (health == "healthy" or (docker and health is None)):
+        return "ready"
+    return "waiting"
+
+
 def docker_node_state(
     lab_name: str,
     node: str,
@@ -176,32 +206,8 @@ def docker_node_state(
         if isinstance(health, Mapping)
         else None
     )
-    if health_status == "healthy":
-        return {
-            "status": "ready",
-            "source": "docker-inspect",
-            "container": container,
-            "runtime": runtime_status,
-            "health": health_status,
-        }
-    if health_status in {"unhealthy"} or runtime_status in {"exited", "dead", "removing"}:
-        return {
-            "status": "failed",
-            "source": "docker-inspect",
-            "container": container,
-            "runtime": runtime_status,
-            "health": health_status,
-        }
-    if health_status is None and runtime_status == "running":
-        return {
-            "status": "ready",
-            "source": "docker-inspect",
-            "container": container,
-            "runtime": runtime_status,
-            "health": None,
-        }
     return {
-        "status": "waiting",
+        "status": _readiness(runtime_status, health_status, docker=True),
         "source": "docker-inspect",
         "container": container,
         "runtime": runtime_status,
@@ -318,21 +324,12 @@ def containerlab_inspect_node_states(
         runtime_status = str(row.get("state", "unknown")).lower()
         status_text = str(row.get("status", "unknown")).strip()
         status_lower = status_text.lower()
-        health_status = (
-            "unhealthy" if "unhealthy" in status_lower
-            else "healthy" if "healthy" in status_lower
-            else None
+        health_status = next(
+            (s for s in ("unhealthy", "starting", "healthy") if re.search(rf"\b{s}\b", status_lower)),
+            None,
         )
-        if health_status == "healthy":
-            status = "ready"
-        elif health_status == "unhealthy" or runtime_status in {
-            "exited", "dead", "removing"
-        }:
-            status = "failed"
-        else:
-            status = "waiting"
         states[node] = {
-            "status": status,
+            "status": _readiness(runtime_status, health_status),
             "source": "containerlab-inspect",
             "container": str(row.get("name", "")),
             "runtime": runtime_status,
@@ -379,6 +376,7 @@ def wait_for_clab_nodes(
         honor_startup_delay=honor_startup_delay,
     )
     pending = set(deadlines)
+    health_seen: set[str] = set()
     results: dict[str, dict[str, Any]] = {}
     last_states: dict[str, dict[str, Any]] = {}
     last_inspect_error: str | None = None
@@ -410,18 +408,21 @@ def wait_for_clab_nodes(
                 if inspect_states is not None and node in inspect_states
                 else docker_node_state(lab_name, node, runner=runner)
             )
-            if state["status"] not in {"ready", "failed"}:
+            if state.get("health"):
+                health_seen.add(node)
+            if inspect_states is not None and state["status"] not in {"ready", "failed"}:
                 docker_state = docker_node_state(
                     lab_name,
                     node,
                     container_name=str(state.get("container", "")) or None,
                     runner=runner,
                 )
-                if (
-                    docker_state["status"] in {"ready", "failed"}
-                    or inspect_states is None
-                ):
+                if docker_state.get("health"):
+                    health_seen.add(node)
+                if docker_state["status"] in {"ready", "failed"} or docker_state.get("health"):
                     state = docker_state
+            if node in health_seen and state["status"] == "ready" and state.get("health") != "healthy":
+                state = dict(state, status="waiting", detail="waiting for explicit healthy status")
             if state != last_states.get(node) and status_callback is not None:
                 status_callback(_readiness_message(node, state))
             last_states[node] = state

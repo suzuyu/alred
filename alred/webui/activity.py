@@ -37,6 +37,8 @@ class Activity(BaseModel):
     running: bool
     ended: bool
     progress: int | None = None
+    trial_pattern: str | None = None
+    trial_passed: bool | None = None
     timing: dict | None = None
     ai_scope: str | None = None
     ai_expires: str | None = None
@@ -111,6 +113,7 @@ def snapshot(jobs, actor, project, scope, *, with_progress=True):
             AND CASE WHEN json_valid(m.value) THEN json_extract(m.value,'$.state') END='requested'
         )
         SELECT j.id,j.actor,j.project,j.payload,j.updated,j.revision,j.state,
+          CASE WHEN json_extract(j.payload,'$.smoke_id') IS NOT NULL THEN j.result END AS trial_result,
           m.value AS request, r.value AS mark, recent.id AS recent
         FROM candidates JOIN jobs j ON j.id=candidates.id
         LEFT JOIN recent ON recent.id=j.id
@@ -179,8 +182,12 @@ def snapshot(jobs, actor, project, scope, *, with_progress=True):
                 and kind in {"managed-health", "health-snapshot"}
             ):
                 collecting[row["id"]] = row["payload"]
+            trial = payload.get("smoke_id") and kind == "clab-server-setup"
+            summary = json.loads(row["trial_result"] or "{}") if trial else {}
             items.append(
                 Activity(
+                    trial_pattern=(summary.get("pattern") or payload["setup"].get("pattern","linux")) if trial else None,
+                    trial_passed=summary.get("passed") if trial and state == "succeeded" else None,
                     id=row["id"],
                     kind=kind,
                     target=target,

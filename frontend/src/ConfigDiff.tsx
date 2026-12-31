@@ -11,9 +11,15 @@ const pageSize = 500;
 export function ConfigDiff({
   diff,
   emptyMessage,
+  leftLabel = "比較元 A",
+  rightLabel = "比較先 B",
+  shortLabels = ["A", "B"],
 }: {
   diff: string;
   emptyMessage: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  shortLabels?: [string, string];
 }) {
   const [layout, setLayout] = useState("split");
   const [page, setPage] = useState(0);
@@ -25,7 +31,7 @@ export function ConfigDiff({
   );
   if (!diff) return <p>{emptyMessage}</p>;
   return (
-    <section aria-label="Config の差分表示">
+    <section className="config-diff-view" aria-label="Config の差分表示">
       <label>
         Config 差分の表示形式
         <FormSelect
@@ -52,27 +58,29 @@ export function ConfigDiff({
         <pre className="log-comparison-unified">{diff}</pre>
       ) : (
         <>
-          <div className="config-diff-paging">
-            <span>
-              {currentPage * pageSize + 1}～
-              {Math.min((currentPage + 1) * pageSize, rows.length)} /{" "}
-              {rows.length} 表示行
-            </span>
-            <Button
-              variant="secondary"
-              isDisabled={currentPage === 0}
-              onClick={() => setPage(currentPage - 1)}
-            >
-              前の差分ページ
-            </Button>
-            <Button
-              variant="secondary"
-              isDisabled={(currentPage + 1) * pageSize >= rows.length}
-              onClick={() => setPage(currentPage + 1)}
-            >
-              次の差分ページ
-            </Button>
-          </div>
+          {rows.length > pageSize && (
+            <div className="config-diff-paging">
+              <span>
+                {currentPage * pageSize + 1}～
+                {Math.min((currentPage + 1) * pageSize, rows.length)} /{" "}
+                {rows.length} 表示行
+              </span>
+              <Button
+                variant="secondary"
+                isDisabled={currentPage === 0}
+                onClick={() => setPage(currentPage - 1)}
+              >
+                前の差分ページ
+              </Button>
+              <Button
+                variant="secondary"
+                isDisabled={(currentPage + 1) * pageSize >= rows.length}
+                onClick={() => setPage(currentPage + 1)}
+              >
+                次の差分ページ
+              </Button>
+            </div>
+          )}
           <div
             className="log-comparison-scroll"
             tabIndex={0}
@@ -86,9 +94,9 @@ export function ConfigDiff({
               <thead>
                 <tr>
                   <th>元の行</th>
-                  <th>比較元 A</th>
+                  <th>{leftLabel}</th>
                   <th>先の行</th>
-                  <th>比較先 B</th>
+                  <th>{rightLabel}</th>
                 </tr>
               </thead>
               <tbody>
@@ -103,7 +111,9 @@ export function ConfigDiff({
                       </tr>
                     ) : (
                       <tr key={index}>
-                        <td>{row.leftLine ?? "—"}</td>
+                        <td data-side={shortLabels[0]}>
+                          {row.leftLine ?? "—"}
+                        </td>
                         <td
                           className={
                             row.kind === "change" && row.left !== undefined
@@ -117,7 +127,9 @@ export function ConfigDiff({
                               : `${row.kind === "change" ? "-" : " "}${row.left}`}
                           </pre>
                         </td>
-                        <td>{row.rightLine ?? "—"}</td>
+                        <td data-side={shortLabels[1]}>
+                          {row.rightLine ?? "—"}
+                        </td>
                         <td
                           className={
                             row.kind === "change" && row.right !== undefined

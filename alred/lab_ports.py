@@ -3,10 +3,11 @@ from copy import deepcopy
 import hashlib
 import re
 
+from .allocation_vpc import virtual_peer_endpoint
 from .health.overlay import parse_overlay_running_config, parse_evpn_control_plane_running_config
 from .transform import split_config_sections
 
-PARSER_VERSION = 'nxos-lab-ports-v1'
+PARSER_VERSION = 'nxos-lab-ports-v2'
 INTERFACE = re.compile(r'(?:Ethernet[1-9]\d*/[1-9]\d*(?:/[1-9]\d*)?|port-channel[1-9]\d*)')
 
 
@@ -34,7 +35,16 @@ def parse(text):
         observations['errors'].append('予約 VLAN／native tagging の独自設定は未対応です。')
     if len(re.findall(r'^vpc domain\s+\S+', text, re.M)) > 1:
         observations['errors'].append('vPC domain の定義が重複しています。')
+    # A virtual peer must never fall back to the physical peer-link check.
+    if re.search(r'^\s*(?:no )?virtual peer-link\b', text, re.M):
+        observations['virtual_peer'] = None
+        versions = re.findall(r'^version[ \t]+(\S+)', text, re.M)
+        if (len(versions) == 1 and re.fullmatch(r'10\.6\(\d+[a-z]?\)', versions[0])
+                and {'feature vpc', 'feature lacp'}.issubset(text.splitlines())
+                and len(re.findall(r'^\s*(?:no )?virtual peer-link\b', text, re.M)) == 1):
+            observations['virtual_peer'] = virtual_peer_endpoint(text)
     defined = set()
+    summaries = set()
     sections = split_config_sections(text)
     svi_seen = set()
     for section in sections:
@@ -51,8 +61,16 @@ def parse(text):
         if match := re.fullmatch(r'vlan\s+(.+)', section[0]):
             try:
                 values = vlan_set(match.group(1))
-                if values & defined:
+                # NX-OS lists the VLANs first, then emits per-VLAN attributes.
+                body = [line.strip() for line in section[1:]
+                        if line.strip() and not line.lstrip().startswith('!')]
+                detail = match.group(1).isdigit() and body and values <= summaries
+                if values & defined and not detail:
                     raise ValueError('VLAN の定義 block が重複しています。')
+                if len(values) > 1 and not body:
+                    summaries.update(values)
+                else:
+                    summaries.difference_update(values)
                 defined |= values
                 state = 'suspended' if any(v.strip() in {'state suspend', 'shutdown'} for v in section[1:]) else 'active'
                 if any(v.strip().startswith('state ') and v.strip() not in {'state suspend', 'state active'} for v in section[1:]):
@@ -143,6 +161,10 @@ def parse(text):
             port['provenance'].append('NX-OS default native VLAN: 1')
         port['effective'] = effective
         port['status'] = 'UNKNOWN' if port['errors'] or observations['errors'] else 'PARSED'
+    if peer := observations.get('virtual_peer'):
+        link = observations['ports'].get(peer['port'])
+        if not link or link['status'] != 'PARSED' or link['observed_admin'] == 'disabled':
+            observations['virtual_peer'] = None
     if observations['errors']:
         observations['status'] = 'UNKNOWN'
     return observations

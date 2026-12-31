@@ -258,6 +258,7 @@ def run(args):
         import sqlite3
         import uvicorn
         from .store import Store
+        from .storage_error import background_error_fields
         from .tls import prepare_tls
         from .app import create_app
 
@@ -344,9 +345,10 @@ def run(args):
                         while not stopping.is_set():
                             try:
                                 await asyncio.to_thread(supervisor.tick)
-                            except (sqlite3.Error, WebUIError, OSError):
+                            except (sqlite3.Error, WebUIError, OSError) as exc:
                                 print(
                                     "WEBUI_JOB_STORAGE: job の受付・実行管理を保留しました。",
+                                    background_error_fields(exc),
                                     file=sys.stderr,
                                 )
                             await pause(1)
@@ -362,9 +364,10 @@ def run(args):
                         while not stopping.is_set():
                             try:
                                 await asyncio.to_thread(dispatch, store)
-                            except sqlite3.Error:
+                            except sqlite3.Error as exc:
                                 print(
                                     "WEBUI_SYSLOG_STORAGE: syslog queue の処理に失敗しました。",
+                                    background_error_fields(exc),
                                     file=sys.stderr,
                                 )
                             await pause(1)

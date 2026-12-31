@@ -59,7 +59,7 @@ def _json(raw):
 
 
 def inspect_archive(filename, *, maximum_archive_bytes=64 * 1024**3,
-                    maximum_content_bytes=128 * 1024**3, check=lambda: None):
+                    maximum_content_bytes=128 * 1024**3, check=lambda: None, progress=None):
     for limit in (maximum_archive_bytes, maximum_content_bytes):
         if type(limit) is not int or not 1024 <= limit <= 1024**4:
             fail('Image 検査の容量上限は 1 KiB～1 TiB の byte 数で指定してください。')
@@ -75,9 +75,11 @@ def inspect_archive(filename, *, maximum_archive_bytes=64 * 1024**3,
         raw = Reader(original, maximum_archive_bytes, check)
         compressed = gzip.GzipFile(fileobj=raw) if magic == b'\x1f\x8b' else None
         content = Reader(compressed or raw, maximum_content_bytes, check)
-        hashes, documents, directories, json_bytes = {}, {}, set(), 0
+        hashes, documents, directories, sizes, json_bytes = {}, {}, set(), {}, 0
         try:
-            with tarfile.open(fileobj=content, mode='r|', tarinfo=Header) as archive:
+            if progress:
+                progress('verify', 0, before.st_size)
+            with tarfile.open(fileobj=content, mode='r|', bufsize=256*1024, tarinfo=Header) as archive:
                 for item in archive:
                     check()
                     name = member_name(item.name.rstrip('/') if item.isdir() else item.name)
@@ -98,7 +100,10 @@ def inspect_archive(filename, *, maximum_archive_bytes=64 * 1024**3,
                             block = stream.read(1024**2)
                             if not block: break
                             digest.update(block)
+                            if progress:
+                                progress("verify", raw.count, before.st_size)
                             if keep: chunks.append(block)
+                    sizes[name] = item.size
                     hashes[name] = digest.hexdigest()
                     if keep: documents[name] = b''.join(chunks)
                 # Include padding in bounds/hash and validate gzip trailer; no hidden second tar.
@@ -111,7 +116,7 @@ def inspect_archive(filename, *, maximum_archive_bytes=64 * 1024**3,
             if (raw.count != before.st_size or (before.st_size,before.st_mtime_ns,before.st_ctime_ns)
                     != (after.st_size,after.st_mtime_ns,after.st_ctime_ns)):
                 fail('検査中に Image archive が変更されました。')
-            result = metadata(hashes, documents, directories)
+            result = metadata(hashes, documents, directories, sizes)
             return dict(schema_version=1, archive_sha256=raw.digest.hexdigest(), archive_bytes=raw.count,
                         content_bytes=content.count, members=len(hashes)+len(directories),
                         verified=True, trusted_source=False, runtime_ready=False, **result)
@@ -121,7 +126,25 @@ def inspect_archive(filename, *, maximum_archive_bytes=64 * 1024**3,
             if compressed is not None: compressed.close()
 
 
-def metadata(hashes, documents, directories):
+def matches_id(value, observed):
+    """Accept only a fixed config or reproducible uncompressed manifest ID."""
+    return bool(observed) and observed in (
+        value.get('image_config_digest', value.get('image_id')), value.get('manifest_digest'))
+
+
+def manifest_digest(config, layers, hashes, sizes):
+    # The serialized descriptor order and media types are part of this digest.
+    def descriptor(media, name):
+        return dict(mediaType='application/vnd.docker.' + media,
+                    digest='sha256:' + hashes[name], size=sizes[name])
+    manifest = dict(schemaVersion=2, mediaType='application/vnd.docker.distribution.manifest.v2+json',
+                    config=descriptor('container.image.v1+json', config),
+                    layers=[descriptor('image.rootfs.diff.tar', name) for name in layers])
+    payload = json.dumps(manifest, separators=(',', ':')).encode()
+    return 'sha256:' + hashlib.sha256(payload).hexdigest()
+
+
+def metadata(hashes, documents, directories, sizes):
     manifest = _json(documents.get('manifest.json', b'null'))
     if not isinstance(manifest, list) or len(manifest) != 1 or not isinstance(manifest[0], dict):
         fail('単一 image の Docker save manifest.json が必要です。OCI index／複数 image は未対応です。')
@@ -159,5 +182,6 @@ def metadata(hashes, documents, directories):
     if set(hashes) - allowed or any(not any(v.startswith(d+'/') for v in allowed) for d in directories):
         fail('Image archive に未対応または未参照の member があります。')
     return dict(format='docker-save-v1', repository=tag.rsplit(':',1)[0], tag=tag.rsplit(':',1)[1],
+                manifest_digest=manifest_digest(config, layers, hashes, sizes),
                 reference=tag, image_config_digest='sha256:'+config_digest,
                 platform='linux/'+arch+('/'+variant if variant else ''), layers=len(layers))

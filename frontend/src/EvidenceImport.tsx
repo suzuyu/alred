@@ -10,19 +10,30 @@ import {
   TextInput,
   Title,
 } from "@patternfly/react-core";
+import {
+  labBackend,
+  labJob,
+  LabReceiver,
+  useLabNavigation,
+} from "./LabNavigation";
 import { InlineJob, CliCode } from "./OfflineAnalysis";
 type Request = (path: string, body?: object) => Promise<any>;
 export function EvidenceImport({
   project,
+  lab = false,
+  reference,
   request,
   manage,
 }: {
   project: string;
+  lab?: boolean;
+  reference?: string;
   request: Request;
-  manage: Request;
+  manage: (path: string, body: object) => Promise<any>;
 }) {
   const [file, setFile] = useState<File | null>(null),
     [checksum, setChecksum] = useState(""),
+    [checksumFile, setChecksumFile] = useState(""),
     [sensitive, setSensitive] = useState(false),
     [ack, setAck] = useState(false),
     [large, setLarge] = useState(false);
@@ -38,16 +49,53 @@ export function EvidenceImport({
   const stop = useRef(false),
     version = useRef(0),
     key = useRef("");
-  useEffect(() => () => { version.current++; stop.current=true; }, []);
+  useEffect(
+    () => () => {
+      version.current++;
+      stop.current = true;
+    },
+    [],
+  );
   const base = `projects/${project}/evidence-uploads`;
+  const validHash = /^[0-9a-f]{64}$/i.test(checksum.trim());
+  const checksumInput = useRef<HTMLInputElement>(null);
+  function clearChecksumFile() {
+    if (checksumInput.current) checksumInput.current.value = "";
+    setChecksumFile("");
+  }
+  async function readChecksum(input: File | undefined) {
+    reset();
+    const ticket = version.current;
+    setChecksum("");
+    setChecksumFile("");
+    if (!input) return;
+    try {
+      const line = input.size <= 1024 ? await input.text() : "";
+      if (ticket !== version.current) return;
+      const match = /^([0-9a-f]{64})  (.+?)(?:\r?\n)?$/i.exec(line);
+      if (!match || match[2] !== file?.name) {
+        setError(
+          "選択した archive 名を含む .sha256 ファイルを 1 件指定してください。",
+        );
+        return;
+      }
+      setChecksumFile(line);
+      setChecksum(match[1].toLowerCase());
+    } catch {
+      if (ticket === version.current)
+        setError("照合ファイルを読み取れません。");
+    }
+  }
   function reset() {
     version.current++;
+    setJob(null);
     setStaging(null);
     setSealed(null);
     setProgress(0);
     setError("");
     setAck(false);
     setPassword("");
+    setReason("");
     key.current = "";
   }
   async function upload() {
@@ -62,7 +110,9 @@ export function EvidenceImport({
         upload = await request(base, {
           filename: file.name,
           size: file.size,
-          checksum: checksum.trim() || null,
+          lab,
+          checksum_file: checksumFile || null,
+          checksum: checksumFile ? null : checksum.trim().toLowerCase() || null,
           sensitive,
         });
         if (ticket !== version.current) return;
@@ -109,13 +159,18 @@ export function EvidenceImport({
     setBusy(true);
     setError("");
     try {
-      const result = await manage(`${base}/${sealed.id}/jobs`, {
+      const payload = {
         sha256: sealed.sha256,
         request_key: key.current,
-        acknowledge_sensitive: ack,
+        acknowledge_sensitive: sensitive && ack,
+        ...(reference ? { confirm_source: ack } : {}),
         current_password: password,
         reason,
-      });
+      };
+      const path = `${base}/${sealed.id}/jobs`;
+      const result = lab
+        ? await labJob((p, b) => manage(p, b!), path, payload, request)
+        : await manage(path, payload);
       setJob(result);
       setSealed(null);
     } catch (e) {
@@ -128,7 +183,13 @@ export function EvidenceImport({
   return (
     <Card>
       <CardBody className="evidence-import-form">
-        <Title headingLevel="h1">インポート</Title>
+        <Title headingLevel={lab ? "h2" : "h1"}>
+          {reference
+            ? "作成元に資料を追加"
+            : lab
+              ? "外部 Package の取込"
+              : "インポート"}
+        </Title>
         <p>
           別環境の Evidence Package を Project
           に受領します。検証済みの資料として保管し、機器への接続・設定投入・台帳更新は行いません。
@@ -157,23 +218,51 @@ export function EvidenceImport({
                 accept=".gz,.tar.gz"
                 onChange={(e) => {
                   reset();
+                  clearChecksumFile();
+                  setChecksum("");
                   setFile(e.target.files?.[0] || null);
                   setLarge(false);
                 }}
               />
               <label htmlFor="evidence-upload-checksum">
-                外部 checksum（SHA-256、任意）
+                外部 checksum（SHA-256、{lab || reference ? "必須" : "任意"}）
               </label>
               <TextInput
                 id="evidence-upload-checksum"
                 value={checksum}
                 onChange={(_, v) => {
                   reset();
+                  clearChecksumFile();
                   setChecksum(v);
                 }}
               />
+              {(lab || reference) && (
+                <>
+                  <label htmlFor="evidence-checksum-file">
+                    または別送の照合ファイル（.sha256）
+                  </label>
+                  <input
+                    type="file"
+                    id="evidence-checksum-file"
+                    accept=".sha256"
+                    ref={checksumInput}
+                    disabled={!file}
+                    onChange={(e) => void readChecksum(e.target.files?.[0])}
+                  />
+                  <p>
+                    archive を選び、別送の 64 桁の SHA-256 を入力するか、同じ
+                    archive 名を含むファイルを指定します。
+                  </p>
+                </>
+              )}
+              {checksum && !validHash && (
+                <p role="alert">
+                  SHA-256 は 64 桁の 16 進数で指定してください。
+                </p>
+              )}
               <label htmlFor="evidence-upload-kind">機密区分</label>
               <FormSelect
+                isDisabled={lab || !!reference}
                 id="evidence-upload-kind"
                 value={sensitive ? "sensitive" : "sanitized"}
                 onChange={(_, v) => {
@@ -210,6 +299,7 @@ export function EvidenceImport({
               <Button
                 isDisabled={
                   !file ||
+                  ((lab || !!reference || !!checksum) && !validHash) ||
                   busy ||
                   receiving ||
                   (file.size >= 1024 ** 3 && !large) ||
@@ -257,6 +347,14 @@ export function EvidenceImport({
                     ? "外部 checksum と一致"
                     : "外部 checksum なし。内部 Manifest と全 member の検証を行います。"}
                 </p>
+                {reference && (
+                  <Checkbox
+                    id="reference-source-confirm"
+                    label={`「${reference}」の資料として追加できることを確認した`}
+                    isChecked={ack}
+                    onChange={(_, checked) => setAck(checked)}
+                  />
+                )}
                 <label htmlFor="evidence-import-reason">受領理由</label>
                 <TextInput
                   id="evidence-import-reason"
@@ -287,7 +385,10 @@ export function EvidenceImport({
                 )}
                 <Button
                   isDisabled={
-                    busy || !reason.trim() || (sensitive && (!ack || !password))
+                    busy ||
+                    !reason.trim() ||
+                    (!!reference && !ack) ||
+                    (sensitive && (!ack || !password))
                   }
                   onClick={() => void submit()}
                 >
@@ -295,14 +396,25 @@ export function EvidenceImport({
                 </Button>
               </section>
             )}
-            {job && <InlineJob ident={job.id} request={request} />}
+            {job && <InlineJob key={job.id} ident={job.id} request={request} />}
           </>
         )}
       </CardBody>
     </Card>
   );
 }
-export function EvidenceImportResult({ value }: { value: any }) {
+export function EvidenceImportResult({
+  value,
+  ident,
+  project,
+}: {
+  value: any;
+  ident: string;
+  project?: string;
+}) {
+  const { open } = useLabNavigation();
+  const receiver = React.useContext(LabReceiver);
+  const backend = labBackend(receiver?.backend || "", "generate");
   const data = value.data;
   return (
     <section aria-label="Evidence インポート結果">
@@ -328,6 +440,24 @@ export function EvidenceImportResult({ value }: { value: any }) {
         <dd>{data.verification.archive_sha256}</dd>
       </dl>
       <p>台帳への取り込みやラボ生成は別の明示操作です。</p>
+      {data.verification.profile === "digital-twin" &&
+        !data.contains_verbatim_config &&
+        project &&
+        receiver?.id === project &&
+        backend && (
+          <div className="lab-actions">
+            <Button
+              onClick={() =>
+                open({ page: backend.inputs, project, imported: ident })
+              }
+            >
+              {backend.title} の生成条件へ進む
+            </Button>
+            <span>
+              受取先：{receiver.name} ／ 取込 ID：{ident}
+            </span>
+          </div>
+        )}
       <details>
         <summary>同等の CLI</summary>
         <CliCode code={value.cli} label="Evidence import の同等 CLI" />

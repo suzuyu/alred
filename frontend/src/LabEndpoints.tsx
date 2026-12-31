@@ -1,3 +1,5 @@
+import { Topology } from "./LabDelivery";
+import { LabRoute, StaticRoutes, invalidRoutes, routeDraft, routeCSV } from "./LabRoute";
 import React, { useEffect, useState } from "react";
 import {
   Alert,
@@ -11,6 +13,7 @@ import {
   TextInput,
   Title,
 } from "@patternfly/react-core";
+import { Estimate } from "./LabSizing";
 import { TopologyCanvas } from "./TopologyCanvas";
 import { JobProgress } from "./JobProgress";
 import { useJobState } from "./useJobState";
@@ -19,7 +22,7 @@ import { LabTransfer } from "./LabTransfer";
 import { downloadFile } from "./download";
 
 type Request = (path: string, body?: object) => Promise<any>;
-const headers = {
+export const headers = {
   linux: [
     "hostname",
     "VLAN_ID",
@@ -31,6 +34,9 @@ const headers = {
     "LEAF1_IF",
     "LEAF2",
     "LEAF2_IF",
+    "SET_DEFAULT_ROUTE",
+    "ROUTES4",
+    "ROUTES6",
   ],
   kind: [
     "cluster",
@@ -48,7 +54,35 @@ const headers = {
     "LEAF2_IF",
   ],
 };
-const quoted = (v: string) => '"' + v.replaceAll('"', '""') + '"';
+// Preserve management routing on rows created before route columns existed.
+export function linuxForAppend(csv: string) {
+  const lines = csv.trimEnd().split(/\r?\n/);
+  const header = headers.linux.join(",");
+  if (!lines[0] && lines.length === 1) return header;
+  const existing = lines[0].replaceAll('"', "");
+  if (existing === header) return lines.join("\n");
+  const names = existing.split(",");
+  if (![10, 11, 12].includes(names.length) || existing !== headers.linux.slice(0, names.length).join(",")) return null;
+  const suffix = headers.linux.slice(names.length).map(k => k === "SET_DEFAULT_ROUTE" ? ",false" : ",").join("");
+  return [header, ...lines.slice(1).map(row => row.trim() ? row + suffix : row)].join("\n");
+}
+
+export const workerName = (number: number) =>
+  number === 1 ? "worker" : "worker" + number;
+export function nextWorker(csv: string, cluster: string) {
+  const [head, ...rows] = csv.split(/\r?\n/);
+  const cols = head.replaceAll('"', "").split(",");
+  const names = new Set(
+    rows
+      .map((row) => row.replaceAll('"', "").split(","))
+      .filter((fields) => fields[cols.indexOf("cluster")] === cluster)
+      .map((fields) => fields[cols.indexOf("hostname")]),
+  );
+  let i = 1;
+  while (names.has(workerName(i))) i++;
+  return workerName(i);
+}
+export const quoted = (v: string) => '"' + v.replaceAll('"', '""') + '"';
 const shell = (v: string) => "'" + v.replaceAll("'", "'\\''") + "'";
 function save(name: string, content: string) {
   const url = URL.createObjectURL(
@@ -80,6 +114,8 @@ function GenerationResult({
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [isPublished, setIsPublished] = useState(false);
+  const [kindOpen, openKind] = useState(false);
+  const [scriptOpen, openScript] = useState(false);
   const { job, error } = useJobState(id, request, busy);
   async function publish() {
     setBusy(true);
@@ -160,6 +196,20 @@ function GenerationResult({
             title="新しい追加世代を作成しました。公開版・稼働中の Lab は変更していません。"
           />
           <p>生成世代: {result.generation_id}</p>
+          <details onToggle={(e) => openKind(e.currentTarget.open)}>
+            <summary>kind YAML</summary>
+            {kindOpen && <Topology key={result.plan_id} kind plan={{
+              request, base: "projects/" + project, plan_id: result.plan_id,
+              generation_id: result.generation_id,
+            }} />}
+          </details>
+          <details onToggle={(e) => openScript(e.currentTarget.open)}>
+            <summary>初期化スクリプト</summary>
+            {scriptOpen && <Topology key={result.plan_id} script plan={{
+              request, base: "projects/" + project, plan_id: result.plan_id,
+              generation_id: result.generation_id,
+            }} />}
+          </details>
           {files
             .filter((f) => f.path === "lab-runtime.tar.gz")
             .map((f) => (
@@ -193,6 +243,7 @@ function GenerationResult({
             <Alert isInline variant="info" title={result.bundle_unavailable} />
           )}
           <LabTransfer
+            planId={result.plan_id}
             project={project}
             lab={result.lab_id}
             generation={result.generation_id}
@@ -302,6 +353,8 @@ export function LabEndpoints({
   const [role, setRole] = useState("control-plane"),
     [ipv4, setIPv4] = useState(""),
     [ipv6, setIPv6] = useState("");
+  const [viaLab, route] = useState(true);
+  const [routes, setRoutes] = useState(routeDraft());
   const [linux, setLinux] = useState(headers.linux.join(",") + "\n"),
     [cluster, setCluster] = useState(headers.kind.join(",") + "\n");
   const [result, setResult] = useState<any>(null),
@@ -458,10 +511,17 @@ export function LabEndpoints({
       return;
     }
     const values: Record<string, string> = {
-      hostname: kind === "linux" ? name : role,
+      hostname:
+        kind === "linux"
+          ? name
+          : role === "worker"
+            ? nextWorker(cluster, name)
+            : role,
       cluster: name,
       VLAN_ID: vlan,
       IP_CIDR: ipv4,
+      SET_DEFAULT_ROUTE: String(viaLab),
+      ...routeCSV(routes),
       IPV6_CIDR: ipv6,
       LEAF1: ports[0],
       LEAF1_IF: ports[1],
@@ -470,8 +530,15 @@ export function LabEndpoints({
     };
     const fields = kind === "linux" ? headers.linux : headers.kind;
     const line = fields.map((k) => quoted(values[k] || "")).join(",") + "\n";
-    if (kind === "linux") setLinux((old) => old.trimEnd() + "\n" + line);
-    else setCluster((old) => old.trimEnd() + "\n" + line);
+    if (kind === "linux") {
+      const previous = linuxForAppend(linux);
+      if (previous === null) {
+        setError("Linux CSV の列順を確認してください。");
+        return;
+      }
+      setLinux(previous + "\n" + line);
+      route(true);
+    } else setCluster((old) => old.trimEnd() + "\n" + line);
     {
       const nodes = { ...(images.topology?.nodes || {}) };
       if (imageMode === "override") nodes[name] = { image: imageValue };
@@ -479,6 +546,7 @@ export function LabEndpoints({
       setImages({ topology: { ...images.topology, nodes } });
     }
     setResult(null);
+    setRoutes(routeDraft());
     setIPv4("");
     setIPv6("");
   }
@@ -719,7 +787,7 @@ export function LabEndpoints({
           <Alert
             isInline
             variant="info"
-            title="接続候補の確認・CSV 検証・新しい追加世代の生成に対応しています。生成結果から実行サーバーへ転送できます。起動は外部 CLI で明示的に行います。"
+            title="接続候補の確認・CSV 検証・新しい追加世代の生成に対応しています。生成結果から実行サーバーへ転送できます。起動前確認後に、管理者による起動または手動起動を選べます。"
           />
           <p>
             Linux の既定 Image: {catalog.image_defaults?.linux} ／ kind の既定
@@ -836,7 +904,7 @@ export function LabEndpoints({
               <FormSelect
                 id="endpoint-kind"
                 value={kind}
-                onChange={(_, v) => setKind(v)}
+                onChange={(_, v) => { setKind(v); setRoutes(routeDraft()); }}
               >
                 <FormSelectOption value="linux" label="Linux サーバー" />
                 <FormSelectOption
@@ -855,6 +923,7 @@ export function LabEndpoints({
                 onChange={(_, v) => setName(v)}
               />
             </FormGroup>
+            <LabRoute linux={kind === "linux"} viaLab={viaLab} change={route} />
             {kind === "kind" && (
               <FormGroup label="member" fieldId="endpoint-member">
                 <FormSelect
@@ -866,11 +935,14 @@ export function LabEndpoints({
                     value="control-plane"
                     label="control-plane"
                   />
-                  <FormSelectOption value="worker" label="worker" />
+                  <FormSelectOption
+                    value="worker"
+                    label={nextWorker(cluster, name)}
+                  />
                 </FormSelect>
                 <p>
-                  各 1 行を追加してください。worker は別の Leaf
-                  ペア・ポートを選べます。
+                  control-plane は 1 台、worker は 1 台以上です。worker
+                  は追加ごとに自動採番し、別の Leaf ペア・ポートを選べます。
                 </p>
               </FormGroup>
             )}
@@ -929,11 +1001,12 @@ export function LabEndpoints({
                 onChange={(_, v) => setIPv6(v)}
               />
             </FormGroup>
+            <StaticRoutes value={routes} update={setRoutes} ipv4={ipv4} ipv6={ipv6} />
             <Button
               variant="secondary"
               onClick={add}
               isDisabled={
-                busy || !selected?.selectable || !name || (!ipv4 && !ipv6)
+                busy || !selected?.selectable || !name || (!ipv4 && !ipv6) || invalidRoutes(routes, ipv4, ipv6)
               }
             >
               追加定義へ追加
@@ -1031,6 +1104,7 @@ export function LabEndpoints({
           )}
           {result && (
             <>
+              <Estimate request={request} options={result.estimate_input} />
               <Alert
                 isInline
                 variant="success"

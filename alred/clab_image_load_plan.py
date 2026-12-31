@@ -7,6 +7,7 @@ import math
 import re
 
 from .clab_environment import DIGEST, MAX_IMAGES, TAG, repository
+from .clab_image_archive import matches_id
 from .clab_servers import ServerError
 from .lab_image_preflight import architecture
 from .clab_environment import ProbeError
@@ -39,7 +40,9 @@ def stamp(value):
 
 
 def inspect_metadata(value):
-    if (not isinstance(value,dict) or set(value)!=INSPECTION_FIELDS
+    if (not isinstance(value,dict) or set(value) - {'manifest_digest'} != INSPECTION_FIELDS
+            or ('manifest_digest' in value and (not isinstance(value['manifest_digest'], str)
+                or not DIGEST.fullmatch(value['manifest_digest'])))
             or type(value.get('schema_version')) is not int or value['schema_version']!=1
             or value.get('verified') is not True or value.get('runtime_ready') is not False
             or type(value.get('trusted_source')) is not bool or value.get('format')!='docker-save-v1'
@@ -134,7 +137,7 @@ def plan(inspection, snapshot, *, capacity, revalidate, check=lambda:None,
     refs = inventory(snapshot)
     canonical_reference = repo+':'+inspection['tag']
     existing = refs.get(canonical_reference)
-    state = 'ALREADY_PRESENT' if existing==inspection['image_config_digest'] else 'BLOCKED_TAG_COLLISION' if existing else 'READY'
+    state = 'ALREADY_PRESENT' if matches_id(inspection, existing) else 'BLOCKED_TAG_COLLISION' if existing else 'READY'
     blockers = []
     if state=='BLOCKED_TAG_COLLISION': blockers.append('同一 TAG が異なる Image ID を参照しています。別 TAG の archive を作成してください。上書きしません。')
     try: compatible = architecture(inspection['platform'].split('/')[1])==arch
@@ -167,5 +170,7 @@ def plan(inspection, snapshot, *, capacity, revalidate, check=lambda:None,
                                reference=inspection['reference'],canonical_reference=canonical_reference,
                                image_id=inspection['image_config_digest'],platform=inspection['platform']),
                  existing_image_id=existing,estimate=estimates)
+    if 'manifest_digest' in inspection:
+        value['artifact']['manifest_digest'] = inspection['manifest_digest']
     value['confirmation'] = hashlib.sha256(encoded(value)).hexdigest()
     return value

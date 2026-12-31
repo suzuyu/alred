@@ -9,7 +9,7 @@ from .config import WebUIError
 from .project_inventory import ProjectInventory
 
 
-def project_context(jobs, db, server, ident, *, expected_root=None):
+def project_service(jobs, db, server, ident, *, expected_root=None):
     if not ident or (ident not in server['allowed_projects'] and '*' not in server['allowed_projects']):
         raise WebUIError('CLAB_SERVER_DENIED', '実行サーバーを利用できる Project を選択してください。', 403)
     inventory = ProjectInventory(jobs.iam, jobs)
@@ -25,10 +25,24 @@ def project_context(jobs, db, server, ident, *, expected_root=None):
                     or any(p.is_symlink() for p in (root, *root.parents))):
                 raise WebUIError('CLAB_SERVER_CONFLICT', '受付後に Project の登録先が変更されています。', 409)
             service = Project(root)
-        state = service.inspect()
+        return service
     except ProjectError as exc:
         raise WebUIError(exc.code, str(exc), 409) from exc
-    inventory.require_identity(db, ident, state)
+
+
+def inspect_project(service):
+    from ..project import ProjectError
+
+    try:
+        return service.inspect()
+    except ProjectError as exc:
+        raise WebUIError(exc.code, str(exc), 409) from exc
+
+
+def project_context(jobs, db, server, ident, *, expected_root=None):
+    service = project_service(jobs, db, server, ident, expected_root=expected_root)
+    state = inspect_project(service)
+    ProjectInventory(jobs.iam, jobs).require_identity(db, ident, state)
     return state['project']['id'], str(service.root)
 
 
@@ -57,6 +71,14 @@ def choices(jobs, token, server_id, project, *, project_authorizer=None):
         for key, route in sorted(document['ssh_routes'].items()):
             profile_id = route['hops'][0]
             profile = document['ssh_profiles'][profile_id]
+            if 'server_via' in profile:
+                via = document['ssh_routes'][profile['server_via']]
+                gateway = document['ssh_profiles'][via['hops'][0]]
+                if not (gateway['enabled'] and via.get('enabled', True)
+                        and allowed('web', via['allowed_origins'])
+                        and allowed(ident, via['allowed_projects'])
+                        and allowed(ident, gateway['allowed_projects'])):
+                    continue
             if (profile_id == server['ssh_profile'] and route.get('enabled', True)
                     and profile['enabled'] and 'server' in profile['purposes']
                     and allowed('web', route['allowed_origins'])
@@ -68,7 +90,7 @@ def choices(jobs, token, server_id, project, *, project_authorizer=None):
                                       'alred', 'clab-server', 'probe', '--server-id', server['id'],
                                       '--server-revision', str(server['revision']), '--docker-endpoint', server['docker_endpoint'],
                                       '--ssh-bastion-profiles', str(path), '--ssh-bastion-route', key])
-                                      if allowed('cli', route['allowed_origins']) else None)))
+                                      if allowed('cli', route['allowed_origins']) and ('server_via' not in profile or allowed('cli', via['allowed_origins'])) else None)))
         return dict(items=items)
 
 
@@ -87,7 +109,7 @@ def prepare(jobs, db, server, project, selection):
             if record['profile_id'] != server['ssh_profile']:
                 raise WebUIError('CLAB_SERVER_DENIED', '登録サーバーと SSH 経路の profile が一致しません。', 403)
             return dict(record=record, project=project, project_root=root, method=selection.method,
-                        username=session.username, cli_allowed=allowed('cli', session.route['allowed_origins']))
+                        username=session.username, cli_allowed=session.allows_origin('cli'))
     except BastionError as exc:
         raise error(exc) from exc
 
@@ -102,7 +124,7 @@ def execution(jobs, value, server, secrets, check):
     record = value['record']
     def checked():
         check()
-        with jobs.store.transaction() as db:
+        with jobs.store.read_snapshot() as db:
             ident, root = project_context(jobs, db, server, value['project'], expected_root=value['project_root'])
             if ident != record['project'] or root != value['project_root']:
                 raise WebUIError('CLAB_SERVER_CONFLICT', '確認中に Project の登録が変更されました。', 409)

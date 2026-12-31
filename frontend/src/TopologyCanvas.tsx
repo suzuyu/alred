@@ -24,7 +24,11 @@ const TopologyNode = memo(({ data }: NodeProps) => {
   const d = data as any;
   return (
     <div
+      data-lab-device={d.picked === undefined ? undefined : d.hostname}
+      data-picked={d.picked}
       style={{
+        opacity: d.matched === false ? 0.36 : 1,
+        outline: d.picked ? "3px solid #0066cc" : undefined,
         width: "100%",
         height: "100%",
         boxSizing: "border-box",
@@ -41,7 +45,17 @@ const TopologyNode = memo(({ data }: NodeProps) => {
         justifyContent: "center",
         alignItems: d.kind === "group" ? "flex-start" : "center",
         padding: 2,
-        fontSize: d.kind === "interface" ? 10 : 12,
+        fontSize:
+          d.labGroup === "outer"
+            ? 24
+            : d.labGroup === "role"
+              ? 19
+              : d.picked !== undefined
+                ? 17
+                : d.kind === "interface"
+                  ? 10
+                  : 12,
+        fontWeight: d.labGroup ? 600 : undefined,
       }}
     >
       {d.reference?.kind === "cloud" && (
@@ -71,7 +85,13 @@ const TopologyNode = memo(({ data }: NodeProps) => {
             : undefined
         }
       >
+        {d.picked && <strong aria-hidden="true">✓ </strong>}
         {d.label}
+        {d.missingConfig && (
+          <strong style={{ display: "block", color: "#9f3a05" }}>
+            Config 不足
+          </strong>
+        )}
       </span>
       {(d.handles || []).map((h: any) => (
         <Handle

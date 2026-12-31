@@ -19,11 +19,13 @@ import paramiko
 def run(args):
     try:
         from .ssh_bastion_cli import configured
-        from .ssh_bastion import load, read_regular, relative, fail as route_fail
-        from .collection_catalog import sha
+        from .ssh_bastion import load, trust_digest, fail as route_fail
         from .project import Project
         project=Project(args.directory)
-        identity=project.inspect()['project']['id']
+        initial=project.inspect()
+        identity=initial['project']['id']
+        from .lab_lifecycle import validate_request
+        validate_request(args)
         if getattr(args,'bind_runtime',False):
             from .lab_transfer_service import registration_metadata
             server,_=registration_metadata(args.store,args.server_id,project,identity)
@@ -45,7 +47,7 @@ def run(args):
                 document,digest=load(path)
                 profile=document['ssh_profiles'].get(record['profile_id'])
                 if (digest!=record['source_sha256'] or not profile
-                        or sha(read_regular(path.parent/relative(profile['host_key_ref'])))!=record['known_hosts_sha256']):
+                        or trust_digest(document,profile,path.parent)!=record['known_hosts_sha256']):
                     route_fail('転送中に SSH 経路・ホスト鍵が変更されています。','SSH_ROUTE_CHANGED')
             if getattr(args,'bind_runtime',False):
                 result=bind_runtime(args,check=check,session=session,
@@ -54,6 +56,13 @@ def run(args):
                 if getattr(args,'runtime_identity_sha256',None) or getattr(args,'confirm_runtime_binding',False):
                     raise clab_servers.ServerError('稼働 identity と確認は --bind-runtime と合わせて指定してください。','CLAB_TRANSFER_INVALID')
                 result=transfer(args,session=session,check=check)
+        if getattr(args, 'inspect_start', False):
+            from .lab_start_resources import guidance
+            command = guidance(result, project, expected_revision=initial['current'])
+            if command:
+                result['external_cli'] = command
+            else:
+                result['start_blocked'] = '台帳の公開世代、登録先、資源、競合、確認時刻を再確認してください。'
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (BastionError, ProbeError, ProjectError, clab_servers.ServerError, WebUIError, LockError, BackupCryptoError, BackupSnapshotError) as exc:
@@ -89,7 +98,7 @@ def bind_runtime(args, *, check=lambda: None, actor='cli', session=None, session
 
 
 def add_parser(commands):
-    p = commands.add_parser('transfer', help='Generate and place a verified Lab bundle on a registered local or SSH server; never deploy')
+    p = commands.add_parser('transfer', help='Generate and place a verified Lab bundle on a registered local or SSH server; lifecycle requires explicit confirmation')
     p.add_argument('--directory', required=True, help='Source Lab Project directory')
     p.add_argument('--store', default='.alred/clab-servers.sqlite3')
     p.add_argument('--server-id', required=True)
@@ -100,7 +109,11 @@ def add_parser(commands):
     p.add_argument('--instance-id', default='default')
     p.add_argument('--prepare-execution',action='store_true',help='Also prepare an independent execution copy; does not deploy or overwrite changed runs')
     p.add_argument('--reconcile-completed',action='store_true',help='Verify an existing completed transfer and release only its remaining lock; never upload or retry')
-    p.add_argument('--inspect-start',action='store_true',help='Read a completed execution copy, fresh environment, fixed Image IDs and existing runtime before manual start; never deploy, load, pull or bind')
+    p.add_argument('--runtime-action',choices=['start','stop','destroy'],help='Explicitly operate a checked execution copy with --runtime-confirmation and --reason')
+    from .lab_start_resources import CPU_RATIOS
+    p.add_argument('--cpu-overcommit', choices=CPU_RATIOS, help='Allow this CPU ratio for one managed start only, with the matching cpu_overcommit.startup_hash from --inspect-start')
+    p.add_argument('--runtime-confirmation',help='startup_hash for start or action_hash for the observed next_action')
+    p.add_argument('--inspect-start',action='store_true',help='Read a completed execution copy, fresh environment, fixed Image IDs and existing runtime before approved start (managed kind requires a dedicated server and verified Node Image); never deploy, load, pull or bind')
     p.add_argument('--inspect-runtime',action='store_true',help='Verify a completed execution copy and read fixed Docker runtime identities; never deploy, bind or change device access')
     p.add_argument('--bind-runtime',action='store_true',help='Explicitly publish verified local or SSH runtime binding evidence; never deploy or authenticate devices')
     p.add_argument('--runtime-identity-sha256',help='Exact identity hash from the preceding runtime inspection; required for binding')
@@ -110,7 +123,7 @@ def add_parser(commands):
     p.add_argument('--recovery-snapshot',help='SHA-256 returned by incomplete inspection; changed state refuses unlock')
     p.add_argument('--recovery-id',help='32 hex recovery attempt ID; reuse explicitly to reconcile an interrupted unlock')
     p.add_argument('--confirm-sender-stopped',action='store_true',help='Confirm that every original sender was stopped; no PID/TTL inference')
-    p.add_argument('--reason',help='Reason for incomplete unlock (1 to 1000 characters)')
+    p.add_argument('--reason',help='Reason for lifecycle (1-500 characters, destroy also releases the matching binding) or incomplete unlock (1-1000)')
     p.add_argument('--transfer-id', help='32 hex attempt ID; omitted: create a new attempt')
     from .ssh_bastion_cli import add_arguments
     add_arguments(p)

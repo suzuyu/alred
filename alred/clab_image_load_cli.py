@@ -14,8 +14,7 @@ from .clab_image_load_service import preview
 
 def run(args):
     from .ssh_bastion_cli import configured
-    from .ssh_bastion import load, read_regular, relative, fail
-    from .collection_catalog import sha
+    from .ssh_bastion import load, trust_digest, fail
     try:
         identity=Project(args.directory).inspect()['project']['id']
         with configured(args,purpose='server',project_identity=identity) as session:
@@ -24,7 +23,7 @@ def run(args):
                 record=args._ssh_bastion_record;path=Path(record['source_path'])
                 document,digest=load(path);profile=document['ssh_profiles'].get(record['profile_id'])
                 if (digest!=record['source_sha256'] or not profile
-                        or sha(read_regular(path.parent/relative(profile['host_key_ref'])))!=record['known_hosts_sha256']):
+                        or trust_digest(document,profile,path.parent)!=record['known_hosts_sha256']):
                     fail('Image 確認中に SSH 定義・ホスト鍵が変更されています。','SSH_ROUTE_CHANGED')
             result=preview(directory=args.directory,server_store=args.store,image_store=args.image_store or Path(args.image_root)/'catalog.sqlite3',
                 image_root=args.image_root,server_id=args.server_id,server_revision=args.server_revision,

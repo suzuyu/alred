@@ -57,3 +57,15 @@ def profile(text, linux_nodes, clusters):
                 fail('Image profile に image 以外の属性を含めないでください。', 'PROJECT_LAB_IMAGE')
             result[section][name] = dict(image=image(attributes['image']))
     return dict(topology=result)
+
+
+def endpoint_images(layout):
+    """Resolve the actual generated Linux and cluster nodes, excluding ext-container members."""
+    inherited = defaults({"topology": layout})
+    result = {}
+    for name, node in layout["nodes"].items():
+        kind = node.get("kind")
+        if kind in inherited:
+            result[name] = dict(kind=kind, image=image(node.get("image", inherited[kind])),
+                                individual="image" in node)
+    return result

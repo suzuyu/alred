@@ -192,7 +192,16 @@ def execute(journal, *, archive, session, session_pin, server_root, lock_root,
                 running_check = _capacity_monitor(checked, sample_capacity)
                 running_check(force=True)
                 incoming.seek(0)
-                runner = runner_factory(session, incoming, endpoint=accepted['server']['docker_endpoint'], check=running_check)
+                # A packet is at most 32 KiB. Check the entire pinned registry
+                # at load boundaries and periodically during the single command.
+                next_poll = 0.0
+                def stream_check():
+                    nonlocal next_poll
+                    check()
+                    if time.monotonic() >= next_poll:
+                        running_check()
+                        next_poll = time.monotonic() + 0.2
+                runner = runner_factory(session, incoming, endpoint=accepted['server']['docker_endpoint'], check=stream_check)
                 if hasattr(runner, 'timeout'):
                     runner.timeout = min(runner.timeout, max(0.001, deadline-time.monotonic()))
                 journal.record_intent(lease, revalidate=checked, check=running_check)

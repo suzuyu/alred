@@ -63,7 +63,12 @@ import { BatchAccess } from "./BatchAccess";
 import { SyslogSettings } from "./SyslogSettings";
 import { ClabImages } from "./ClabImages";
 import { Backups } from "./Backups";
+import {TemplateAdmin} from "./LabFeatures";
+import { LabResources } from "./LabResources";
 import { ClabServers } from "./ClabServers";
+import { LabCreate } from "./LabCreate";
+import { RelatedLabs } from "./VirtualLabs";
+import { labBackends, LabNavigation, type LabRoute } from "./LabNavigation";
 import { LabProjectPlan } from "./LabProjectPlan";
 import { LabEndpoints } from "./LabEndpoints";
 import { APIReference } from "./APIReference";
@@ -81,6 +86,8 @@ type User = {
   expires_at: string;
 };
 type Scope = {
+  environment?: string | null;
+  reference_only?: boolean;
   id: string;
   name: string;
   kind: string;
@@ -105,7 +112,7 @@ function App() {
   const pendingReauthentication = useRef(0);
   const [reauthenticating, setReauthenticating] = useState(false);
   const incompatible = useRef("");
-  const [compatibilityError, setCompatibilityError] = useState("");
+  const [compatibilityError, setCompatibilityError] = useState<APIError | null>(null);
   const [user, setUser] = useState<User | null>(null),
     [csrf, setCsrf] = useState(""),
     [ready, setReady] = useState(false),
@@ -137,6 +144,8 @@ function App() {
     [infra, setInfra] = useState(""),
     [fabric, setFabric] = useState(""),
     [version, setVersion] = useState("");
+  const [labRoute, setLabRoute] = useState<LabRoute | null>(null);
+  const [backendGroup, setBackendGroup] = useState<string | null>("containerlab");
   const [deviceAccess, setDeviceAccess] = useState("none");
   const [branding, setBranding] = useState(defaultBranding);
   const brand = branding.header_display_name;
@@ -215,13 +224,18 @@ function App() {
     window.addEventListener("alred-overlay-work", open);
     return () => window.removeEventListener("alred-overlay-work", open);
   }, []);
+  const [serverView,setServerView] = useState<{ id: string; page: "network" | "diagnosis" | "kind"; nodeImage?: string }>();
+  const [imageServer,setImageServer] = useState("");
   const navigate = (target: string, section?: IAMPage) => {
     if (busy || user?.must_change_password) return;
+    setImageServer("");
+    setServerView(undefined);
     if (target === "ai-chat") {
       chat.page();
       if (window.matchMedia("(max-width: 960px)").matches) setMenu(false);
       return;
     }
+    setLabRoute(null);
     chat.hide();
     setNotification(undefined);
     if (target !== "overlay-work") {
@@ -241,6 +255,40 @@ function App() {
       requestAnimationFrame(() => contentRef.current?.focus());
     }
   };
+  function selectLabProject(id: string) {
+    setProject(id);
+    setFabric("");
+    setInfra("");
+    setDeviceAccess("none");
+    clearSecrets();
+    try {
+      if (user) localStorage.setItem("alred:last-project:" + user.username, id);
+    } catch {}
+  }
+  function openLab(route: LabRoute) {
+    if (busy || !user || user.must_change_password) return;
+    navigate(route.page);
+    if (route.project) selectLabProject(route.project);
+    setLabRoute(route);
+    setExpandedGroup("virtual-labs");
+    const backend = labBackends.find(b => b.pages.some(([id]) => id === route.page));
+    if (backend) setBackendGroup(backend.id);
+    requestAnimationFrame(() => {
+      contentRef.current?.focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    });
+  }
+  async function labChange(path: string, body: object, revision?: number) {
+    setBusy(true);
+    try {
+      const reply = await api(path, body, csrf, revision);
+      accept(reply, page);
+      await refreshScopes();
+      return reply.result;
+    } finally {
+      setBusy(false);
+    }
+  }
   const navItem = (id: string, label: string, section?: IAMPage) => (
     <NavItem
       key={section || id}
@@ -268,6 +316,7 @@ function App() {
   const clearSession = () => {
     setNotification(undefined);
     sessionGeneration.current += 1;
+    setLabRoute(null);
     setUser(null);
     setDeviceAccess("none");
     setCsrf("");
@@ -324,9 +373,12 @@ function App() {
       return result;
     } catch (error) {
       const failure = error as APIError;
-      if (failure.code === "WEBUI_UI_VERSION_MISMATCH") {
+      if (
+        failure.code === "WEBUI_UI_VERSION_MISMATCH" ||
+        failure.code === "WEBUI_UI_CONTRACT_UNCONFIRMED"
+      ) {
         incompatible.current = failure.message;
-        setCompatibilityError(failure.message);
+        setCompatibilityError(failure);
         clearSession();
       }
       if (
@@ -621,12 +673,22 @@ function App() {
       <main className="login">
         <Card>
           <CardBody>
-            <Title headingLevel="h1">WebUI の更新状態を確認してください</Title>
-            <Alert variant="danger" title={compatibilityError} isInline />
+            <Title headingLevel="h1">
+              {compatibilityError.code === "WEBUI_UI_CONTRACT_UNCONFIRMED"
+                ? "WebUI の応答を確認できませんでした"
+                : "WebUI の更新状態を確認してください"}
+            </Title>
+            <Alert variant="danger" title={compatibilityError.message} isInline />
             <p>
-              操作を停止しました。実行結果が不明な変更は自動再送しません。再起動後に一覧で状態を確認してください。DB
-              の削除・初期化は不要です。
+              画面の操作を停止しました。受付済みの処理はサーバーで続いている場合があります。変更は自動再送しません。
+              DB の削除・初期化は不要です。
             </p>
+            {compatibilityError.code === "WEBUI_UI_CONTRACT_UNCONFIRMED" && (
+              <p>
+                画面を再読み込みし、「実行履歴」と登録先の一覧を確認してください。
+                実行中はサーバーの再起動や同じ操作の再送を避けてください。
+              </p>
+            )}
             <Button onClick={() => window.location.reload()}>
               画面を再読み込み
             </Button>
@@ -728,6 +790,7 @@ function App() {
                     "Project",
                     project,
                     (v) => {
+                      if (page !== "lab-create" || !labRoute?.update) setLabRoute(null);
                       setProject(v);
                       try {
                         if (v)
@@ -782,6 +845,7 @@ function App() {
                     onChange={setDeviceAccess}
                   />
                   <p className="scope-role">
+                    {scopes.filter(s=>s.id===project && s.environment).map(s=><strong key={s.id}>環境　{s.environment}{s.reference_only?"（参照専用・接続不可）":""} ／ </strong>)}
                     自分の権限：
                     {selected
                       ? selected.roles.map((r) => roleNames[r]).join("・") ||
@@ -976,17 +1040,25 @@ function App() {
                   {navItem("physical-cables", "ケーブルリスト")}
                 </NavExpandable>
                 <NavExpandable
-                  title="Containerlab"
-                  groupId="containerlab"
-                  isExpanded={expandedGroup === "containerlab"}
-                  isActive={["lab-project", "lab-endpoints"].includes(page)}
+                  title="仮想ラボ"
+                  groupId="virtual-labs"
+                  isExpanded={expandedGroup === "virtual-labs"}
+                  isActive={page === "lab-list" || page === "lab-create" || labBackends.some(b => b.pages.some(([id]) => page === id))}
                   buttonProps={{ disabled: busy || user.must_change_password }}
                   onExpand={(_, expanded) =>
-                    setExpandedGroup(expanded ? "containerlab" : null)
+                    setExpandedGroup(expanded ? "virtual-labs" : null)
                   }
                 >
-                  {navItem("lab-project", "入力・生成")}
-                  {navItem("lab-endpoints", "サーバー・クラスタ")}
+                  {navItem("lab-list", "ラボ一覧")}
+                  {navItem("lab-create", "ラボを作成")}
+                  {labBackends.map(b => (
+                    <NavExpandable key={b.id} title={b.title} groupId={b.id}
+                      isExpanded={backendGroup === b.id}
+                      isActive={b.pages.some(([id]) => id === page)}
+                      onExpand={(_, expanded) => setBackendGroup(expanded ? b.id : null)}>
+                      {b.pages.map(([id, label]) => navItem(id, label))}
+                    </NavExpandable>
+                  ))}
                 </NavExpandable>
                 <NavExpandable
                   title="データ管理"
@@ -1051,6 +1123,8 @@ function App() {
                     isActive={[
                       "definitions",
                       "ssh-bastion",
+                      "lab-config-templates",
+                      "lab-resources",
                       "clab-servers",
                       "clab-images",
                       "ai-providers",
@@ -1072,6 +1146,8 @@ function App() {
                     {navItem("definitions", "定義ファイルの編集")}
 
                     {navItem("ssh-bastion", "SSH 接続先・踏み台")}
+                    {navItem("lab-resources", "仮想ラボ設定")}
+                    {navItem("lab-config-templates","機器 Config テンプレート")}
                     {navItem("clab-servers", "Containerlab 実行サーバー")}
                     {navItem("clab-images", "Container image 管理")}
                     <NavExpandable title="AI 設定" groupId="ai-settings" isExpanded={aiSettingsOpen}
@@ -1093,6 +1169,19 @@ function App() {
             </Nav>
           )}
           <ChatContext.Provider value={chat.rows}>
+          <LabNavigation.Provider value={{
+            project, projects: scopes.filter(s => s.kind === "project"),
+            admin: user.system_admin, username: user.username, request: api,
+            change: labChange, open: openLab,
+            openServerSetting: user.system_admin && !busy && !user.must_change_password
+              ? (id, target, nodeImage) => {
+                  navigate(target === "images" ? "clab-images" : "clab-servers");
+                  setExpandedGroup("settings");
+                  if (target === "images") setImageServer(id);
+                  else setServerView({id, page: target, nodeImage});
+                }
+              : undefined,
+          }}>
           <main className="content" hidden={chat.embeddedOpen} ref={contentRef} tabIndex={-1}>
             {page.startsWith("ai-") && !user.must_change_password && <AiManagement
               key={JSON.stringify([page,user.username,project,infra,fabric])}
@@ -1173,48 +1262,54 @@ function App() {
                 />
               )}
             {error && <Alert variant="danger" title={error} isInline />}
+            {page === "lab-create" && !user.must_change_password && (
+              <LabCreate key={JSON.stringify([user.username,labRoute?.source,labRoute?.update])} update={labRoute?.update}
+                scope={fabric || infra || project} initial={labRoute?.source} />
+            )}
             {page === "lab-endpoints" && !user.must_change_password && (
               <LabEndpoints
                 key={project}
                 project={project}
-                request={(path, body) => api(path, body)}
+                request={operationRequest}
                 change={async (path, body, revision) => {
                   sessionGeneration.current += 1;
                   const reply = await api(path, body, csrf, revision);
                   accept(reply, "lab-endpoints");
-                  setExpandedGroup("containerlab");
+                  setExpandedGroup("virtual-labs");
                   await refreshScopes();
                   return reply.result;
                 }}
               />
             )}
-            {page === "lab-project" && !user.must_change_password && (
+            {["lab-list","lab-project","lab-composition"].includes(page) && !user.must_change_password && (
               <LabProjectPlan
-                key={project}
-                project={project}
-                request={(path, body) => api(path, body)}
-                change={async (path, body, revision) => {
-                  setBusy(true);
-                  sessionGeneration.current += 1;
-                  try {
-                    const reply = await api(path, body, csrf, revision);
-                    accept(reply, "lab-project");
-                    setExpandedGroup("containerlab");
-                    await refreshScopes();
-                    return reply.result;
-                  } finally {
-                    setBusy(false);
-                  }
+                key={JSON.stringify([user.username,project,page,labRoute?.imported,labRoute?.editPlan,labRoute?.regenerate,labRoute?.resetConditions,labRoute?.restore])}
+                editPlan={labRoute?.page===page && labRoute.project===project ? labRoute.editPlan : undefined}
+                restore={labRoute?.page===page && labRoute.project===project && labRoute.restore}
+                resetConditions={labRoute?.page===page && labRoute.project===project && labRoute.resetConditions}
+                regenerate={labRoute?.page===page && labRoute.project===project && labRoute.regenerate}
+                imported={labRoute?.page===page && labRoute.project===project ? labRoute.imported : undefined}
+                resumeDraft={labRoute?.page===page && labRoute.project===project && labRoute.resumeDraft}
+                list={page==="lab-list"}
+                additions={page==="lab-composition"}
+                inspect={(draft)=>{
+                  if (draft.project!==project||!draft.labBinding||busy)return;
+                  setInfra("");setFabric("");setOfflineMode("project");
+                  setHandoff(draft);setHandoffSerial(n=>n+1);
+                  setExpandedGroup("analysis");navigate("offline-health");
                 }}
+                select={selectLabProject}
+                inputs={()=>openLab({page:"lab-project"})}
+                createLab={()=>openLab({page:"lab-create"})}
+                project={project}
+                request={operationRequest}
+                change={labChange}
                 openProjects={() => {
                   setPage("iam");
                   setIAMSection("projects");
                   setExpandedGroup("iam");
                 }}
-                openImports={() => {
-                  setPage("imports");
-                  setExpandedGroup("data");
-                }}
+                openImports={()=>openLab({page:"lab-create",source:"external"})}
               />
             )}
             {notice && <Alert variant="success" title={notice} isInline />}
@@ -1387,12 +1482,39 @@ function App() {
               user.system_admin &&
               !user.must_change_password && (
                 <ClabImages
+                  initialServer={imageServer}
+                  goServers={()=>navigate("clab-servers")}
                   request={(path, body) => api(path, body)}
                   manage={async (path, body) => {
-                    const reply = await api(path, body);
+                    const reply = await api(path, body, csrf, (path==="admin/clab-setup-jobs" || path==="admin/clab-images/defaults")?(body as {revision:number}).revision:undefined);
                     accept(reply, "clab-images");
                     setExpandedGroup("settings");
                     return reply.result;
+                  }}
+                />
+              )}
+            {page==="lab-config-templates" && user.system_admin && !user.must_change_password &&
+              <TemplateAdmin request={async (path,body,revision)=>{
+                const result=await api(path,body,csrf,revision);
+                if(revision===undefined)return result;
+                accept(result);
+                setPage("lab-config-templates");
+                setExpandedGroup("settings");
+                return result.result;
+              }}/>}
+            {page === "lab-resources" &&
+              user.system_admin &&
+              !user.must_change_password && (
+                <LabResources
+                  request={async (path, body, revision) => {
+                    const result = await api(path, body, csrf, revision);
+                    if (revision !== undefined) {
+                      accept(result);
+                      setPage("lab-resources");
+                      setExpandedGroup("settings");
+                      return result.result;
+                    }
+                    return result;
                   }}
                 />
               )}
@@ -1400,16 +1522,37 @@ function App() {
               user.system_admin &&
               !user.must_change_password && (
                 <ClabServers
+                  key={serverView?.page + "/" + serverView?.id}
+                  initialView={serverView}
                   busy={busy}
-                  get={(path, body) => api(path, body)}
-                  change={async (path, body, revision) => {
+                  activeProject={project}
+                  open={(page, server) => {
+                    if (page === "clab-images") {
+                      navigate(page);
+                      setImageServer(server||"");
+                      setExpandedGroup("settings");
+                    } else openLab({ page });
+                  }}
+                  get={operationRequest}
+                  change={async (path, body, revision, diagnosis) => {
                     setBusy(true);
                     sessionGeneration.current += 1;
                     try {
                       const reply = await api(path, body, csrf, revision);
-                      accept(reply);
-                      setPage("clab-servers");
+                      accept(reply, "clab-servers");
                       setExpandedGroup("settings");
+                      if (diagnosis) {
+                        const server = reply.result;
+                        try {
+                          const job = await api("admin/clab-setup-jobs",
+                            { ...diagnosis, id: server.id, revision: server.revision },
+                            reply.csrf_token, server.revision);
+                          accept(job, "clab-servers");
+                          return {server, job: job.result.id};
+                        } catch (e) {
+                          return {server, failure: (e as Error).message};
+                        }
+                      }
                       return reply.result;
                     } finally {
                       setBusy(false);
@@ -1451,9 +1594,10 @@ function App() {
                   }}
                 />
               )}
+            {page === "inventory" && project && !user.must_change_password && <RelatedLabs key={project} project={project}/>}
             {page === "inventory" && !user.must_change_password && (
               <ProjectInventory
-                key={project + infra + fabric}
+                key={JSON.stringify([user.username, project, infra, fabric])}
                 projectId={project}
                 scopeId={fabric || infra || project}
                 busy={busy}
@@ -1639,6 +1783,8 @@ function App() {
                 request={(path, body) => api(path, body)}
               />
             )}
+            {page==="offline-health" && project && !temporaryAnalysis && !user.must_change_password &&
+              <Button variant="link" onClick={()=>{navigate("lab-list");setExpandedGroup("virtual-labs")}}>仮想ラボ一覧・点検結果の照合へ</Button>}
             {["offline-health", "route-diff"].includes(page) &&
               !user.must_change_password && (
                 <OfflineAnalysis
@@ -1765,6 +1911,7 @@ function App() {
                 <CardBody>
                   <Title headingLevel="h1">概要</Title>
                   {project&&!user.must_change_password&&<LatestInspection key={JSON.stringify([project,infra,fabric])} project={project} scope={fabric||infra||project} request={operationRequest}/>}
+                  {project && !user.must_change_password && <RelatedLabs key={project} project={project}/>}
                   <ProjectChangeNotice
                     projectId={project}
                     get={(path) => api(path)}
@@ -1879,6 +2026,7 @@ function App() {
               </Card>
             )}
           </main>
+          </LabNavigation.Provider>
           </ChatContext.Provider>
           {chat.view}
         </div>

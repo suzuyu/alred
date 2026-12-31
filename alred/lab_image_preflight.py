@@ -17,7 +17,15 @@ MAX_TOPOLOGY = 16 * 1024**2
 MAX_REFERENCES = 128
 NODE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,252}')
 PROJECTION = ('{'+'"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},'
-              '"variant":{{json .Variant}}}')
+              '"digests":{{json (index . "RepoDigests")}},"variant":{{json (index . "Variant")}}}')
+
+
+class ImageUnavailable(ProbeError):
+    """Only expose the validated topology reference, never daemon output."""
+
+    def __init__(self, ref):
+        self.reference = ref
+        super().__init__(f"起動前 Image を確認できません（{ref}）。実行先の導入状況と参照を確認してください。")
 
 
 def invalid(message):
@@ -69,12 +77,16 @@ def parsed(text):
         raise ProbeError('起動前 Image 応答の JSON 形式を確認してください。') from exc
 
 
+class ImageReadError(ProbeError):
+    pass
+
+
 def read(run, name):
     result = run(name, run.expected(name))
     if (not isinstance(result, dict) or type(result.get('returncode')) is not int
             or result['returncode'] != 0 or not isinstance(result.get('stdout'), str)
             or len(result['stdout'].encode()) > MAX_OUTPUT):
-        invalid('起動前 Image を確認できません。導入・pull・起動は行いません。')
+        raise ImageReadError('起動前 Image を確認できません。導入・pull・起動は行いません。')
     return parsed(result['stdout'])
 
 
@@ -89,7 +101,13 @@ def architecture(value):
 
 def resolved(run, value, snapshot, reader):
     run.configure(value)
-    result = reader('image_inspect')
+    try:
+        result = reader('image_inspect')
+    except ImageReadError as exc:
+        raise ImageUnavailable(value) from exc
+    digests = result.pop('digests', None) if isinstance(result, dict) else None
+    if isinstance(result, dict) and "variant" in result and result["variant"] is None:
+        result = {**result, "variant": ""}  # Docker omits Variant on amd64.
     if (not isinstance(result, dict) or set(result) != {'id', 'os', 'architecture', 'variant'}
             or not isinstance(result['id'], str) or not DIGEST.fullmatch(result['id'])
             or result['os'] != 'linux' or not isinstance(result['variant'], str)
@@ -99,6 +117,20 @@ def resolved(run, value, snapshot, reader):
         invalid('Image と登録サーバーの architecture が一致しません。')
     if DIGEST.fullmatch(value) and result['id'] != value:
         invalid('指定した Image ID と inspect の ID が一致しません。')
+    if '@' in value:
+        result['pinned'] = value
+    elif digests and not DIGEST.fullmatch(value):
+        if not isinstance(digests, list) or not all(isinstance(d, str) for d in digests):
+            invalid('Image の digest 一覧を確認できません。')
+        repo = value.rsplit(':', 1)[0]
+        candidates = sorted(d for d in digests if d.startswith(repo + '@'))
+        if candidates:
+            pinned = reference(candidates[0])
+            run.configure(pinned)
+            other = reader('image_inspect')
+            if not isinstance(other, dict) or other.get('id') != result['id']:
+                invalid('Image の TAG と digest が一致しません。')
+            result['pinned'] = pinned
     return result
 
 
@@ -111,6 +143,8 @@ def effective(topology):
     if (any(not isinstance(value, dict) for value in (defaults, kinds, groups, nodes))
             or not 1 <= len(nodes) <= 10000):
         invalid('固定 topology の node／継承設定／件数を確認してください。')
+    from .lab_kind_runtime import members
+    guests=members(nodes)
     selected = {}
     for name, node in nodes.items():
         if not isinstance(name, str) or not NODE.fullmatch(name) or not isinstance(node, dict):
@@ -125,11 +159,20 @@ def effective(topology):
         if not isinstance(group_attrs, dict):
             invalid('node の group 属性は mapping にしてください。')
         kind = node.get('kind', group_attrs.get('kind', defaults.get('kind')))
-        if not isinstance(kind, str) or kind not in {'cisco_n9kv', 'linux'}:
+        if name in guests:
+            owner=guests[name]
+            selected[name]=dict(kind=kind,cluster=owner,reference=reference(nodes[owner].get("image",kinds.get("k8s-kind",{}).get("image"))))
+            continue
+        if kind=="k8s-kind" and name in guests.values():
+            continue
+        if not isinstance(kind, str) or kind not in {'cisco_n9kv', 'linux','arista_ceos'}:
             invalid('この kind は Image 固定の起動前確認に未対応です。起動は行いません。')
         kind_attrs = kinds.get(kind, {})
         if not isinstance(kind_attrs, dict):
             invalid('node の kind 属性は mapping にしてください。')
+        if kind=="arista_ceos":
+            if defaults or group_attrs or kind_attrs or node.get("kind")!=kind or set(node)-{"kind","group","image","labels","mgmt-ipv4","startup-config"}:
+                invalid("cEOS は個別に固定された Image と起動設定が必要です。")
         attributes = {**defaults, **kind_attrs, **group_attrs, **node}
         selected[name] = dict(kind=kind, reference=reference(attributes.get('image')))
     if len({item['reference'] for item in selected.values()}) > MAX_REFERENCES:
@@ -207,8 +250,9 @@ def freeze(source, snapshot, run, *, revalidate, check=lambda: None,
     revalidate(); checkpoint()
     derived = deepcopy(original)
     for name, item in selected.items():
-        node = derived['topology']['nodes'][name]
-        node['image'] = fixed[item['reference']]['id']
+        node = derived['topology']['nodes'][item.get('cluster',name)]
+        resolved_image = fixed[item['reference']]
+        node['image'] = resolved_image.get('pinned', resolved_image['id'])
         node['image-pull-policy'] = 'Never'
     try:
         output = yaml.safe_dump(derived, sort_keys=True, allow_unicode=True).encode()

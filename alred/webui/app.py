@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import virtual_lab, lab_reset
 from .overlay_history import HistoryPolicyBody, HistoryReply, PolicyReply
 from .overlay_plan_status import PlanStatusReply
 
@@ -18,14 +19,15 @@ import time
 from urllib.parse import urlsplit
 from typing import Literal
 
-from fastapi import Depends, FastAPI, Query, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from . import recovery_api, check_exceptions
 from .exception_conditions import Examples, ExampleReply, Preview as ExceptionPreview
 from .backup_models import BackupListingReply, BackupPlanReply, BackupCancelReply
-from pydantic import StrictBool, BaseModel, ConfigDict, Field, SecretStr, field_validator
+from .lab_generation_draft import DraftReply, DraftRequest
+from pydantic import JsonValue, StrictBool, BaseModel, ConfigDict, Field, SecretStr, field_validator
 from starlette.exceptions import HTTPException
 
 from alred import __version__
@@ -88,6 +90,8 @@ UI_CONTRACT = json.loads(
 
 class EvidenceUploadBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    lab: bool = False
+    checksum_file: str | None = Field(default=None, max_length=1024)
     filename: str = Field(min_length=1, max_length=255, pattern=r"^[^/\\\x00-\x1f]+\.tar\.gz$")
     size: int = Field(ge=1, le=2**53-1)
     checksum: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
@@ -103,6 +107,7 @@ class EvidenceChunkBody(BaseModel):
 
 class EvidenceImportBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    confirm_source: bool = False
     sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
     request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{16,128}$")
     acknowledge_sensitive: bool = False
@@ -160,6 +165,16 @@ class LabTransferBody(BaseModel):
     request_key: str = Field(pattern=r'^[A-Za-z0-9_-]{16,128}$')
 
 
+class LabRuntimeActionBody(LabTransferBody):
+    cpu_overcommit: Literal["1.25", "1.5", "2", "2.5", "3", "4"] | None = None
+    runtime_action: Literal['start', 'stop', 'destroy']
+    runtime_confirmation: str = Field(pattern=r'^[a-f0-9]{64}$')
+    observation_job: str = Field(pattern=r'^[a-f0-9]{32}$')
+    confirm_runtime_action: StrictBool
+    reason: str = Field(min_length=1, max_length=500)
+    current_password: str = Field(min_length=1, max_length=1024, repr=False)
+
+
 class LabTransferRecoveryBody(LabTransferBody):
     transfer_job: str = Field(pattern=r'^[a-f0-9]{32}$')
     mode: Literal['inspect','unlock']
@@ -170,8 +185,87 @@ class LabTransferRecoveryBody(LabTransferBody):
     current_password: str = Field(default='',max_length=1024,repr=False)
 
 
+class CompositionDraftReply(BaseModel):
+    document: dict[str, JsonValue]
+    draft_id: str
+    revision: int
+
+
+class CompositionExportReply(BaseModel):
+    archive: str
+    checksum: str
+
+
+class CompositionDraftBody(BaseModel):
+    transfer: Literal["export","import"] | None = None
+    archive: str | None = Field(default=None,max_length=2*1024**2+4096)
+    checksum: str | None = Field(default=None,max_length=128)
+    confirm_disclosure: bool = False
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=1)
+    lab_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    package_job: str = Field(pattern=r"^[a-f0-9]{32}$")
+    acknowledge_sensitive_config: bool = False
+    unverified_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}:[a-f0-9]{64}$")
+    draft_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    expected_revision: int | None = Field(default=None, ge=1)
+    document: str | None = Field(default=None, min_length=1, max_length=2 * 1024**2)
+
+
+class LabSubnetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    lab_parameters: str = Field(min_length=1, max_length=2 * 1024**2)
+
+
+class LabImageProfileBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    image_profile: str = Field(max_length=2 * 1024**2)
+    nodes: list[str] = Field(max_length=10000)
+
+
+class CompositionDeviceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    revision: int = Field(ge=1)
+    lab_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    package_job: str = Field(pattern=r"^[a-f0-9]{32}$")
+    acknowledge_sensitive_config: bool = False
+    unverified_confirmation: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}:[a-f0-9]{64}$")
+    document: str = Field(min_length=1, max_length=2 * 1024**2)
+    lab_parameters: str = Field(min_length=1, max_length=2 * 1024**2)
+    left: str = Field(min_length=1, max_length=255)
+
+
+class CompositionAttachmentBody(CompositionDeviceBody):
+    right: str = Field(min_length=1, max_length=255)
+
+
+class ReproductionReply(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    rows: dict[str, list[dict[str, JsonValue]]]
+    profile_sha256: str
+
+
+class ReproductionBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    package_job: str = Field(pattern=r"^[a-f0-9]{32}$")
+    revision: int = Field(ge=1)
+    acknowledge_sensitive_config: bool = False
+    hosts: list[str] = Field(min_length=1, max_length=10000)
+    options: dict[str, JsonValue]
+    image: str = Field(min_length=1, max_length=512)
+    composition: str | None = Field(default=None, max_length=2*1024**2)
+
+
 class LabProjectPlanBody(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
+    backend: Literal["containerlab"] = "containerlab"
+    lab_design: dict | None = None
+    management_selection: dict | None = None
+    lab_composition: str | None = Field(default=None, min_length=1, max_length=2 * 1024**2)
+    accept_composition: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+    update_base: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    confirm_update: bool = False
+    unverified_confirmation: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}:[a-f0-9]{64}$')
     revision: int = Field(ge=1)
     package_job: str = Field(pattern=r'^[a-f0-9]{32}$')
     lab_id: str = Field(pattern=r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$')
@@ -413,6 +507,8 @@ class ReleaseIPReply(SessionReply):
 
 
 class ScopeInfo(BaseModel):
+    environment: str | None = None
+    reference_only: bool = False
     id: str
     name: str
     kind: str
@@ -596,11 +692,58 @@ class ImageRegisterBody(ManagementBody):
     request_key: str = Field(pattern=r"^[a-f0-9]{32}$")
     revision: int = Field(ge=0)
     project_ids: list[str] = Field(min_length=1, max_length=1000)
-    source_note: str = Field(min_length=1, max_length=1024)
+    source_note: str = Field(default="", max_length=1024)
     acknowledge_source: bool = False
 
 
+class ImagePlacement(BaseModel):
+    id: str
+    revision: int
+    observed_at: str | None
+    placements: dict[str, Literal["MISSING","PRESENT","UNCONFIRMED","BLOCKED_PLATFORM","BLOCKED_TAG_COLLISION"]]
+
+
+class ImageStatusReply(BaseModel):
+    items: list[ImagePlacement]
+
+
+class LocalImageBody(ImageRegisterBody):
+    revision: Literal[0] = 0
+    server_id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    server_revision: int = Field(ge=1)
+    daemon_id: str = Field(min_length=1,max_length=512)
+    reference: str = Field(min_length=3,max_length=512)
+    image_id: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+
+
+class OnboardingBody(ManagementBody):
+    allowed_projects: list[str] | None = Field(default=None, min_length=1, max_length=1000)
+    phase: Literal["start", "trust", "apply"]
+    id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    revision: int = Field(ge=0)
+    request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{16,128}$")
+    project: str = Field(default="", max_length=128)
+    name: str = Field(default="", max_length=128)
+    host: str = Field(default="", max_length=64)
+    port: int = Field(default=22, ge=1, le=65535)
+    login: str = Field(default="", max_length=128)
+    ssh_password: SecretStr | None = Field(default=None, max_length=1024)
+    sudo_login: bool = False
+    operator: str = Field(default="clab", pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
+    root: str = Field(default="/home/clab/alred-clab", max_length=512)
+    actions: list[Literal["user", "key", "docker", "clab_admins"]] = Field(
+        default_factory=list, max_length=4
+    )
+    create_root: bool = False
+    parent: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    fingerprint: str | None = Field(default=None, pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
+    approvals: list[Literal["trust", "server", "profile", "groups", "sharing"]] = Field(
+        default_factory=list, max_length=4
+    )
+
+
 class ClabServerBody(ManagementBody):
+    ssh_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     id: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     revision: int = Field(ge=0)
     config: dict
@@ -621,6 +764,12 @@ class ClabProbeBody(ManagementBody):
     request_key: str = Field(pattern=r"^[A-Za-z0-9_-]{16,128}$")
     project_id: str | None = Field(default=None, min_length=1, max_length=128)
     bastion: BastionSelection | None = None
+
+
+class ClabSetupBody(ClabProbeBody):
+    ssh_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    plan: dict
+    confirmation: str | None = Field(default=None,pattern=r"^[0-9a-f]{64}$")
 
 
 class ClabImagePreviewBody(ManagementBody):
@@ -657,6 +806,7 @@ class InventoryActionBody(ManagementBody):
 
 class InventoryInitializeBody(InventoryActionBody):
     backend: Literal['containerlab'] | None = None
+    reference_only: StrictBool = False
 
 
 class InventoryIdentityBody(InventoryActionBody):
@@ -918,6 +1068,7 @@ class CollectionCommandsBody(ObservationBody):
 
 
 class DeviceCollectionBody(OfflineBody):
+    lab_binding_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     overlay_work: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     extra_show_commands: list[str] | None = Field(default=None, max_length=50)
     bastion: BastionSelection | None = None
@@ -970,17 +1121,28 @@ class SSHKeyScanBody(BaseModel):
 
 
 class BastionKeyScanBody(BaseModel):
+    via_project: str | None = Field(default=None, min_length=1, max_length=128)
     model_config = ConfigDict(extra="forbid", strict=True)
     revision: str = Field(pattern=r"^[a-f0-9]{64}$")
     profile: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
 
 class BastionKeyEnrollBody(ManagementBody):
+    trust_first_seen: bool = False
     preview: str = Field(pattern=r"^[a-f0-9]{32}$")
     fingerprint: str = Field(pattern=r"^SHA256:[A-Za-z0-9+/]{43}$")
 
 
+class ServerKeyStatusReply(BaseModel):
+    revision: str
+    endpoint: str
+    via: bool
+    registered: bool
+
+
 class BastionKeyScanReply(BaseModel):
+    key_type: str
+    tofu_allowed: bool
     id: str
     endpoint: str
     fingerprint: str
@@ -1023,7 +1185,18 @@ class BackupProgressReply(BaseModel):
     at: float
 
 
+class ImageProgressReply(BaseModel):
+    phase: Literal["probe", "save", "normalize", "sync", "verify", "recheck", "register", "publish"]
+    bytes_done: int = Field(ge=0)
+    bytes_total: int | None = Field(ge=0)
+    phase_seconds: float | None = Field(default=None, ge=0)
+    updated_at: float
+
+
 class JobReply(BaseModel):
+    smoke_phase: str | None = None
+    smoke_guests: dict[str,str] | None = None
+    image_progress: ImageProgressReply | None = None
     overlay_work_status: PlanStatusReply | None = None
     overlay_withdrawn: bool = False
     worker_stopped: bool | None = None
@@ -1035,7 +1208,7 @@ class JobReply(BaseModel):
     data_expired: bool = False
     restored_data_state: Literal['available', 'partial', 'not_in_backup', 'no_result', 'unmapped_root', 'unsupported_result'] | None = None
     restored_archive_available: bool | None = None
-    kind: Literal["backup-create", "lab-transfer", "clab-image-register", "clab-image-load-preview", "clab-image-load", "clab-image-load-observe", "lab-endpoint-generation", "clab-server-probe", "lab-project-plan", "location-plan", "topology-generate", "inventory-export", "route-diff", "health-snapshot", "collection-export", "saved-logging", "overlay-diagnostics", "evidence-create", "support-create", "direct-change", "evidence-import", "overlay-plan", "managed-change", "managed-health", "overlay-auto"]
+    kind: Literal["backup-create", "lab-transfer", "clab-image-register", "clab-image-load-preview", "clab-image-load", "clab-image-load-observe", "lab-endpoint-generation", "clab-server-setup", "clab-server-probe", "lab-project-plan", "location-plan", "topology-generate", "inventory-export", "route-diff", "health-snapshot", "collection-export", "saved-logging", "overlay-diagnostics", "evidence-create", "support-create", "direct-change", "evidence-import", "overlay-plan", "managed-change", "managed-health", "overlay-auto"]
     purpose: Literal["inspection", "before", "after", "rollback"] | None = None
     input_source: Literal["upload", "device", "cli"] = "upload"
     state: Literal[
@@ -1093,6 +1266,10 @@ class SupportCreateBody(BaseModel):
 
 class EvidenceCreateBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    inventory_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    source_jobs: dict[str, str] | None = Field(default=None, min_length=1, max_length=10000)
+    diagram_records: dict[str, str] | None = Field(default=None, max_length=500)
+    include_lab_groups: bool = False
     include_dci_boundaries: bool = False
     scope_id: str | None = None
     hostnames: list[str] | None = Field(default=None, max_length=10000)
@@ -1224,6 +1401,37 @@ class DisplaySettingsReply(BaseModel):
     favicon_url: str
 
 
+class LabResourcePreview(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    document: str = Field(min_length=1, max_length=131072, repr=False)
+
+
+class NetworkProfileBody(ManagementBody):
+    server: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    revision: int = Field(ge=1)
+    data: dict
+    release: bool = False
+    access_only: StrictBool = False
+    rebind_server: StrictBool = False
+
+
+class ImageDefaultsBody(ManagementBody):
+    capability: dict | None = None
+    revision: int = Field(ge=0)
+    event: int = Field(ge=0)
+    resources_revision: int = Field(ge=0)
+    artifact_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    artifact_revision: int = Field(ge=1)
+    kind: str = Field(max_length=32)
+    allowed_projects: list[str] = Field(min_length=1, max_length=1000)
+    scopes: list[str] = Field(max_length=1001)
+    allocation: dict[str, int] = Field(max_length=2)
+
+
+class LabResourceBody(ManagementBody, LabResourcePreview):
+    revision: int = Field(ge=0)
+
+
 class DisplaySettingsBody(ManagementBody):
     revision: int = Field(ge=1)
     header_display_name: str = Field(min_length=1, max_length=160)
@@ -1252,7 +1460,7 @@ class EvidenceImportManagementReply(ManagementReply):
 def create_app(settings: Settings, store: Store):
     from .retention_models import StorageRootsReply, StorageRetentionReply, JobArtifactsReply
     from .lab_transfer_models import LabTransferServersReply, ServerRoutesReply
-    from .lab_endpoint_models import LabCommandReply, LabPackageReply, LabDraftReply, LabCandidatesReply, LabCsvReply, LabEndpointCatalogReply, LabEndpointDiagramReply
+    from .lab_endpoint_models import LabImageProfileReply, DeviceComparisonReply, LabTopologyReply, CompositionDeviceReply, CompositionAttachmentReply, LabResourceReply, EstimateReply, SavedCapacity, LabCommandReply, LabPackageReply, LabDraftReply, LabCandidatesReply, LabCsvReply, LabEndpointCatalogReply, LabEndpointDiagramReply
     from .lab_registry_models import LabTemplatesReply, BastionRoutesReply
     from .clab_management_models import ClabServersReply, ClabImagesReply, ImageUploadBeginReply, UploadChunkReply, ImageUploadSealReply
     from .device_access_models import DeviceAccessReply, CollectionCLIReply, DeviceKeyScanReply
@@ -1377,7 +1585,7 @@ def create_app(settings: Settings, store: Store):
             describe(exc, request.state.request_id, route),
             503,
         )
-        if request.method == "GET" and busy_status(exc, route):
+        if busy_status(exc, route, request.method):
             response.headers["Retry-After"] = "1"
         return response
 
@@ -1437,7 +1645,8 @@ def create_app(settings: Settings, store: Store):
                     if re.fullmatch(r'/api/v1/projects/[^/]+/desired/[^/]+/(?:preview|candidates|adoption-candidates)', request.url.path)
                     else
                     1024 * 1024
-                    if request.url.path in {'/api/v1/admin/runtime-locks/recover-batch', '/api/v1/admin/display-settings'}
+                    if request.url.path in {'/api/v1/admin/runtime-locks/recover-batch', '/api/v1/admin/display-settings',
+                                            '/api/v1/admin/lab-config-templates', '/api/v1/admin/lab-resources', '/api/v1/admin/lab-resources/preview'}
                     else 512 * 1024
                     if request.url.path == '/api/v1/admin/ssh-credentials'
                     else
@@ -1448,7 +1657,7 @@ def create_app(settings: Settings, store: Store):
                         ('/lab-endpoint-csv', '/lab-endpoint-draft', '/lab-endpoint-generations'))
                     else 38 * 1024 * 1024
                     if request.url.path.startswith('/api/v1/projects/') and request.url.path.endswith(
-                        ('/lab-plan-cli', '/lab-plan-jobs'))
+                        ('/lab-generation-draft', '/lab-reproduction', '/lab-subnet-preview', '/lab-image-profile', '/lab-plan-cli', '/lab-plan-jobs', '/lab-composition-draft', '/lab-composition-attachments', '/lab-composition-device', '/source-files'))
                     else
                     26 * 1024 * 1024
                     if request.url.path.startswith("/api/v1/jobs/") and request.url.path.endswith("/cable-draft")
@@ -1623,9 +1832,8 @@ def create_app(settings: Settings, store: Store):
 
     @app.post("/api/v1/auth/activity", response_model=ActivityReply, response_model_exclude_unset=True)
     def activity(request: Request):
-        session(request, restricted=True)
-        store.session(token(request), restricted=True, activity=True)
-        return {"user": store.user_info(store.session(token(request), restricted=True))}
+        current = session(request, restricted=True)
+        return {"user": store.user_info(store.record_activity(token(request), current))}
 
     @app.post("/api/v1/auth/password", response_model=SessionReply)
     def password(body: PasswordBody, request: Request):
@@ -1796,6 +2004,42 @@ def create_app(settings: Settings, store: Store):
 
         return list_destinations(store, token(request))
 
+    @app.get('/api/v1/admin/lab-config-templates', response_model=dict)
+    def config_templates_list(request: Request):
+        session(request)
+        from .lab_resources import config_catalog
+        with store.transaction() as db:
+            _,failure=store._administrator(db,token(request),"lab.config.templates.read")
+            if failure:
+                raise failure
+            return config_catalog(db)
+
+    @app.post('/api/v1/admin/lab-config-templates', response_model=ManagementReply)
+    def config_templates_write(body: LabResourceBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        from .lab_resources import save_catalog
+        return management_reply(save_catalog(store,token(request),body,peer(request)))
+
+    @app.get('/api/v1/admin/lab-resources', response_model=LabResourceReply)
+    def lab_resources_get(request: Request):
+        session(request)
+        from .lab_resources import view
+        return view(store, token(request))
+
+    @app.post('/api/v1/admin/lab-resources/preview', response_model=LabResourceReply)
+    def lab_resources_preview(body: LabResourcePreview, request: Request):
+        session(request)
+        from .lab_resources import view
+        return view(store, token(request), body.document)
+
+    @app.post('/api/v1/admin/lab-resources', response_model=ManagementReply)
+    def lab_resources_post(body: LabResourceBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        from .lab_resources import save
+        return management_reply(save(store, token(request), body, peer(request)))
+
     @app.get('/api/v1/admin/lab-templates', response_model=LabTemplatesReply, response_model_exclude_unset=True)
     def lab_templates_list(request: Request, server_id: str = Query(pattern=r'^[a-z0-9][a-z0-9_-]{0,63}$')):
         session(request)
@@ -1814,6 +2058,54 @@ def create_app(settings: Settings, store: Store):
         session(request)
         from .clab_images import Images
         return Images(inventory,jobs).listing(token(request))
+
+    @app.get("/api/v1/admin/clab-networks")
+    def lab_networks(request: Request, server: str):
+        session(request)
+        from .lab_management import admin
+        return admin(jobs, token(request), server)
+
+    @app.post("/api/v1/admin/clab-networks", response_model=ManagementReply)
+    def save_lab_network(body: NetworkProfileBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        from .lab_management import save
+        return management_reply(save(jobs, token(request), body, peer(request)))
+
+    @app.post("/api/v1/admin/clab-images/defaults", response_model=ManagementReply)
+    def image_defaults_save(body: ImageDefaultsBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        from .image_defaults import save
+        return management_reply(save(store, token(request), body, peer(request)))
+
+    @app.get("/api/v1/admin/local-image-list")
+    def local_image_list(request: Request, server: str, revision: int):
+        session(request)
+        from .clab_images import Images
+        return Images(inventory,jobs).local_listing(token(request),server,revision)
+
+    @app.get('/api/v1/admin/image-status', response_model=ImageStatusReply)
+    def image_status(request: Request):
+        session(request)
+        from .clab_servers import view
+        from .clab_images import Images
+        from ..clab_image_import import status
+        servers = view(jobs,token(request))["items"]
+        catalog = Images(inventory,jobs).listing(token(request))["items"]
+        return dict(items=[status(item,catalog) for item in servers])
+
+    @app.post('/api/v1/admin/image-import-jobs',response_model=ManagementReply)
+    def image_import_job(body: LocalImageBody,request: Request):
+        session(request)
+        if request.headers.get('idempotency-key') != body.request_key:
+            raise WebUIError('WEBUI_JOB_INPUT','受付キーを確認してください。',422)
+        from .clab_images import Images
+        from ..clab_servers import ServerError
+        try:
+            return management_reply(Images(inventory,jobs).submit(token(request),None,body,peer(request)))
+        except ServerError as exc:
+            raise WebUIError(exc.code,str(exc),409) from exc
 
     @app.post('/api/v1/admin/image-preview-jobs',response_model=ManagementReply)
     def image_preview_job(body: ClabImagePreviewBody,request: Request):
@@ -1867,11 +2159,34 @@ def create_app(settings: Settings, store: Store):
         valid_id(upload_id)
         return management_reply(Images(inventory,jobs).submit(token(request),upload_id,body,peer(request)))
 
+    @app.post("/api/v1/admin/clab-onboarding", response_model=ManagementReply)
+    def clab_onboarding_submit(body: OnboardingBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        if request.headers.get("idempotency-key") != body.request_key:
+            raise WebUIError("WEBUI_JOB_INPUT", "受付キーを確認してください。", 422)
+        from .clab_onboarding import submit
+        return management_reply(submit(jobs, token(request), body, peer(request)))
+
+    @app.get("/api/v1/admin/clab-onboarding/{ident}")
+    def clab_onboarding_status(ident: str, request: Request):
+        session(request)
+        from .clab_onboarding import status
+        return status(jobs, token(request), ident)
+
     @app.get("/api/v1/admin/clab-servers", response_model=ClabServersReply, response_model_exclude_unset=True)
     def clab_servers_list(request: Request):
         session(request)
         from .clab_servers import view
         return view(jobs, token(request))
+
+    @app.get("/api/v1/admin/clab-trials")
+    def clab_trial_view(request: Request, server: str, project: str, pattern: str="linux",
+                        method: str|None=None, choice: str|None=None, linux_method: str|None=None,
+                        linux_choice: str|None=None, external_network: str|None=None, cpu: int|None=None, memory_mib: int|None=None):
+        session(request)
+        from .clab_servers import trial_view
+        return trial_view(jobs,token(request),server,project,pattern,method,choice, linux_method=linux_method,linux_choice=linux_choice,external_network=external_network,cpu=cpu,memory_mib=memory_mib)
 
     @app.post("/api/v1/admin/clab-servers", response_model=ManagementReply)
     def clab_servers_save(body: ClabServerBody, request: Request):
@@ -1882,6 +2197,15 @@ def create_app(settings: Settings, store: Store):
 
     @app.post('/api/v1/admin/clab-probe-jobs', response_model=ManagementReply)
     def clab_probe_job(body: ClabProbeBody, request: Request):
+        session(request)
+        match_revision(request, body.revision)
+        if request.headers.get('idempotency-key') != body.request_key:
+            raise WebUIError('WEBUI_JOB_INPUT', '受付キーを確認してください。', 422)
+        from .clab_servers import submit_probe
+        return management_reply(submit_probe(jobs, token(request), body, peer(request)))
+
+    @app.post('/api/v1/admin/clab-setup-jobs', response_model=ManagementReply)
+    def clab_setup_job(body: ClabSetupBody, request: Request):
         session(request)
         match_revision(request, body.revision)
         if request.headers.get('idempotency-key') != body.request_key:
@@ -2303,6 +2627,19 @@ def create_app(settings: Settings, store: Store):
         session(request)
         from .support_packages import SupportPackages
         return SupportPackages(inventory, jobs).enqueue(token(request), project_id, body)
+
+    from .generation_preview_models import LabSelectionReply
+
+    @app.post("/api/v1/projects/{project_id}/lab-selection", response_model=LabSelectionReply, response_model_exclude_unset=True)
+    def lab_selection(project_id: str, body: EvidenceCreateBody, request: Request):
+        session(request)
+        from .evidence_packages import EvidencePackages
+        from ..collection_catalog import CatalogError
+        from ..portable_evidence import EvidencePackageError
+        try:
+            return EvidencePackages(inventory, jobs).diagram(token(request), project_id, body, settings)
+        except (CatalogError, ProjectError, EvidencePackageError, UnicodeError, OSError) as exc:
+            raise WebUIError("WEBUI_LAB_SELECTION", "固定資料の構成図を生成できません。一覧から対象を確認してください。", 409) from exc
 
     @app.post("/api/v1/projects/{project_id}/evidence-create-preview", response_model=EvidenceCreatePreviewReply, response_model_exclude_unset=True)
     def evidence_preview(project_id: str, body: EvidenceCreateBody, request: Request):
@@ -3071,11 +3408,11 @@ def create_app(settings: Settings, store: Store):
             return available(db, project_id)
 
     @app.get('/api/v1/projects/{project_id}/lab-transfer-servers', response_model=LabTransferServersReply)
-    def lab_transfer_servers(project_id: str, request: Request):
+    def lab_transfer_servers(project_id: str, request: Request, progress: bool = False):
         session(request)
         from .lab_projects import LabProjects
         from .lab_transfers import servers
-        return servers(LabProjects(inventory, jobs), token(request), project_id)
+        return servers(LabProjects(inventory, jobs), token(request), project_id, include_progress=progress)
 
     @app.get('/api/v1/projects/{project_id}/lab-transfer-routes', response_model=ServerRoutesReply)
     def lab_transfer_routes(project_id: str, server_id: str, request: Request):
@@ -3104,6 +3441,20 @@ def create_app(settings: Settings, store: Store):
         except ServerError as exc:
             raise translated(exc) from exc
 
+    @app.post('/api/v1/projects/{project_id}/lab-runtime-actions', response_model=LabTransferRecoveryReply, status_code=202)
+    def lab_runtime_action(project_id: str, body: LabRuntimeActionBody, request: Request):
+        session(request)
+        if request.headers.get('idempotency-key') != body.request_key:
+            raise WebUIError('WEBUI_JOB_INPUT', '受付キーを確認してください。', 422)
+        from .lab_projects import LabProjects
+        from .lab_transfers import submit_action
+        value, reply=submit_action(LabProjects(inventory,jobs),token(request),project_id,body,peer(request))
+        if value:
+            response=JSONResponse(dict(reply,user=store.user_info(store.session(value)),csrf_token=store.csrf(value)),status_code=202)
+            set_session(response,value)
+            return response
+        return reply
+
     @app.post('/api/v1/projects/{project_id}/lab-transfer-recoveries', response_model=LabTransferRecoveryReply, status_code=202)
     def lab_transfer_recovery(project_id: str, body: LabTransferRecoveryBody, request: Request):
         session(request)
@@ -3117,6 +3468,183 @@ def create_app(settings: Settings, store: Store):
             set_session(response,value)
             return response
         return reply
+
+    def lab_service(request, body=None):
+        session(request)
+        if body and request.headers.get('idempotency-key') != body.request_key:
+            raise WebUIError('WEBUI_JOB_INPUT', 'Idempotency-Key と受付キーを一致させてください。', 422)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs)
+
+    @app.get("/api/v1/projects/{project_id}/lab-networks")
+    def project_networks(project_id: str, request: Request, lab: str = Query(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")):
+        return lab_service(request).network_options(token(request), project_id, lab)
+
+    @app.post("/api/v1/projects/{project_id}/lab-subnet-preview")
+    def isolated_subnet(project_id: str, body: LabSubnetBody, request: Request) -> dict[str, str]:
+        return lab_service(request).isolated_subnet(token(request), project_id, body.lab_parameters)
+
+    @app.post('/api/v1/jobs/{ident}/lab-start-guidance',response_model=virtual_lab.StartGuide)
+    def start_guidance(ident: str, request: Request, body: virtual_lab.GuideRequest | None = None):
+        return virtual_lab.start_guide(lab_service(request), token(request), ident,
+                                       confirm_manual_kind=bool(body and body.confirm_manual_kind))
+
+    @app.post('/api/v1/projects/{project_id}/lab-compare',response_model=virtual_lab.Comparison)
+    def lab_compare(project_id: str, body: virtual_lab.CompareBody, request: Request):
+        from ..collection_catalog import CatalogError
+        try:
+            return virtual_lab.comparison(lab_service(request),token(request),project_id,body)
+        except (CatalogError,OSError,UnicodeError) as exc:
+            raise WebUIError("PROJECT_LAB_INSPECTION","固定した点検結果と共通保存の整合を確認してください。",422) from exc
+
+    @app.get('/api/v1/virtual-labs', response_model=virtual_lab.LabList)
+    def virtual_labs(request: Request):
+        return virtual_lab.catalog(lab_service(request), token(request))
+
+    @app.get('/api/v1/lab-sources', response_model=dict[str,list[virtual_lab.ReferenceProject]])
+    def lab_sources(request: Request):
+        return dict(items=virtual_lab.reference_projects(lab_service(request), token(request)))
+
+    @app.get('/api/v1/projects/{project_id}/source-material', response_model=virtual_lab.ReferenceList)
+    def lab_material(project_id: str, request: Request):
+        return virtual_lab.materials(lab_service(request), token(request), project_id)
+
+    @app.post('/api/v1/projects/{project_id}/lab-source-status')
+    def lab_source_status(project_id: str, body: virtual_lab.SourceStatusBody, request: Request):
+        return virtual_lab.source_status(lab_service(request, body), token(request), project_id, body, EvidenceCreateBody)
+
+    @app.post('/api/v1/projects/{project_id}/lab-material-diff', response_model=virtual_lab.FilesResult)
+    def material_diff(project_id: str, body: virtual_lab.MaterialDiffBody, request: Request):
+        return virtual_lab.material_difference(lab_service(request, body), token(request), project_id, body)
+
+    @app.post('/api/v1/projects/{project_id}/lab-policy', response_model=virtual_lab.FilesResult)
+    def lab_policy(project_id: str, body: virtual_lab.PolicyBody, request: Request):
+        return virtual_lab.update_policy(lab_service(request, body), token(request), project_id, body)
+
+    @app.post('/api/v1/projects/{project_id}/source-files', response_model=virtual_lab.FilesResult)
+    def external_files(project_id: str, body: virtual_lab.SourceFiles, request: Request):
+        return virtual_lab.external_files(lab_service(request, body), token(request), project_id, body)
+
+    @app.post('/api/v1/projects/{project_id}/source-use-jobs', response_model=JobReply, status_code=202)
+    def use_material(project_id: str, body: virtual_lab.SourceUse, request: Request):
+        return virtual_lab.use_material(lab_service(request, body), token(request), project_id, body)
+
+    @app.get('/api/v1/projects/{project_id}/lab-update', response_model=virtual_lab.UpdateInputs)
+    def lab_update(project_id: str, request: Request, restore: bool = False, plan_id: str | None = Query(None, pattern=r'^[a-f0-9]{32}$')):
+        return virtual_lab.update_options(lab_service(request), token(request), project_id, plan_id, restore)
+
+    @app.get('/api/v1/projects/{project_id}/lab-generation-comparison')
+    def lab_generation_comparison(project_id: str, request: Request,
+                                  before: str = Query(pattern=r'^[a-f0-9]{32}$'),
+                                  after: str = Query(pattern=r'^[a-f0-9]{32}$')):
+        return virtual_lab.compare_plans(lab_service(request), token(request), project_id, before, after)
+
+    @app.get('/api/v1/projects/{project_id}/lab-activity', response_model=virtual_lab.Activities)
+    def lab_activity(project_id: str, request: Request, kind: Literal["evidence-create", "evidence-import"] | None = None,
+                     q: str = Query("", max_length=253), before: str | None = Query(None, pattern=r"^[a-f0-9]{32}$")):
+        return virtual_lab.activities(lab_service(request), token(request), project_id, kind, q.strip(), before)
+
+    @app.post('/api/v1/projects/{project_id}/lab-receipt', response_model=JobReply)
+    def lab_receipt(project_id: str, request: Request, body: virtual_lab.ReceiptRequest):
+        return virtual_lab.receipt_job(lab_service(request), token(request), project_id, body)
+
+    @app.post("/api/v1/projects/{project_id}/lab-reset-resume",response_model=ManagementReply)
+    def lab_reset_resume(project_id: str, request: Request, body: lab_reset.Resume):
+        return management_reply(lab_reset.resume(lab_service(request), token(request), project_id, body, peer(request)))
+
+    @app.get("/api/v1/projects/{project_id}/lab-reset")
+    def lab_reset_preview(project_id: str, request: Request, action: lab_reset.Action, lab: str = Query("",max_length=64)):
+        return lab_reset.preview(lab_service(request),token(request),project_id,action,lab)
+
+    @app.post("/api/v1/projects/{project_id}/lab-reset",response_model=ManagementReply)
+    def lab_reset_apply(project_id: str, request: Request, body: lab_reset.Confirm):
+        service=lab_service(request)
+        match_revision(request,body.revision)
+        return management_reply(lab_reset.apply(service,token(request),project_id,body,peer(request)))
+
+    @app.get('/api/v1/projects/{project_id}/lab-history', response_model=virtual_lab.LabHistory)
+    def lab_history(project_id: str, request: Request, offset: int = Query(0,ge=0,le=2147483647), limit: int = Query(50,ge=1,le=100)):
+        return virtual_lab.read(lab_service(request), token(request), project_id,offset=offset,limit=limit)
+
+    @app.get('/api/v1/projects/{project_id}/lab-plan', response_model=virtual_lab.LabDetail)
+    def saved_lab_plan(project_id: str, request: Request, plan_id: str = Query(pattern=r'^[a-f0-9]{32}$')):
+        return virtual_lab.read(lab_service(request), token(request), project_id,plan_id=plan_id)
+
+    @app.post('/api/v1/projects/{project_id}/lab-clone-cli', response_model=LabCommandReply)
+    def lab_clone_cli(project_id: str, body: virtual_lab.CloneBody, request: Request):
+        return virtual_lab.clone(lab_service(request), token(request), project_id,body,preview=True)
+
+    @app.post('/api/v1/projects/{project_id}/lab-clone-jobs', response_model=JobReply,status_code=202)
+    def lab_clone(project_id: str, body: virtual_lab.CloneBody, request: Request):
+        return virtual_lab.clone(lab_service(request,body), token(request), project_id,body)
+
+    @app.post('/api/v1/projects/{project_id}/lab-copy-jobs', response_model=JobReply,status_code=202)
+    def lab_copy(project_id: str, body: virtual_lab.ImportBody, request: Request):
+        return virtual_lab.copy_package(lab_service(request,body), token(request), project_id,body)
+
+    @app.get('/api/v1/projects/{project_id}/lab-generated-topology', response_model=LabTopologyReply)
+    def lab_generated_topology(project_id: str, request: Request, include_kind: bool = False,
+                               plan_id: str = Query(pattern=r'^[a-f0-9]{32}$'),
+                               generation_id: str = Query(pattern=r'^[a-f0-9]{32}$')):
+        session(request)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs).device_comparison(token(request), project_id, plan_id, generation_id, None, include_kind=include_kind)
+
+    @app.get('/api/v1/projects/{project_id}/lab-device-comparison', response_model=DeviceComparisonReply)
+    def lab_device_comparison(project_id: str, request: Request, ports_only: bool = False,
+                              plan_id: str = Query(pattern=r'^[a-f0-9]{32}$'),
+                              generation_id: str = Query(pattern=r'^[a-f0-9]{32}$'),
+                              hostname: str = Query(min_length=1, max_length=255)):
+        session(request)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs).device_comparison(token(request), project_id, plan_id, generation_id, hostname, ports_only=ports_only)
+
+    @app.post('/api/v1/projects/{project_id}/lab-image-profile', response_model=LabImageProfileReply)
+    def lab_image_profile(project_id: str, body: LabImageProfileBody, request: Request):
+        session(request)
+        from .lab_projects import LabProjects
+        from ..lab_images import profile
+        with store.read_snapshot() as db:
+            LabProjects(inventory, jobs)._project_access(db, token(request), project_id, readonly=True)
+        # Only normalize the supplied form. Generation validates ownership against the actual CSV.
+        return profile(body.image_profile, body.nodes, ())
+
+    @app.post('/api/v1/projects/{project_id}/lab-composition-device', response_model=CompositionDeviceReply)
+    def composition_device(project_id: str, body: CompositionDeviceBody, request: Request):
+        session(request)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs).composition_attachments(token(request), project_id, body, device=True)
+
+    @app.post('/api/v1/projects/{project_id}/lab-composition-attachments', response_model=CompositionAttachmentReply)
+    def composition_attachments(project_id: str, body: CompositionAttachmentBody, request: Request):
+        session(request)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs).composition_attachments(token(request), project_id, body)
+
+    @app.post('/api/v1/projects/{project_id}/lab-composition-draft', response_model=CompositionDraftReply | CompositionExportReply)
+    def composition_draft(project_id: str, body: CompositionDraftBody, request: Request):
+        session(request)
+        from .lab_projects import LabProjects
+        return LabProjects(inventory, jobs).composition_draft(token(request), project_id, body)
+
+    @app.get('/api/v1/projects/{project_id}/lab-generation-draft', response_model=DraftReply)
+    def generation_summary(project_id: str, request: Request):
+        from .lab_generation_draft import draft
+        from .lab_projects import LabProjects
+        return draft(LabProjects(inventory, jobs), token(request), project_id)
+
+    @app.post('/api/v1/projects/{project_id}/lab-generation-draft', response_model=DraftReply)
+    def generation_draft(project_id: str, body: DraftRequest, request: Request):
+        session(request)
+        from .lab_generation_draft import draft
+        from .lab_projects import LabProjects
+        return draft(LabProjects(inventory, jobs), token(request), project_id, body)
+
+    @app.post("/api/v1/projects/{project_id}/lab-reproduction", response_model=ReproductionReply)
+    def lab_reproduction(project_id: str, body: ReproductionBody, request: Request):
+        session(request)
+        from .lab_projects import LabProjects, reproduction_preview
+        return reproduction_preview(LabProjects(inventory, jobs), token(request), project_id, body)
 
     @app.post('/api/v1/projects/{project_id}/lab-plan-cli', response_model=LabCommandReply)
     def lab_plan_cli(project_id: str, body: LabProjectPlanBody, request: Request):
@@ -3178,16 +3706,66 @@ def create_app(settings: Settings, store: Store):
         from .lab_projects import LabProjects
         return LabProjects(inventory, jobs).submit(token(request), project_id, body)
 
-    @app.get('/api/v1/projects/{project_id}/lab-package', response_model=LabPackageReply)
-    def lab_package_options(project_id: str, request: Request, package_job: str = Query(pattern=r'^[a-f0-9]{32}$'), acknowledge_sensitive_config: bool = False):
+    @app.post('/api/v1/lab-estimate', response_model=EstimateReply)
+    def lab_estimate(body: dict, request: Request):
+        session(request)
+        from ..lab_sizing import estimate
+        import shlex
+        if body.get("use_defaults") is True and "resources" not in body:
+            from .lab_resources import read
+            with store.read_snapshot() as db:
+                config = read(db)["resources"]
+            del body["use_defaults"]
+            counts = body.get("role_counts")
+            config["images"] = {}
+            config["roles"] = {k:v for k,v in config["roles"].items() if isinstance(counts, dict) and k in counts}
+            body["resources"] = config
+        result = estimate(body)
+        data = shlex.quote(json.dumps(body, ensure_ascii=False))
+        return dict(result, cli=f"printf '%s\n' {data} | alred project lab-estimate --lab-design -")
+
+    @app.get('/api/v1/projects/{project_id}/lab-capacity', response_model=list[SavedCapacity])
+    def lab_capacity(project_id: str, request: Request):
+        session(request)
+        from .lab_projects import LabProjects, saved_capacity
+        return saved_capacity(LabProjects(inventory, jobs), token(request), project_id)
+
+    @app.get('/api/v1/projects/{project_id}/lab-package', response_model=LabPackageReply, response_model_exclude_unset=True)
+    def lab_package_options(project_id: str, request: Request, background: BackgroundTasks, design: bool = False, package_job: str = Query(pattern=r'^[a-f0-9]{32}$'), acknowledge_sensitive_config: bool = False):
         session(request)
         from .lab_projects import LabProjects
         service = LabProjects(inventory, jobs)
         with store.transaction() as db:
             service.authorize(db, token(request), project_id)
         from .lab_projects import select_package
-        selected = select_package(jobs, token(request), project_id, package_job, acknowledge_sensitive_config)
-        return dict(package_id=selected['package_id'], hostnames=selected['hostnames'], sensitive=selected['sensitive'])
+        resolved = {}
+        selected = select_package(jobs, token(request), project_id, package_job, acknowledge_sensitive_config, resolved=resolved)
+        if design:
+            from .lab_projects import package_view
+            from .lab_resources import read, PRESETS
+            from .lab_inspection import Inspection, scope as inspection_scope
+            inspection = Inspection(selected, resolved)
+            selected["material_sha256"] = inspection.files["package-manifest.yaml"]["sha256"]
+            if inspection.cacheable:
+                key = inspection_scope(token(request), project_id, package_job,
+                                       acknowledge_sensitive_config, selected["root"], selected)
+                selected.update(package_view(selected, inspection=inspection, prepare=inspection.remember))
+                background.add_task(jobs.lab_inspections.prepare, key, inspection)
+            else:
+                selected.update(package_view(selected, inspection=inspection))
+            with store.read_snapshot() as db:
+                from ..clab_image_defaults import lab_values
+                service._project_access(db, token(request), project_id, readonly=True)
+                selected["resource_defaults"] = read(db)["resources"]
+                selected["image_defaults"] = lab_values(db, project_id, selected["resource_defaults"])
+                from ..project import digest, encoded as serialize_profile
+                profiles = selected["image_defaults"]["profiles"]
+                selected["image_defaults"]["stamps"] = {key:digest(serialize_profile(profile)) for key,profile in profiles.items()}
+                selected["image_defaults"]["unknown_stamp"] = digest(serialize_profile(None))
+                from .lab_resources import config_catalog
+                selected["config_templates"]=config_catalog(db)["templates"]
+            selected["presets"] = PRESETS
+        return {key: selected[key] for key in LabPackageReply.model_fields if key in selected}
 
     @app.get("/api/v1/jobs/{ident}/log-comparison", response_model=HealthLogComparisonReply)
     def job_health_log_comparison(ident: str, request: Request, fabric_id: str | None = None):
@@ -3309,7 +3887,11 @@ def create_app(settings: Settings, store: Store):
             from .artifact_views import summary
             return summary(jobs, token(request), ident)
         from .offline_analysis import artifacts
-        return artifacts(jobs, token(request), ident)
+        result = artifacts(jobs, token(request), ident)
+        if result["kind"] == "lab-transfer" and result["data"].get("phase") == "START_INSPECTED":
+            from ..lab_start_resources import inspection_window
+            result["lab_start_valid_seconds"], _ = inspection_window(result["data"], manual=True)
+        return result
 
     @app.get("/api/v1/jobs/{ident}/artifacts/{artifact_id}", response_model=ArtifactReply, response_model_exclude_unset=True,
              responses={200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}}})
@@ -3345,15 +3927,17 @@ def create_app(settings: Settings, store: Store):
         temporary_only: bool = False,
         project_id: str | None = None,
         scope_id: str | None = Query(default=None, max_length=128),
-        kind: Literal["overlay-plan", "topology-generate", "location-plan", "evidence-import"] | None = None,
+        kind: Literal["overlay-plan", "topology-generate", "location-plan", "evidence-import", "evidence-create"] | None = None,
         before: int | None = Query(default=None, ge=1, le=2**63 - 1),
     ):
         session(request)
         return jobs.listing(token(request), project_id, before, temporary_only, kind, scope_id)
 
     @app.get("/api/v1/jobs/{ident}", response_model=JobReply)
-    def get_job(ident: str, request: Request):
+    def get_job(ident: str, request: Request, image_progress: bool = False):
         session(request)
+        if image_progress:
+            return jobs.image_status(token(request), ident)
         return jobs.detail(token(request), ident)
 
     @app.post("/api/v1/jobs/{ident}/cancel", response_model=JobCancelReply, response_model_exclude_unset=True)
@@ -3377,6 +3961,12 @@ def create_app(settings: Settings, store: Store):
         session(request)
         from .ssh_credentials import save
         return management_reply(save(definitions, token(request), body, peer(request)))
+
+    @app.get("/api/v1/admin/ssh-bastion/keys/status", response_model=ServerKeyStatusReply)
+    def server_key_status(request: Request, profile: str = Query(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")):
+        session(request)
+        from .bastion_keys import server_status
+        return server_status(definitions, token(request), profile)
 
     @app.post("/api/v1/admin/ssh-bastion/keys/scan", response_model=BastionKeyScanReply)
     def bastion_key_scan(body: BastionKeyScanBody, request: Request):
@@ -3620,7 +4210,14 @@ def create_app(settings: Settings, store: Store):
     @app.get("/api/v1/scopes", response_model=ScopeReply)
     def scopes(request: Request):
         user = session(request)
-        return {"items": store.scopes(user["user_id"])}
+        from .role_policy import reference_only
+        with store.read_snapshot() as db:
+            items = store.scopes(user["user_id"],db=db)
+            for item in items:
+                if item["kind"]=="project":
+                    env=db.execute("SELECT environment FROM project_registry WHERE scope_id=?",(item["id"],)).fetchone()
+                    item.update(environment=env[0] if env else None,reference_only=reference_only(db,item["id"]))
+            return {"items": items}
 
     @app.get("/api/v1/info", response_model=InfoReply)
     def info(request: Request):
@@ -3685,8 +4282,14 @@ def create_app(settings: Settings, store: Store):
                     "/api/v1/admin/syslog",
                     "/api/v1/admin/audit/settings",
                     "/api/v1/admin/lab-templates",
+                    "/api/v1/admin/lab-config-templates",
+                    "/api/v1/admin/lab-resources",
+                    "/api/v1/admin/clab-networks",
+                    "/api/v1/admin/clab-images/defaults",
                     "/api/v1/admin/clab-servers",
+                    "/api/v1/admin/clab-onboarding",
                     "/api/v1/admin/clab-probe-jobs",
+                    "/api/v1/admin/clab-setup-jobs",
                     "/api/v1/admin/backups/policy",
                     *{
                         f"/api/v1/projects/{{project_id}}/{action}"

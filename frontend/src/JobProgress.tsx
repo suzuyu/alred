@@ -49,7 +49,7 @@ function ArchiveProgress({ archive }: { archive: Archive }) {
   );
 }
 
-export function JobProgress({ job, label, children }: { job: any; label: string; children?: React.ReactNode }) {
+export function JobProgress({ job, label, children, operationPhase }: { job: any; label: string; operationPhase?: string; children?: React.ReactNode }) {
   const [now, setNow] = useState(Date.now()),
     [page, setPage] = useState(1);
   const active = ["queued", "running", "cancel_requested"].includes(job.state);
@@ -87,7 +87,7 @@ export function JobProgress({ job, label, children }: { job: any; label: string;
           <Title headingLevel="h2">
             <span role="status">実行状態: {label}</span>
           </Title>
-          {active && <p>{phaseLabel}</p>}
+          {active && <p>{operationPhase ?? phaseLabel}</p>}
         </div>
       </div>
       <p>
@@ -95,7 +95,7 @@ export function JobProgress({ job, label, children }: { job: any; label: string;
         {progress?.updated_at && (
           <>
             {" "}
-            ／ 収集状況の最終更新：
+            ／ {operationPhase ? "進捗の最終更新" : "収集状況の最終更新"}：
             {new Intl.DateTimeFormat("ja-JP", {
               hour: "2-digit",
               minute: "2-digit",
@@ -106,7 +106,7 @@ export function JobProgress({ job, label, children }: { job: any; label: string;
         )}
       </p>
       {archive && <ArchiveProgress archive={archive} />}
-      {active && job.state !== "cancel_requested" && (
+      {active && !operationPhase && job.state !== "cancel_requested" && (
         <p>
           {archiving
             ? "格納後に ZIP を検証し、成果物を公開します。"

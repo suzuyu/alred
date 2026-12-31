@@ -34,6 +34,8 @@ def submit(service, token, project, body):
         if (db.execute("SELECT count(*) FROM jobs WHERE state='queued'").fetchone()[0] >= 100
                 or db.execute("SELECT count(*) FROM jobs WHERE actor=? AND state='queued'", (actor['user_id'],)).fetchone()[0] >= 10):
             fail('待機ジョブの上限です。', 429)
+        from .virtual_lab import generation_origin
+        origin = generation_origin(service, db, actor, project, backend, body.lab_id, body.generation_id)
         generation = read_generation(backend, body.lab_id, body.generation_id)
         if generation['state'].get('endpoint_intent') and not body.replace_endpoints:
             fail('既存追加定義の置換・削除を確認してください。')
@@ -50,7 +52,7 @@ def submit(service, token, project, body):
         private_directory(jobs.root); private_directory(folder); private_directory(folder / 'private-inputs')
         for name, text in validated['csv'].items():
             atomic_private(folder / 'private-inputs' / ('lab-image-profile.yaml' if name == 'images' else name + '.csv'), text.encode())
-        payload = dict(kind='lab-endpoint-generation', project=project, project_root=str(backend.root),
+        payload = dict(web_origin=origin, kind='lab-endpoint-generation', project=project, project_root=str(backend.root),
             project_metadata_id=state['project']['id'], owner=actor['user_id'], required_scopes=[[project]], rows=[],
             state=dict(current=state['current']), lab_id=body.lab_id, generation_id=body.generation_id,
             generation_sha256=sha(encoded(generation['state'])), replace_endpoints=body.replace_endpoints,

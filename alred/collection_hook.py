@@ -98,7 +98,13 @@ def capture(args):
                 "公開 context／hosts と収集入力が一致しません。",
             )
         policy = read_policy(service.project.root)
+        lab_binding = None
+        if service.state.get('lab') and getattr(args, 'purpose', None) == 'inspection':
+            from .lab_runtime_bindings import checked
+            lab_binding = checked(service.project)[0]['id']
+            args._lab_runtime_binding_id = lab_binding
         return dict(
+            lab_binding=lab_binding,
             directory=str(directory),
             project=str(service.project.root),
             revision=service.state["current"],
@@ -163,6 +169,11 @@ def publish(captured, workspace, phase):
             target_hosts=targets,
             policy=captured["policy"],
         )
+        if phase == 'before' and captured.get('lab_binding'):
+            from .lab_comparison import pin
+            ident = pin(service.project, captured['lab_binding'], captured['revision'],
+                        [dict(manifest=manifest,source_store_id=captured['store_id'])])
+            print('Lab inspection ID ' + ident, file=sys.stderr)
         for warning in result["warnings"]:
             warn(CatalogError(warning["code"], warning["message"]))
         return result

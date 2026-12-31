@@ -2,8 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..ssh_bastion import Credentials, load_session, load, read_regular, relative, BastionError
-from ..collection_catalog import sha
+from ..ssh_bastion import Credentials, load_session, load, trust_digest, BastionError
 from .config import WebUIError
 
 
@@ -46,8 +45,8 @@ def verify(value):
         path = Path(record['source_path'])
         document, digest = load(path)
         profile = document['ssh_profiles'][record['profile_id']]
-        trust = read_regular(path.parent / relative(profile['host_key_ref']))
-        if digest != record['source_sha256'] or sha(trust) != record['known_hosts_sha256']:
+        trust = trust_digest(document,profile,path.parent)
+        if digest != record['source_sha256'] or trust != record['known_hosts_sha256']:
             raise BastionError('SSH_ROUTE_CHANGED', '踏み台の定義・ホスト鍵が変更されました。入力と対象を再確認してください。')
     except (KeyError, OSError) as exc:
         raise WebUIError('SSH_ROUTE_CHANGED', '踏み台の固定参照を確認してください。', 409) from exc

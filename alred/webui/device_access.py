@@ -2,7 +2,7 @@
 import json
 from .config import WebUIError
 from .iam import ancestors, roles_for
-from .role_policy import permits
+from .role_policy import permits, reference_only
 from .store import token_hash
 
 
@@ -16,6 +16,8 @@ def reference(db, actor, project):
 
 
 def enabled(db, key):
+    if reference_only(db, key.rsplit(":", 1)[-1]):
+        return False
     value = db.execute('SELECT value FROM metadata WHERE key=?', (key,)).fetchone()
     if value and value[0] == 'write':
         from .direct_changes import reservation
@@ -63,6 +65,8 @@ def get(jobs, token, project, scope=None, mode=None):
             members = [r[0] for r in db.execute('SELECT member_id FROM dci_members WHERE dci_id=?', (selected,))]
             allowed = bool(members) and all(permits(db, project, roles_for(scopes, grants, s), 'collect') for s in members)
         key = reference(db, actor, project)
+        if mode in {"read", "write"} and reference_only(db, project):
+            raise WebUIError("PROJECT_REFERENCE_ONLY", "参照専用 Project から機器へは接続できません。", 403)
         if mode == 'write':
             from .direct_changes import reservation
             from .role_policy import permits as can

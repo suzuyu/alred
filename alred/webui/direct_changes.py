@@ -31,6 +31,9 @@ def fail(message, status=409):
 
 
 def reservation(db, key, *, active=True):
+    from .role_policy import reference_only
+    if reference_only(db, key.rsplit(":", 1)[-1]):
+        fail("参照専用 Project では変更予約を利用できません。", 403)
     stored = db.execute(
         "SELECT value FROM metadata WHERE key=?", ("change-reservation:" + key,)
     ).fetchone()
@@ -435,6 +438,9 @@ class DirectChanges:
 
     @staticmethod
     def require_write(db, payload):
+        from .role_policy import reference_only
+        if reference_only(db, payload["access_key"].rsplit(":", 1)[-1]):
+            fail("参照専用 Project では変更できません。", 403)
         value = db.execute(
             "SELECT value FROM metadata WHERE key=?", (payload["access_key"],)
         ).fetchone()

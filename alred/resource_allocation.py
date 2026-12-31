@@ -681,7 +681,9 @@ class ResourceAllocation:
         # Manual execution holds the common Project shared lock from admission
         # through the last send. Freeze policy expansion until that guard exits;
         # the lock order is Project -> allocation ledger, never the reverse.
-        with self.project.locked():
+        with self.project.locked() as project_db:
+            from .lab_composition_allocations import protect
+            protect(self.project,project_db,settings)
             return self._save_settings(fabric_id, settings, expected_revision,
                                        actor=actor, reason=reason, observed=observed)
 
@@ -731,7 +733,9 @@ class ResourceAllocation:
 
     def save_vrf(self, fabric_id, vrf, expected_revision, *, actor, reason, observed=None):
         """Patch one local IP policy under the same Project/revision guard."""
-        with self.project.locked():
+        with self.project.locked() as project_db:
+            from .lab_composition_allocations import protect
+            protect(self.project,project_db,vrf)
             state = self.snapshot()
             self._expect(state, expected_revision)
             settings = pool_settings(state["settings"].get(fabric_id, {}))
@@ -751,7 +755,9 @@ class ResourceAllocation:
         space_id = _id(space_id)
         settings = _normalize_address_space(settings)
         obs = _observation(observed)
-        with self.project.locked():
+        with self.project.locked() as project_db:
+            from .lab_composition_allocations import protect
+            protect(self.project,project_db,settings)
             with self._db(write=True) as (db, state):
                 self._expect(state, expected_revision)
                 old_space = state["address_spaces"].get(space_id)

@@ -2,7 +2,6 @@
 import json
 import os
 from pathlib import Path
-import shlex
 import tempfile
 
 from .atomic_directory import publish
@@ -20,7 +19,7 @@ def prepare(immutable, destination, manifest, *, revalidate, check, policy=DEFAU
     if destination.exists() or destination.is_symlink():
         _verify(destination, manifest, check)
         return dict(execution_directory=str(destination), execution_prepared=True, execution_reused=True,
-                    runtime_ready=False, external_cli='cd '+shlex.quote(str(destination))+' && containerlab deploy -t topology.clab.yaml')
+                    runtime_ready=False)
     # The caller has established private parent directories inside its fixed root.
     if destination.parent.resolve() != destination.parent or not destination.parent.is_dir():
         invalid('実行用コピーの親 directory を確認してください。')
@@ -51,4 +50,4 @@ def prepare(immutable, destination, manifest, *, revalidate, check, policy=DEFAU
         revalidate();check()
         publish(stage,destination)
     return dict(execution_directory=str(destination),execution_prepared=True,execution_reused=False,
-                runtime_ready=False,external_cli='cd '+shlex.quote(str(destination))+' && containerlab deploy -t topology.clab.yaml')
+                runtime_ready=False)

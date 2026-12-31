@@ -1,6 +1,7 @@
 """Immutable, offline Lab generation input snapshots; never publish inventory."""
 from copy import deepcopy
 import hashlib
+import json
 import os
 from pathlib import Path
 import secrets
@@ -58,7 +59,9 @@ def _copy(project, source, target, expected_size, check):
 
 
 def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab_lab_profile=None, fabric_definition=None,
-                  acknowledge_sensitive_config=False, actor='cli', check=lambda: None, expected_files=None, template_origin=None):
+                  acknowledge_sensitive_config=False, actor='cli', check=lambda: None, expected_files=None, template_origin=None,
+                  clone_origin=None, web_origin=None, design=None, expected_project=None, inherited_defaults=None,
+                  composition=None):
     """Freeze one complete source, retaining failed attempts and old publication."""
     key(lab_id)
     if template_origin is not None:
@@ -73,11 +76,13 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
         fail('固定する import ID の実ディレクトリを指定してください。', 'PROJECT_LAB_SOURCE')
     with project.locked() as db:
         meta = project.meta(db)
+        if expected_project is not None and meta['id'] != expected_project:
+            fail('入力固定先の Project が変更されています。', 'PROJECT_CONFLICT')
         if meta.get('backend') != 'containerlab' or meta['environment'].lower() != 'lab':
             fail('独立した Containerlab Project が必要です。', 'PROJECT_LAB_BACKEND')
         check()
         inspection = _inspect_imported_evidence_directory(source)
-        _, _, package = resolve_imported_digital_twin(source,
+        _, configs, package = resolve_imported_digital_twin(source,
             acknowledge_sensitive_config=acknowledge_sensitive_config)
         if lab_parameters is not None and Path(lab_parameters).stat().st_size > MAX_INPUT:
             fail('Lab 変換定義は 2 MiB 以下にしてください。')
@@ -90,7 +95,18 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
             if profile_path.is_symlink() or not profile_path.is_file() or profile_path.stat().st_size > MAX_INPUT:
                 fail('Lab profile は 2 MiB 以下の通常ファイルにしてください。')
             profile = profile_path.read_text()
-            load_text(profile)
+            document = load_text(profile)
+            if inherited_defaults:
+                from .lab_sizing import KEYS
+                try:
+                    kind = document["topology"]["kinds"]["cisco_n9kv"]
+                    env = kind.setdefault("env", {})
+                    for k, v in inherited_defaults.items():
+                        env.setdefault(KEYS[k], v)
+                except (AttributeError, KeyError, TypeError) as exc:
+                    raise ProjectError("PROJECT_LAB_PROFILE", "N9Kv の Image と env を確認してください。") from exc
+                profile = yaml.safe_dump(document)
+                load_text(profile)
         fabric = None
         if fabric_definition is not None:
             fabric_path = Path(fabric_definition)
@@ -98,6 +114,13 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
                 fail('Lab Fabric 定義は 2 MiB 以下の通常ファイルにしてください。')
             fabric = fabric_path.read_text()
             load_text(fabric)
+        if design is not None:
+            from .lab_sizing import validate, restrict_fabrics
+            design = validate(design, configs)
+            excluded = set(configs) - set(design['hosts'])
+            if fabric and excluded:
+                fabric = yaml.safe_dump(restrict_fabrics(load_text(fabric), excluded))
+                load_text(fabric)
         members = _files(source)
         if expected_files is not None and members != expected_files:
             fail('確認した Evidence の内容が変更されました。', 'PROJECT_LAB_SOURCE_CHANGED')
@@ -105,11 +128,21 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
         ident = secrets.token_hex(16)
         relative = f'labs/{lab_id}/generations/{ident}'
         root = project.path(relative)
-        root.mkdir(mode=0o700, parents=True, exist_ok=False)
         record = dict(schema_version=1, tool_version=__version__, project_id=meta['id'], lab_id=lab_id, generation_id=ident,
             status='PREPARING', created_at=time.time(), package_id=inspection['package_id'],
             package_manifest_sha256=inspection['manifest_sha256'],
             config_content=package['spec']['config_content'], files={})
+        if web_origin:
+            record['web_origin'] = web_origin
+        else:
+            from .source_material import receipt
+            origin = receipt(project, db, source, inspection['manifest_sha256'])
+            if origin:
+                _inspect_imported_evidence_directory(source, expected_archive=origin['archive_sha256'])
+                record['reference_origin'] = origin
+        if clone_origin is not None:
+            record['clone_origin'] = clone_origin
+        root.mkdir(mode=0o700, parents=True, exist_ok=False)
         project.write(relative + '/source.json', encoded(record))
         try:
             target = root / 'inputs/evidence' / inspection['package_id']
@@ -127,6 +160,10 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
                 project.write(relative + '/inputs/clab-lab-profile.yaml', profile)
             if fabric is not None:
                 project.write(relative + '/inputs/fabrics.yaml', fabric)
+            if design is not None:
+                project.write(relative + '/inputs/lab-design.json', encoded(design))
+            if composition is not None:
+                project.write(relative + '/inputs/composition.json', encoded(composition))
             # Validate the resolved document, not only the original template.
             load_lab_transform_parameters(root / 'inputs/lab-parameters.yaml')
             check()
@@ -146,9 +183,28 @@ def freeze_source(project, lab_id, evidence_import, *, lab_parameters=None, clab
         return record
 
 
-def verify_source(project, lab_id, generation_id):
+def completed_state(project, db, root, source, generation_id):
+    """Verify the immutable topology and its input binding under the Project lock."""
+    path = project.path(root.relative_to(project.root) / 'generation.json')
+    try:
+        state = json.loads(path.read_text())
+        valid = (state.get('schema_version') == 1 and state.get('generation_id') == generation_id
+            and state.get('status') == 'TOPOLOGY_READY'
+            and db.execute('SELECT 1 FROM audit WHERE action=? AND plan_id=?', ('lab.topology.generate', generation_id)).fetchone() is not None
+            and state.get('source_sha256') == hashlib.sha256(encoded(source).encode()).hexdigest()
+            and state.get('files') == _files(root / 'generated'))
+    except (OSError, ValueError, TypeError, AttributeError):
+        valid = False
+    if not valid:
+        fail('生成済み Lab の成果物が未完成または変更されています。', 'PROJECT_LAB_GENERATION')
+    required = {'hosts.lab.yaml', 'links_confirmed.csv', 'topology.clab.yaml'}
+    if not required <= state['files'].keys():
+        fail('生成済み Lab の必須成果物がありません。', 'PROJECT_LAB_GENERATION')
+    return state
+
+
+def verify_source(project, lab_id, generation_id, *, for_render=False):
     """Resolve only a completed, unchanged generation owned by this Project."""
-    import json
     key(lab_id)
     key(generation_id)
     with project.locked(readonly=True) as db:
@@ -158,7 +214,6 @@ def verify_source(project, lab_id, generation_id):
             record_path = project.path(f'labs/{lab_id}/generations/{generation_id}/source.json')
             record = json.loads(record_path.read_text())
             valid = (record['schema_version'] == 1 and record['status'] == 'READY'
-                and record.get('tool_version') == __version__
                 and db.execute('SELECT 1 FROM audit WHERE action=? AND plan_id=?', ('lab.source.freeze', generation_id)).fetchone() is not None
                 and record['project_id'] == meta['id'] and record['lab_id'] == lab_id
                 and record['generation_id'] == generation_id and bool(record['files'])
@@ -167,4 +222,9 @@ def verify_source(project, lab_id, generation_id):
             valid = False
         if not valid:
             fail('Lab 生成入力が未完成または変更されています。新しく入力を固定してください。', 'PROJECT_LAB_SOURCE_CHANGED')
+        if record.get('tool_version') != __version__:
+            if for_render or record.get('tool_version') != '0.4.0a1':
+                fail('この版で作成した入力からは続行できません。元資料から新しい世代を作成してください。', 'PROJECT_LAB_SOURCE_CHANGED')
+            # Earlier releases may only supply a completed, audited generation.
+            completed_state(project, db, root, record, generation_id)
         return root, record

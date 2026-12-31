@@ -2,6 +2,7 @@
 
 import json
 from .config import WebUIError
+from ..project_capabilities import REFERENCE_PERMISSIONS
 from .iam import ROLES, roles_for
 
 PERMISSIONS = (
@@ -50,7 +51,22 @@ def default_policy():
 
 
 
+
+
+def remember_reference(db, ident, metadata):
+    # A failed/retried registration must never remove this ceiling.
+    if metadata.get("purpose") == "reference":
+        db.execute("INSERT OR IGNORE INTO metadata VALUES (?,?)",
+                   ("reference-only:" + ident, metadata["id"]))
+
+
+def reference_only(db, project):
+    return db.execute("SELECT 1 FROM metadata WHERE key=?", ("reference-only:" + project,)).fetchone() is not None
+
+
 def permits(db, project, roles, permission):
+    if permission not in REFERENCE_PERMISSIONS and reference_only(db, project):
+        return False
     policy = read(db, project)
     if permission == "collect_multi_fabric" and not permits(db, project, roles, "collect"):
         return False

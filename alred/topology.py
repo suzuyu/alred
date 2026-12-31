@@ -14,6 +14,7 @@ from .constants import (
     DEVICE_TYPE_TO_KIND,
     NETWORK_DEVICE_TYPES,
 )
+from .lab_endpoint_routes import validate_addresses
 from .parsing import (
     confidence_allowed,
     get_inventory_device_type,
@@ -434,6 +435,10 @@ def build_linux_node_options(host_info: Dict[str, Any]) -> Dict[str, Any]:
         env["SET_DEFAULT_ROUTE"] = "true"
     elif default_route in {"false", "no", "0", "off"}:
         env["SET_DEFAULT_ROUTE"] = "false"
+    else:
+        raise ValueError("default_route は true または false で指定してください。")
+    if not metadata.get("exec") and not metadata.get("bind"):
+        validate_addresses(env, replace=env["SET_DEFAULT_ROUTE"] == "true")
 
     options: Dict[str, Any] = {
         "binds": [str(metadata.get("bind", DEFAULT_INIT_LINUX_NODE_BIND)).strip() or DEFAULT_INIT_LINUX_NODE_BIND],

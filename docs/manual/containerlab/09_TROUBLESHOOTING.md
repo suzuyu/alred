@@ -50,6 +50,24 @@ suffixが不一致などを確認する。`check-clab-startup-config`は差分�
 
 ## 6. NX-OS 9000v が boot 中に停止する
 
+### 起動時に Config を読み込む場合
+
+1. 実行サーバーへの SSH と、各ノードの起動時刻、コンテナの終了状態、health を分けて記録する。
+   段階起動では、最後の組が実際に起動した時刻からも待ち時間を確認する。
+2. 直後に終了し、`No default gateway route on management interface eth0` が記録された場合は、
+   Image が要求する管理経路と隔離方式を確認する。外部への転送を許可する前に、隔離を保てる試験構成を検討する。
+3. 起動中に一時的に `unhealthy` になる場合がある。内部コンソールに送った行の記録だけでは反映を確認できない。
+   保存後にまとめて結果を出力する Image もある。投入中の再送は避け、最終進捗、タイムアウト、
+   拒否されたコマンド、起動後の running-config と startup-config、隣接状態を機器ごとに確認する。
+   生のログには認証情報が含まれることがあるため、共有するのは時刻、件数、秘匿済みのエラー種別に限る。
+
+管理 SSH が不安定になったら追加の起動を止める。管理回線とラボが同じ Bridge を使う場合は、
+ポート増減、Bridge の MAC、接続元の ARP、STP の受信と転送状態を同じ時刻で照合する。
+`neighbor lost` だけでは原因を特定できない。管理経路の設定変更や STP の無効化を急がず、
+復旧経路を確保し、試験網を分離して再確認する。
+
+### 起動後に Config を投入する場合
+
 `topology.kinds.cisco_n9kv.startup-config`または node 個別の`startup-config`が有効になっていないか確認する。
 現行 `generate-clab` は、merge／lab profile で明示されない限り NX-OS 9000v の `startup-config` を生成しない。
 生成 topology へ field が残る場合は、どの merge 入力が追加したかを確認する。9000v を config なしで起動した後、
@@ -99,3 +117,16 @@ Manifest から現行 schema で再作成する。
 - startup verificationはCommon Collection Manifestへ未統合
 - 非NX-OS startup config transformは正式対応外
 - Portable Evidence Package の任意 phase／attempt source、support profile、開示 policy file は未実装
+
+## 11. Web で管理データが使用中と表示される
+
+- 「生成条件」で管理網と予約の取得が一時的に競合すると、1 秒後に 1 回だけ再取得します。
+  取得できない場合は少し待ち、「管理網と空きを再取得」を押します。生成計画の再送は不要です。
+  取得できても候補が空の場合は、実行サーバーの「管理ネットワーク」と Project の利用許可を確認します。
+- 「Container image 管理」で登録済み一覧の取得に失敗した場合は「Image 一覧を更新」を押します。
+  一覧の更新では登録・転送・導入を実行しません。
+- ローカル取得が「要確認」になったら、対象の「この Job の状態を再確認」を押します。
+  これ以降の TAG は自動で取得されません。ボタンがない場合は実行履歴で確認し、
+  「保存済み一覧を更新」で TAG と識別子を照合します。結果が確定してから未登録分だけを選び直します。
+  導入結果が不明な場合は元の試行の状態を照会し、再送を避けます。
+- 繰り返す場合は表示された `request_id`、発生時刻、操作名を管理者に伝えてください。

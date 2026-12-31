@@ -1,0 +1,272 @@
+.clab-onboarding {
+  max-width: 68rem;
+  display: grid;
+  gap: 1rem;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.clab-onboarding .columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr));
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+.clab-onboarding fieldset {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 0.75rem;
+  padding: 1rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #999);
+  border-radius: 0.5rem;
+  background: var(--pf-t--global--background--color--primary--default);
+}
+.clab-onboarding legend,
+.clab-onboarding h2 {
+  font-weight: 600;
+  font-size: 1.05rem;
+  margin-top: 0.6rem;
+}
+.clab-onboarding label {
+  display: grid;
+  gap: 0.25rem;
+}
+.clab-onboarding :is(select, input:not([type="checkbox"])) {
+  min-width: 0;
+  width: 100%;
+  padding: 0.35rem;
+  background: var(--pf-t--global--background--color--primary--default);
+  color: inherit;
+  border: 1px solid #888;
+  border-radius: 0.25rem;
+}
+.clab-onboarding .check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+}
+.clab-onboarding button {
+  justify-self: start;
+  align-self: start;
+  white-space: normal;
+}
+.clab-onboarding ul {
+  list-style: disc;
+  padding-inline-start: 1.4rem;
+  line-height: 1.9;
+}
+.clab-onboarding summary {
+  cursor: pointer;
+}
+.clab-onboarding [tabindex="-1"] {
+  scroll-margin-top: 6rem;
+}
+@media (max-width: 600px) {
+  .clab-onboarding form > button,
+  .clab-onboarding .columns fieldset > button {
+    width: 100%;
+    position: sticky;
+    bottom: 0.5rem;
+  }
+}
+
+.clab-onboarding p {
+  margin: 0;
+}
+.clab-onboarding .target {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem 1.5rem;
+}
+.clab-onboarding .target > * {
+  min-width: 0;
+}
+.clab-onboarding legend {
+  padding: 0 0.4rem;
+}
+.clab-onboarding .columns fieldset:not(.destination) {
+  align-self: start;
+}
+@media (min-width: 1100px) {
+  .clab-onboarding fieldset.destination {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .clab-onboarding fieldset.destination :is(p, details) {
+    grid-column: 1/-1;
+  }
+}
+.clab-onboarding .scope-selection,
+.clab-onboarding .scope-summary {
+  grid-column: 1/-1;
+  flex-basis: 100%;
+  display: grid;
+  gap: 0.5rem;
+  min-width: 0;
+  padding: 0.8rem;
+  background: var(--pf-t--global--background--color--secondary, #f3f5f7);
+  border-radius: 0.4rem;
+}
+.clab-onboarding .scope-list {
+  display: grid;
+  gap: 0.4rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  max-height: 12rem;
+  overflow: auto;
+}
+.clab-onboarding .scope-selection p {
+  font-size: 0.9rem;
+}
+.clab-servers .usage-panel {
+  padding: 1rem;
+  margin-block: 1rem;
+  border: 1px solid var(--pf-t--global--border--color--default, #999);
+  border-radius: 0.5rem;
+  max-width: 72rem;
+  display: grid;
+  gap: 0.75rem;
+  overflow-wrap: anywhere;
+}
+.clab-servers .usage-panel li {
+  padding-block: 0.4rem;
+}
+.clab-mode {
+  max-width: 45rem;
+  margin-block: 0.75rem 1.25rem;
+}
+.clab-mode label {
+  display: grid;
+  font-weight: 600;
+  gap: 0.3rem;
+}
+.clab-mode select {
+  color: inherit;
+  background: var(--pf-t--global--background--color--primary--default);
+  padding: 0.45rem;
+  border: 1px solid #888;
+  border-radius: 0.25rem;
+  width: 100%;
+  min-width: 0;
+  font-weight: 400;
+}
+.clab-mode small {
+  display: block;
+  margin-block-start: 0.35rem;
+}
+.clab-servers #clab-registration {
+  max-width: 68rem;
+}
+.clab-list-wrap {
+  container-type: inline-size;
+  overflow-x: auto;
+}
+.clab-servers .clab-list th,
+.clab-list .clab-revision {
+  white-space: nowrap;
+}
+.clab-servers .clab-list :is(th, td) {
+  padding: 0.5rem;
+}
+.clab-servers .clab-list td:last-child {
+  min-width: 14rem;
+}
+.clab-servers .clab-list {
+  margin-top: 1rem;
+}
+.clab-list details {
+  display: inline-block;
+  vertical-align: middle;
+}
+.clab-list summary {
+  cursor: pointer;
+  padding: 0.45rem;
+}
+.clab-list button {
+  white-space: normal;
+}
+@container (max-width: 55rem) {
+  .clab-servers .clab-list,
+  .clab-servers .clab-list :is(tbody, tr) {
+    display: block;
+    width: 100%;
+  }
+  .clab-list thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .clab-servers .clab-list tr {
+    border: 1px solid var(--pf-t--global--border--color--default, #999);
+    margin-bottom: 1rem;
+  }
+  .clab-servers .clab-list td {
+    display: block;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .clab-list td::before {
+    content: attr(data-label);
+    font-weight: 600;
+    display: inline-block;
+    min-width: 8rem;
+  }
+  .clab-list td:last-child::before {
+    display: none;
+  }
+}
+
+.clab-capacity {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr));
+  gap: .75rem;
+  margin: 0;
+}
+.clab-capacity > div {
+  border: 1px solid var(--pf-t--global--border--color--default, #aaa);
+  border-radius: .5rem;
+  padding: .75rem 1rem;
+  background: var(--pf-t--global--background--color--primary--default);
+  overflow-wrap: anywhere;
+}
+.clab-capacity dd { margin: .25rem 0 0; }
+.clab-capacity strong { display: block; font-size: 1.2rem; }
+.clab-status-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.clab-servers .usage-panel > section, .clab-servers .usage-panel > div { min-width: 0; }
+.lab-inspection { min-width: 0; max-width: 72rem; overflow-wrap: anywhere; display:grid; grid-template-columns: minmax(0,1fr); gap:.8rem; }
+.lab-inspection .account-table { width: 100%; }
+.clab-servers .usage-panel { grid-template-columns: minmax(0, 1fr); }
+.clab-servers .usage-panel > :is(h2,h3,p,ul), .lab-inspection > :is(h3,h4,p) { margin-block: 0; }
+.lab-check-issues { list-style: disc; padding-inline-start: 1.2rem; margin-block: .75rem; }
+.lab-check-issues li + li { margin-top: .4rem; }
+.lab-inspection .account-table th { white-space: nowrap; }
+.lab-inspection .account-table[aria-label*="Image"] { min-width: 42rem; }
+.lab-inspection .lab-cpu-review { max-width: 100%; white-space: normal; margin-block: .5rem; }
+.lab-inspection .lab-check-table td:nth-child(2) { white-space: nowrap; }
+@media (max-width: 640px) {
+  .lab-inspection .lab-check-table thead { position: absolute; clip-path: inset(50%); }
+  .lab-inspection .lab-check-table tr { display: grid; grid-template-columns: minmax(0,1fr) auto; }
+  .lab-inspection .lab-check-table :is(th,td) { padding: .4rem; white-space: normal; }
+  .lab-inspection .lab-check-table :is(th,td:nth-child(2)) { border: none; font-weight: 600; }
+  .lab-inspection .lab-check-table td:last-child { grid-column: 1 / -1; }
+}
+.lab-inspection > button { justify-self: start; }
+
+dialog.clab-refresh {
+  width: min(39rem, 94vw);
+  max-height: 90dvh;
+  padding: 1.25rem;
+  margin: auto;
+  background: var(--pf-t--global--background--color--primary--default, Canvas);
+  color: inherit;
+  border: 1px solid var(--pf-t--global--border--color--default, #999);
+  border-radius: .75rem;
+  overflow-wrap: anywhere;
+}
+.clab-refresh::backdrop { background: rgb(0 0 0 / .45); }
+.clab-refresh > * + *, .clab-refresh fieldset > * + * { margin-block-start: .8rem; }
+.clab-refresh > label { display: grid; gap: .25rem; }
+.clab-refresh :is(input, select, fieldset) { min-width: 0; max-width: 100%; }
+.clab-refresh > label :is(input, select) { padding: .45rem; }

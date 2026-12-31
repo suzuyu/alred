@@ -41,6 +41,7 @@ class FabricResult(Reply):
 
 
 class ArtifactSummary(Reply):
+    lab_start_valid_seconds: int | None = None
     kind: str
     purpose: Literal["inspection", "before", "after", "rollback"]
     action: str | None = None

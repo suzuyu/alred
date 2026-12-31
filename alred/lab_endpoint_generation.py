@@ -35,7 +35,7 @@ def _overlap(topology, rows):
                     fail('追加 segment と Lab 管理 subnet が重複しています。', 'PROJECT_LAB_ADDRESS')
 
 
-def create(project, lab_id, generation_id, linux_csv='', kind_cluster_csv='', *, image_profile='', replace_endpoints=False, actor='cli', check=lambda: None):
+def create(project, lab_id, generation_id, linux_csv='', kind_cluster_csv='', *, kind_plan=None, image_profile='', replace_endpoints=False, actor='cli', check=lambda: None):
     """Copy a verified baseline and append without changing any original file.
 
     Replacement rebuilds the complete desired endpoint set from its original network
@@ -62,9 +62,8 @@ def create(project, lab_id, generation_id, linux_csv='', kind_cluster_csv='', *,
     images = validate_images(image_profile, [r['hostname'] for r in rows['linux']], {r['cluster'] for r in rows['kind']})
     _overlap(topology, rows['linux'] + rows['kind'])
     # Refuse unknown external resource injection from manually edited profile data.
-    for node in topology['topology']['nodes'].values():
-        if node.get('kind') != 'cisco_n9kv':
-            fail('基準 topology の機器 kind が一致しません。', 'PROJECT_LAB_GENERATION')
+    from .lab_composition_platforms import verify_network
+    verify_network(source_root,baseline,topology["topology"])
     ident = secrets.token_hex(16)
     relative = f'labs/{lab_id}/generations/{ident}'
     root = project.path(relative)
@@ -72,6 +71,8 @@ def create(project, lab_id, generation_id, linux_csv='', kind_cluster_csv='', *,
     intent = dict(schema_version=1, parent_generation_id=generation_id, parent_sha256=parent_hash,
                   base_generation_id=base_id, base_sha256=hashlib.sha256(encoded(baseline['state']).encode()).hexdigest(),
                   config_hashes=prepared['config_hashes'], csv=prepared['csv'], image_profile=images, runtime_verified=False)
+    if kind_plan and rows['kind']:
+        intent['kind_plan'] = kind_plan
     with project.locked() as db:
         meta = project.meta(db)
         if meta.get('backend') != 'containerlab' or meta['environment'].lower() != 'lab':
@@ -110,15 +111,19 @@ def create(project, lab_id, generation_id, linux_csv='', kind_cluster_csv='', *,
             for section, values in images['topology'].items():
                 for name, attrs in values.items():
                     topology['topology'].setdefault(section, {}).setdefault(name, {}).update(attrs)
+            from .lab_kind_options import rename
+            renamed = rename(topology['topology'], rows['kind'], kind_plan)
+            added = {renamed.get(k,k) for k in added}
             cli.generate_kind_cluster_config_files(kind_path, logger, base_dir=output)
             script = cli.generate_kind_cluster_support_script(kind_path or linux_path, logger, base_dir=output)
             if set(topology['topology']['nodes']) != set(parent['hosts']) | added:
                 fail('追加 node と生成 topology が一致しません。', 'PROJECT_LAB_GENERATION')
-            project.write(relative + '/generated/topology.clab.yaml', yaml.safe_dump(topology, sort_keys=False))
+            project.write(relative + '/generated/topology.clab.yaml', cli.dump_endpoint_topology(topology))
             links = deepcopy(baseline['links'])
             for kind, values in rows.items():
                 for row in values:
                     node = row['hostname'] if kind == 'linux' else row['cluster'] + '-' + row['hostname']
+                    node = renamed.get(node,node)
                     for side in (1, 2):
                         links.append(dict(src_node=row[f'LEAF{side}'], src_if=row[f'LEAF{side}_IF'],
                             dst_node=node, dst_if=f'eth{side}', protocol='lab-intent', confidence='high',

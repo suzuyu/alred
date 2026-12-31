@@ -47,7 +47,7 @@ def request(value, project, current):
     store = Path(value['store']).absolute()
     if str(store) != value['store'] or store.resolve() != store:
         invalid('登録 store は symlink のない絶対 path を指定してください。')
-    return SimpleNamespace(**value, directory=str(project.root), inspect_runtime=True,
+    return SimpleNamespace(**value, directory=str(project.root), inspect_runtime=True, _binding_check=True,
                            prepare_execution=True, reconcile_completed=False,
                            inspect_incomplete=False, unlock_incomplete=False)
 
@@ -80,6 +80,31 @@ def observe(project, value, current, observer, check, *, session=None, session_r
             or context.get('docker_endpoint') != server['docker_endpoint']):
         invalid('稼働 node・登録先・完了転送の固定 identity を確認できません。再照会してください。')
     by_name = {n['hostname']: n for n in result['nodes']}
+    from .lab_project_diff import read_generation
+    from .lab_composition_platforms import verify_network
+    from .project import load_text
+    fixed=read_generation(project,args.lab_id,args.generation_id)
+    if "composition.json" in fixed["source"]["files"]:
+        root=project.path(f"labs/{args.lab_id}/generations/{args.generation_id}")
+        layout=load_text((root/"generated/topology.clab.yaml").read_text())["topology"]
+        verify_network(root,fixed,layout)
+        expected={h for h,n in layout["nodes"].items() if n["kind"] in ("cisco_n9kv","linux","arista_ceos")}
+        if result.get("managed") and result.get("kind_network"):
+            from .lab_kind_runtime import members
+            guests=members(layout["nodes"])
+            if any(by_name.get(h,{}).get("kind")!="ext-container" or by_name[h].get("state")!="running" for h in guests):
+                invalid("kind メンバーの稼働を確認してください。")
+            expected.update(guests)
+        if set(by_name)!=expected or len(by_name)!=len(result["nodes"]):
+            invalid("稼働 node と生成世代の予定集合が異なります。")
+        for host in fixed["hosts"]:
+            wanted=layout["nodes"][host]
+            seen=by_name[host]
+            reference=wanted.get("image") or layout["kinds"][wanted["kind"]]["image"]
+            if (seen.get("kind")!=wanted["kind"] or seen.get("image")!=reference or seen.get("state")!="running"
+                    or seen.get("health")=="unhealthy" or seen.get("management_ip")!=wanted["mgmt-ipv4"]
+                    or seen.get("management_ip_matches") is not True):
+                invalid("模擬機器を含む固定世代の機種・Image・稼働状態・管理 IP が一致しません。")
     for row in current['rows']:
         node = by_name.get(row['hostname'])
         if (row['device_type'] != 'nxos' or not node or node.get('kind') != 'cisco_n9kv'

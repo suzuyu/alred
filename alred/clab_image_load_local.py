@@ -65,6 +65,10 @@ def inspect_current(journal, runner, *, revalidate, check, coordination=None):
         raise ProbeError('導入後の Docker daemon ID を確認できません。')
     runner.configure(artifact['canonical_reference'])
     value = read('image_inspect')
+    if isinstance(value, dict):
+        value.pop("digests", None)
+        if "variant" in value and value["variant"] is None:
+            value["variant"] = ""
     if (not isinstance(value, dict) or set(value) != {'id', 'os', 'architecture', 'variant'}
             or value['os'] != 'linux' or not isinstance(value['variant'], str)
             or len(value['variant']) > 32 or any(c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-' for c in value['variant'])):

@@ -584,7 +584,7 @@ set -euo pipefail
 #
 # Required env:
 #   VLAN_ID   : e.g. 101
-#   IP_CIDR   : e.g. 192.168.101.11/24
+#   IP_CIDR or IPV6_CIDR (at least one address with prefix)
 #
 # Optional env:
 #   DEF_GW    : e.g. 192.168.101.1        (only used if SET_DEFAULT_ROUTE=true)
@@ -610,7 +610,7 @@ set -euo pipefail
 
 # ---- required vars ----
 : "${VLAN_ID:?VLAN_ID is required (e.g. 101)}"
-: "${IP_CIDR:?IP_CIDR is required (e.g. 192.168.101.11/24)}"
+IP_CIDR="${IP_CIDR:-}"
 
 # ---- optional vars ----
 DEF_GW="${DEF_GW:-}"
@@ -619,6 +619,17 @@ DEF_GW6="${DEF_GW6:-}"
 
 MTU="${MTU:-9000}"
 SET_DEFAULT_ROUTE="${SET_DEFAULT_ROUTE:-false}"
+
+# Fail before changing any interface, including for incomplete dual-stack input.
+[[ -n "$IP_CIDR" || -n "$IPV6_CIDR" ]] || { echo "IP_CIDR or IPV6_CIDR is required" >&2; exit 1; }
+case "$SET_DEFAULT_ROUTE" in
+  true)
+    if [[ -n "$IP_CIDR" ]]; then : "${DEF_GW:?IPv4 requires DEF_GW}"; fi
+    if [[ -n "$IPV6_CIDR" ]]; then : "${DEF_GW6:?IPv6 requires DEF_GW6}"; fi
+    ;;
+  false) ;;
+  *) echo "Invalid SET_DEFAULT_ROUTE" >&2; exit 1 ;;
+esac
 
 # NEW: static routes
 ROUTES4="${ROUTES4:-}"
@@ -766,18 +777,15 @@ ip link set "${VIF}" up
 # ------------------------------------------------------------
 # IPv4 address + (optional) default route
 # ------------------------------------------------------------
-log "[INFO] configuring IPv4 on ${VIF}: ${IP_CIDR}"
-ip addr replace "${IP_CIDR}" dev "${VIF}"
-
-if [[ "${SET_DEFAULT_ROUTE}" == "true" ]]; then
-  if [[ -z "${DEF_GW}" ]]; then
-    log "[ERROR] SET_DEFAULT_ROUTE=true but DEF_GW is not set."
-    exit 1
+if [[ -n "${IP_CIDR}" ]]; then
+  log "[INFO] configuring IPv4 on ${VIF}: ${IP_CIDR}"
+  ip addr replace "${IP_CIDR}" dev "${VIF}"
+  if [[ "${SET_DEFAULT_ROUTE}" == "true" ]]; then
+    log "[WARN] replacing IPv4 default route via ${DEF_GW} on ${VIF}"
+    ip route replace default via "${DEF_GW}" dev "${VIF}"
+  else
+    log "[INFO] SET_DEFAULT_ROUTE=false; keeping existing IPv4 default route (likely via eth0)."
   fi
-  log "[WARN] replacing IPv4 default route via ${DEF_GW} on ${VIF}"
-  ip route replace default via "${DEF_GW}" dev "${VIF}"
-else
-  log "[INFO] SET_DEFAULT_ROUTE=false; keeping existing IPv4 default route (likely via eth0)."
 fi
 
 # NEW: IPv4 static routes
@@ -796,10 +804,6 @@ if [[ -n "${IPV6_CIDR}" ]]; then
   ip -6 addr replace "${IPV6_CIDR}" dev "${VIF}"
 
   if [[ "${SET_DEFAULT_ROUTE}" == "true" ]]; then
-    if [[ -z "${DEF_GW6}" ]]; then
-      log "[ERROR] SET_DEFAULT_ROUTE=true but DEF_GW6 is not set (for IPv6 default route)."
-      exit 1
-    fi
     log "[WARN] replacing IPv6 default route via ${DEF_GW6} on ${VIF}"
     ip -6 route replace default via "${DEF_GW6}" dev "${VIF}"
   else
@@ -833,7 +837,7 @@ DEFAULT_CISCO_N9KV_KIND_NAME = "cisco_n9kv"
 DEFAULT_CISCO_N9KV_KIND_IMAGE = "vrnetlab/cisco_n9kv:10.5.4.M.lite"
 DEFAULT_CISCO_N9KV_STARTUP_CONFIG_TEMPLATE = "{raw_dir}/labconfig/__clabNodeName___run.txt"
 DEFAULT_CISCO_N9KV_KIND_ENV = {
-    "QEMU_MEMORY": 6144,
-    "QEMU_SMP": 4,
+    "QEMU_MEMORY": 4608,
+    "QEMU_SMP": 2,
     "CLAB_MGMT_PASSTHROUGH": "true",
 }

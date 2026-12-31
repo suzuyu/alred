@@ -77,7 +77,7 @@ def validated(server,request,transport,*,ssh_profiles=None,ssh_project_id=None):
     return config
 
 
-def local(archive,server,request,*,revalidate,check=lambda:None,policy=DEFAULT,prepare_execution=False,runtime_name_bound=None,reconcile_completed=False,inspect_runtime=False,inspect_start=False):
+def local(archive,server,request,*,revalidate,check=lambda:None,policy=DEFAULT,prepare_execution=False,runtime_name_bound=None,reconcile_completed=False,inspect_runtime=False,inspect_start=False,control=None):
     """Caller revalidates server registration and source IAM without taking this lease.
 
     request is fixed by the adapter. actor credentials never enter it. The root
@@ -138,10 +138,13 @@ def local(archive,server,request,*,revalidate,check=lambda:None,policy=DEFAULT,p
                                     invalid('実行コピーの hash が変更されています。')
                     from .lab_transfer_receipt import completed
                     completed(prior,requested,target,execution_directory,prepare_execution,local=True)
+                    if control and control.action:
+                        from .lab_lifecycle import verified_operation
+                        return verified_operation(control,server,request,value,Path(execution_directory),verify=verify,revalidate=revalidate,check=check)
                     if inspect_start:
                         from .lab_start_inspection import inspect_start as preflight
                         return preflight(server,request,value,execution_directory,verify=verify,revalidate=revalidate,check=check)
-                    return observe(server,request,value,execution_directory,verify=verify,revalidate=revalidate,check=check)
+                    return observe(server,request,value,execution_directory,verify=verify,revalidate=revalidate,check=check,control=control)
                 if prepare_execution:
                     _verify(Path(execution_directory),value['manifest'],check)
                 from .lab_transfer_receipt import completed

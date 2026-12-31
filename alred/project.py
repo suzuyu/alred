@@ -48,6 +48,11 @@ def fail(message, code="PROJECT_INPUT_INVALID"):
     raise ProjectError(code, message)
 
 
+def require_operational(meta):
+    if meta.get("purpose") == "reference":
+        fail("参照専用 Project では機器操作と台帳公開はできません。ラボ用 Project を選択してください。", "PROJECT_REFERENCE_ONLY")
+
+
 def digest(data):
     return hashlib.sha256(data.encode() if isinstance(data, str) else data).hexdigest()
 
@@ -617,7 +622,7 @@ class Project:
             Path(name).unlink(missing_ok=True)
 
     @contextmanager
-    def locked(self, initialize=False, readonly=False):
+    def locked(self, initialize=False, readonly=False, *, archive_recovery=False):
         if readonly and not initialize:
             from .project_readback import connection, readonly as borrowed_read
             owned = connection(self)
@@ -656,6 +661,15 @@ class Project:
             db = sqlite3.connect(dbpath)
             db.row_factory = sqlite3.Row
             try:
+                if not archive_recovery and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'"
+                ).fetchone() and db.execute(
+                    "SELECT 1 FROM metadata WHERE key='lab.archive.pending'"
+                ).fetchone():
+                    fail(
+                        "台帳の整理が中断されました。ラボ一覧で「中断した台帳整理を再開」を選んでください。",
+                        "PROJECT_CONFLICT",
+                    )
                 yield db
             finally:
                 db.close()
@@ -674,7 +688,12 @@ class Project:
                     0
                 ]
             )
-            if value["schema_version"] != 1:
+            if not isinstance(value, dict) or type(value.get("schema_version")) is not int:
+                fail("Project metadata が不完全です。", "PROJECT_INTEGRITY")
+            if value["schema_version"] == 2:
+                if value.get("purpose") != "reference" or "backend" in value:
+                    fail("未対応の Project 用途です。", "PROJECT_SCHEMA")
+            elif value["schema_version"] != 1 or "purpose" in value:
                 fail("未対応の Project schema です。", "PROJECT_SCHEMA")
             if load_text(self.path("project.yaml").read_text()) != value:
                 fail("project.yaml と Project DB が一致しません。", "PROJECT_INTEGRITY")
@@ -682,8 +701,10 @@ class Project:
         except (TypeError, KeyError, json.JSONDecodeError, FileNotFoundError):
             fail("Project metadata が不完全です。", "PROJECT_INTEGRITY")
 
-    def init(self, name, environment, ident=None, actor="cli", *, backend=None):
+    def init(self, name, environment, ident=None, actor="cli", *, backend=None, reference_only=False):
         name, environment = title(name), title(environment)
+        if type(reference_only) is not bool or (reference_only and backend is not None):
+            fail("参照専用 Project に実行基盤は指定できません。", "PROJECT_BACKEND")
         if backend not in {None, "containerlab"}:
             fail("未対応の Project backend です。", "PROJECT_BACKEND")
         if backend == "containerlab" and environment.lower() != "lab":
@@ -708,6 +729,7 @@ class Project:
                     (ident and meta["id"] != ident)
                     or meta["name"] != name
                     or meta["environment"] != environment
+                    or reference_only != (meta.get("purpose") == "reference")
                     or (backend is not None and meta.get("backend") != backend)
                 ):
                     fail(
@@ -722,6 +744,8 @@ class Project:
                     "environment": environment,
                     "collections_id": secrets.token_hex(16),
                 }
+                if reference_only:
+                    meta.update(schema_version=2, purpose="reference")
                 if backend is not None:
                     meta["backend"] = backend
                 db.execute("INSERT INTO metadata VALUES('project',?)", (encoded(meta),))
@@ -731,6 +755,11 @@ class Project:
                 fail("既存 project.yaml を上書きできません。", "PROJECT_INTEGRITY")
             if not metadata.exists():
                 self.write("project.yaml", yml(meta))
+            self.meta(db)
+            if reference_only:
+                db.execute("INSERT INTO audit VALUES(?,?,?,NULL)", (time.time(), actor, "initialize"))
+                db.commit()
+                return {"project": meta, "current": None, "pending": None}
             for folder in (
                 "inventory",
                 "inventories",
@@ -1030,6 +1059,25 @@ class Project:
         with self.locked(readonly=True) as db:
             return self._inspect(db)
 
+    def verify_inventory_files(self, current, expected):
+        canonical = self.path(f"inventories/{current['id']}/hosts.yaml")
+        if not canonical.is_file() or not self.matches(
+            canonical, expected["inventory/hosts.yaml"]
+        ):
+            fail("公開済み不変台帳が破損しています。", "PROJECT_INTEGRITY")
+        if "device_registry" in current:
+            frozen_devices = self.path(f"inventories/{current['id']}/devices.json")
+            if not frozen_devices.is_file() or not self.matches(frozen_devices, encoded(current["device_registry"])):
+                fail("公開済み機器 ID 対応表が破損しています。", "PROJECT_INTEGRITY")
+        if "inventory/dci.json" in expected:
+            frozen_dci = self.path(f"inventories/{current['id']}/dci.json")
+            if not self.matches(frozen_dci, expected["inventory/dci.json"]):
+                fail("公開済み DCI 参加関係が破損しています。", "PROJECT_INTEGRITY")
+        if current.get('lab'):
+            frozen_binding = self.path(f"inventories/{current['id']}/lab-binding.json")
+            if not self.matches(frozen_binding, expected[f"labs/{current['lab']['lab_id']}/publication.json"]):
+                fail('公開済み Lab binding が破損しています。', 'PROJECT_INTEGRITY')
+
     def _inspect(self, db):
         meta = self.meta(db)
         state = dict(db.execute("SELECT * FROM state WHERE id=1").fetchone())
@@ -1038,23 +1086,7 @@ class Project:
         if current and not state["pending"]:
             prior = self._plan(db, current["base"]) if current["base"] else None
             expected = self.outputs(current, meta, prior)
-            canonical = self.path(f"inventories/{current['id']}/hosts.yaml")
-            if not canonical.is_file() or not self.matches(
-                canonical, expected["inventory/hosts.yaml"]
-            ):
-                fail("公開済み不変台帳が破損しています。", "PROJECT_INTEGRITY")
-            if "device_registry" in current:
-                frozen_devices = self.path(f"inventories/{current['id']}/devices.json")
-                if not frozen_devices.is_file() or not self.matches(frozen_devices, encoded(current["device_registry"])):
-                    fail("公開済み機器 ID 対応表が破損しています。", "PROJECT_INTEGRITY")
-            if "inventory/dci.json" in expected:
-                frozen_dci = self.path(f"inventories/{current['id']}/dci.json")
-                if not self.matches(frozen_dci, expected["inventory/dci.json"]):
-                    fail("公開済み DCI 参加関係が破損しています。", "PROJECT_INTEGRITY")
-            if current.get('lab'):
-                frozen_binding = self.path(f"inventories/{current['id']}/lab-binding.json")
-                if not self.matches(frozen_binding, expected[f"labs/{current['lab']['lab_id']}/publication.json"]):
-                    fail('公開済み Lab binding が破損しています。', 'PROJECT_INTEGRITY')
+            self.verify_inventory_files(current, expected)
             for rel, content in expected.items():
                 target = self.path(rel)
                 if not self.matches(target, content):
@@ -1069,13 +1101,19 @@ class Project:
             "dci_domains": current.get("dci_domains", []) if current and not state["pending"] else [],
             "warnings": current["warnings"] if current else [],
             "plan": current,
+            **({"lab_policy": self._lab_policy(db)} if meta.get("backend")=="containerlab" else {}),
             "lab": current.get('lab') if current and not state['pending'] else None,
         }
 
-    def plan_lab(self, lab_id, generation_id, *, server_id, route_id, actor='cli', expected_base=...):
+    @staticmethod
+    def _lab_policy(db):
+        from .lab_policy import current
+        return current(db)
+
+    def plan_lab(self, lab_id, generation_id, *, server_id, route_id, actor='cli', expected_base=..., composition_receipt=None):
         if server_id != 'local' or route_id != 'direct':
             fail('Lab 台帳公開の初期 adapter は local／direct に対応しています。外部実行先の binding は後続実装です。', 'PROJECT_LAB_BINDING_UNSUPPORTED')
-        return self.plan(None, 'hosts-yaml', 'replace', actor=actor, lab_generation=(lab_id, generation_id), lab_expected_base=expected_base)
+        return self.plan(None, 'hosts-yaml', 'replace', actor=actor, lab_generation=(lab_id, generation_id), lab_expected_base=expected_base, composition_receipt=composition_receipt)
 
     def plan(
         self,
@@ -1089,6 +1127,7 @@ class Project:
         confirmation=None,
         lab_generation=None,
         lab_expected_base=...,
+        composition_receipt=None,
         host_edit=None,
     ):
         lab_preview = None
@@ -1105,6 +1144,7 @@ class Project:
             fail("取込方式 merge／replace を明示してください。")
         with self.locked() as db:
             meta = self.meta(db)
+            require_operational(meta)
             if meta.get("backend") == "containerlab" and lab_preview is None:
                 fail("Containerlab Project は専用の Evidence 生成・公開が必要です。通常台帳の公開はできません。", "PROJECT_LAB_GENERATION_REQUIRED")
             if lab_preview is not None:
@@ -1124,6 +1164,8 @@ class Project:
             if lab_preview is not None and previous and previous.get('lab', {}).get('lab_id') != lab_preview['lab_id']:
                 fail('初回実装では Project 内の公開 Lab ID を変更できません。', 'PROJECT_LAB_GENERATION')
             old = previous["hosts"] if previous else {}
+            if lab_preview is not None and old.keys() - lab_preview["hosts"].keys():
+                fail("公開済みの機器を除外できません。縮小は別ラボへの複製を使用してください。", "PROJECT_CONFLICT")
             prior_registry = previous.get("device_registry") if previous else None
             if host_edit is not None:
                 if (hosts_text is not None or fmt != "hosts-yaml" or mode != "replace"
@@ -1273,10 +1315,27 @@ class Project:
             }
             from .device_identity import plan_identities
             if lab_preview is not None:
+                from .lab_policy import allow_update
+                doc['lab_policy_revision'] = allow_update(db)
+                if composition_receipt is not None:
+                    action, policy_revision, draft = composition_receipt
+                    allow_update(db, policy_revision)
+                    if draft:
+                        from .lab_composition import check_draft
+                        check_draft(db, meta["id"], lab_preview["lab_id"], draft)
+                        doc["composition_draft"] = draft
+                    db.execute("INSERT INTO audit VALUES(?,?,?,?)", (time.time(), actor, action, ident))
                 doc['lab'] = {name: lab_preview[name] for name in ('lab_id', 'generation_id', 'source_sha256', 'generation_sha256')}
+                if lab_preview.get("lab_assignments"):
+                    from .lab_composition_allocations import commit
+                    commit(self,db,doc,lab_preview["lab_assignments"])
                 doc['lab'].update(server_id='local', route_id='direct', runtime_state='NOT_STARTED', instance_id=None)
-                doc['warnings'].append('Lab 台帳の公開だけでは起動・転送・機器収集を実行しません。runtime binding の接続は未実装です。')
-            doc["device_registry"] = plan_identities(rows, meta["environment"], prior_registry)
+                doc['warnings'].extend(lab_preview.get('scope_warnings', []))
+                doc['warnings'].append('台帳公開後も転送・起動・稼働先の照合と公開は別操作です。')
+            doc["device_registry"] = plan_identities(
+                rows, meta["environment"], prior_registry,
+                clone_project=meta["id"] if lab_preview and lab_preview.get("clone_origin") else None,
+            )
             if host_edit is not None:
                 before = prior_rows[host_edit["original"]]
                 after = next(r for r in rows if r["hostname"] == host_edit["hostname"])
@@ -1378,6 +1437,7 @@ class Project:
     def publish(self, ident, actor="cli"):
         with self.locked() as db:
             meta = self.meta(db)
+            require_operational(meta)
             state = db.execute("SELECT * FROM state WHERE id=1").fetchone()
             plan = self._plan(db, ident)
             if meta.get('backend') == 'containerlab':
@@ -1417,6 +1477,22 @@ class Project:
                     "基準 revision が変わりました。再 plan してください。",
                     "PROJECT_CONFLICT",
                 )
+            if plan.get("lab"):
+                from .lab_policy import allow_update
+                allow_update(db, plan.get("lab_policy_revision",0))
+                from .lab_composition_allocations import verify
+                verify(self,db,plan)
+                if plan.get("composition_draft"):
+                    from .lab_composition import check_draft
+                    check_draft(db,meta["id"],plan["lab"]["lab_id"],plan["composition_draft"])
+                # Binding publication takes this same exclusive lock. Check here,
+                # before any writes, even for a previously reviewed candidate.
+                from .lab_runtime_bindings import active
+                if active(self):
+                    fail(
+                        "稼働先が登録されています。候補を保持し、別 Project への複製を選択してください。",
+                        "PROJECT_CONFLICT",
+                    )
             previous = self._plan(db, plan["base"]) if plan["base"] else None
             prior_prior = (
                 self._plan(db, previous["base"])

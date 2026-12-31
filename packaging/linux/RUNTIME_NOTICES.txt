@@ -3,9 +3,13 @@ Additional notices for the standard Linux distribution of alred
 CPython: https://www.python.org/ftp/python/3.11.18/Python-3.11.18.tgz
 OpenSSL (shared by CPython and the locally built cryptography 51.0.1):
 https://github.com/openssl/openssl/releases/tag/openssl-3.5.10
-Modified by Alred with the following OpenSSL security fixes (+alred.20261222):
+Modified by Alred with the following OpenSSL security fixes (+alred.20261229):
 CVE-2026-120664 https://github.com/openssl/openssl/commit/7b8b76968ed09e0d9b9e4a920f269c4b639953f9
 CVE-2026-95690 https://github.com/openssl/openssl/commit/efa1372d949a1ceb61063aa4cd9fb89caeca1257
+CVE-2026-136763 https://github.com/openssl/openssl/commit/03ac1828829ae7f5cc5a382cf91856ec474dd3b0
+CVE-2026-133887 https://github.com/openssl/openssl/commit/1de0360563458bbcef1f0411bef00824f04601e1
+CVE-2026-72896 https://github.com/openssl/openssl/commit/9174ab1d126ac2b10b38c9ca825fa7330f4250f1
+CVE-2026-107495 https://github.com/openssl/openssl/commit/f89bf3e87a0927178b054f1de40df9b84c83b2f2
 The second patch omits the CHANGES.md entry. See Dockerfile.glibc217 for checksums.
 PyInstaller bootloader: https://pypi.org/project/PyInstaller/6.21.0/
 PyInstaller runtime hooks: https://pypi.org/project/pyinstaller-hooks-contrib/2026.6/
@@ -17,11 +21,11 @@ Identical texts are reproduced once under their respective component headings.
 Upstream offers of alternative licenses are retained as supplied.
 Reviewed build inputs
 
-Component: cryptography:openssl 3.5.10+alred.20261222
-Component: native:libcrypto.so.3 3.5.10+alred.20261222
+Component: cryptography:openssl 3.5.10+alred.20261229
+Component: native:libcrypto.so.3 3.5.10+alred.20261229
 Component: native:libsqlite3.so 3.54.1
-Component: native:libssl.so.3 3.5.10+alred.20261222
-Component: native:ossl-modules/legacy.so 3.5.10+alred.20261222
+Component: native:libssl.so.3 3.5.10+alred.20261229
+Component: native:ossl-modules/legacy.so 3.5.10+alred.20261229
 Component: python:annotated-doc 0.0.5
 Component: python:annotated-types 0.8.0
 Component: python:anyio 4.15.1

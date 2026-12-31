@@ -75,7 +75,7 @@ def executable(value):
     return command
 
 
-def verify_installation(root, version):
+def verify_installation(root, version, *, initial_schema=10):
     state = root / ".alred/webui"
     marker = json.loads((state / "initialized.json").read_text())
     assert marker["schema_version"] == version
@@ -93,10 +93,24 @@ def verify_installation(root, version):
 
     check_database(state / "accounts.sqlite3", version)
     backups = sorted((state / "schema-backups").glob("schema-*.sqlite3"))
-    for schema, path in zip(range(10, version), backups, strict=True):
+    for schema, path in zip(range(initial_schema, version), backups, strict=True):
         assert path.name.startswith(f"schema-{schema}-")
         check_database(path, schema)
     return marker["database_id"], backups
+
+
+def identity_and_audit(root):
+    """Capture only the synthetic identities, grants and immutable audit prefix."""
+    path = root / ".alred/webui/accounts.sqlite3"
+    db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
+    try:
+        return (
+            db.execute("SELECT id, username, system_admin, enabled FROM users ORDER BY id").fetchall(),
+            db.execute("SELECT * FROM grants ORDER BY user_id, scope_id").fetchall(),
+            db.execute("SELECT id, at, actor, action, outcome FROM audit ORDER BY id").fetchall(),
+        )
+    finally:
+        db.close()
 
 
 def main():
@@ -111,15 +125,17 @@ def main():
     )
     parser.add_argument(
         "--upgrade-from",
-        help="Initialize with an isolated 0.3.0a1 executable and test upgrade and restart",
+        help="Initialize with an isolated 0.3.0a1 or 0.4.0a1 executable and test upgrade and restart",
     )
     args = parser.parse_args()
     command = executable(args.command)
     previous = executable(args.upgrade_from) if args.upgrade_from else None
     if previous:
         version = subprocess.check_output([*previous, "--version"], text=True)
-        if not version.strip() or version.split()[-1] != "0.3.0a1":
-            parser.error("--upgrade-from requires 0.3.0a1")
+        if not version.strip() or version.split()[-1] not in {"0.3.0a1", "0.4.0a1"}:
+            parser.error("--upgrade-from requires 0.3.0a1 or 0.4.0a1")
+        old_version = version.split()[-1]
+        initial_schema = 13 if old_version == "0.4.0a1" else 10
     with tempfile.TemporaryDirectory(prefix="alred-webui-smoke-") as folder:
         root = Path(folder)
         project_dir = root / "project"
@@ -147,18 +163,23 @@ def main():
         if previous:
             project = json.loads(initialized.stdout)["project"]
             serve(previous, root, password, secret, False, project)
-            db_id, _ = verify_installation(root, 10)
+            db_id, _ = verify_installation(root, initial_schema, initial_schema=initial_schema)
+            users, grants, audit = identity_and_audit(root)
+            assert users and audit
             serve(command, root, password, None, args.ai_policy, project)
-            upgraded = verify_installation(root, 13)
+            upgraded = verify_installation(root, 13, initial_schema=initial_schema)
             assert upgraded[0] == db_id
             serve(command, root, password, None, args.ai_policy, project)
-            assert verify_installation(root, 13) == upgraded
+            assert verify_installation(root, 13, initial_schema=initial_schema) == upgraded
+            current_users, current_grants, current_audit = identity_and_audit(root)
+            assert current_users == users and current_grants == grants
+            assert current_audit[:len(audit)] == audit
             inspected = subprocess.check_output(
                 [*command, "project", "inspect", "--project-dir", str(project_dir)], cwd=folder
             )
             assert json.loads(inspected)["project"] == project
             print(
-                "0.3.0a1 upgrade, Project, DB identity, schema backups and restart: PASS"
+                f"{old_version} upgrade, Project, DB identity, schema backups, users, grants, audit and restart: PASS"
             )
         else:
             serve(command, project_dir, password, secret, args.ai_policy)
@@ -192,7 +213,7 @@ def serve(command, root, password, secret, ai_policy, project=None):
             end = start + 180
             while time.monotonic() < end:
                 if proc.poll() is not None:
-                    raise RuntimeError((root / "output.log").read_text())
+                    raise RuntimeError((root / "output.log").read_text()[-1200:].replace(password, "[redacted]"))
                 try:
                     context = ssl.create_default_context(
                         cafile=str(root / ".alred/webui/tls/server.crt")
@@ -272,7 +293,7 @@ def serve(command, root, password, secret, ai_policy, project=None):
                 with opener.open(url + "/api/v1/help/reader", timeout=30) as response:
                     chapters = json.load(response)["chapters"]
                 assert any(
-                    chapter["heading"] == "0.3.0a1 から 0.4.0a1 への更新"
+                    chapter["heading"] == "0.4.0a1 から 0.5.0a1 への更新"
                     and chapter["blocks"]
                     for chapter in chapters
                 )

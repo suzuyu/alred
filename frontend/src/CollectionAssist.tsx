@@ -18,6 +18,7 @@ type Target =
   | { fabric: string; host?: string; all?: never }
   | { all: "project" | "scope"; fabric?: never; host?: never };
 export type CollectionDraft = Target & {
+  labBinding?: string;
   project: string;
   scope: string;
   revision: string;

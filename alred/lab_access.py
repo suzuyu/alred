@@ -1,7 +1,7 @@
 """Keep an offline Lab Project from being mistaken for a running instance."""
 from pathlib import Path
 import hashlib
-from .project import Project, fail
+from .project import Project, require_operational
 
 
 def _route(route, record, binding, project_id, *, probe):
@@ -35,6 +35,7 @@ def require_project_device_access(project, *, hosts=None, ssh_port=22, route=Non
                                   route_record=None, expected_id=None, probe=True):
     with project.locked(readonly=True) as db:
         metadata = project.meta(db)
+    require_operational(metadata)
     if metadata.get('backend') != 'containerlab': return None
     from .lab_runtime_bindings import checked, verify, invalid
     if not isinstance(hosts,(list,tuple)) or not hosts:
@@ -52,6 +53,7 @@ def require_project_device_access(project, *, hosts=None, ssh_port=22, route=Non
     for host in hosts:
         options=host.get('_ssh_options') or {}
         if (host.get('hostname') in names or host.get('device_type')!='nxos'
+                or host.get('hostname') not in record['device_endpoints']
                 or record['device_endpoints'].get(host.get('hostname'))!=host.get('ip')
                 or options.get('port',22)!=22 or options.get('sock') is not None or options.get('ssh_config_file')):
             invalid('対象 hostname・NX-OS platform・管理 IP・SSH 接続方式が公開した稼働先と一致しません。')
@@ -73,7 +75,9 @@ def require_project_device_access(project, *, hosts=None, ssh_port=22, route=Non
 def reservation_context(project, hosts):
     """A reservation fixes resources; it does not choose or authenticate a route."""
     with project.locked(readonly=True) as db:
-        if project.meta(db).get('backend') != 'containerlab': return None
+        meta = project.meta(db)
+        require_operational(meta)
+        if meta.get('backend') != 'containerlab': return None
     from .lab_runtime_bindings import checked
     binding, _ = checked(project)
     record = binding['record']
@@ -91,8 +95,8 @@ def runtime_config(context, hosts):
 
 def require_working_directory_access(cwd=None, **options):
     """CLI standalone usage stays unchanged; recognize explicit Project workspaces."""
-    location = Path.cwd() if cwd is None else Path(cwd).absolute()
+    location = Path.cwd() if cwd is None else Path(cwd).resolve()
     for root in (location, *location.parents):
-        if (root / 'project.yaml').exists() and (root / '.alred/project.sqlite3').exists():
+        if (root / '.alred/project.sqlite3').exists():
             return require_project_device_access(Project(root),**options)
     return None

@@ -1,5 +1,4 @@
 """Offline classification of generated Lab hosts, before publication/binding."""
-from copy import deepcopy
 import hashlib
 import json
 from .lab_project_diff import read_generation
@@ -16,8 +15,13 @@ def preview(project, lab_id, generation_id):
     imported = root / 'inputs/evidence' / source['package_id']
     texts = {axis: (imported / 'policy' / f'{axis}.resolved.yaml').read_text() for axis in ('roles', 'sites')}
     texts['fabrics'] = fabric.read_text()
-    definitions = normalize_definitions(texts, None)
-    hosts = deepcopy(generation['hosts'])
+    from .lab_composition_render import management
+    if "composition.json" in source["files"]:
+        from .lab_composition_platforms import verify_network
+        from .project import load_text
+        verify_network(root,generation,load_text((root/"generated/topology.clab.yaml").read_text())["topology"])
+    hosts, composition_definitions = management(root, generation)
+    definitions = composition_definitions or normalize_definitions(texts, None)
     for attrs in hosts.values():
         attrs.setdefault('metadata', {})['environment'] = 'lab'
     parse_inventory(yml({'all': {'hosts': hosts}}), 'hosts-yaml')
@@ -37,6 +41,17 @@ def preview(project, lab_id, generation_id):
         generation_sha256=hashlib.sha256(encoded(generation['state']).encode()).hexdigest(),
         hosts=hosts, rows=rows, fabrics=fabrics, definitions=definitions,
         published=False, runtime_ready=False)
+    if 'lab-design.json' in source['files']:
+        from .parsing import read_links_csv
+        edges = read_links_csv(str(imported / 'canonical/links_confirmed.csv'))
+        crossing = sum((r['src_node'] in hosts) != (r['dst_node'] in hosts) for r in edges)
+        if crossing:
+            result['scope_warnings'] = [f'生成範囲をまたぐ {crossing} 結線を除外しました。対向機器に依存する設定を確認してください。']
+    if "composition.json" in source["files"]:
+        settings=json.loads((root/"generated/composition-result.json").read_text())
+        if settings.get("assignments"):result["lab_assignments"]=settings["assignments"]
+    if 'clone_origin' in source:
+        result['clone_origin'] = source['clone_origin']
     result['sha256'] = hashlib.sha256(encoded(result).encode()).hexdigest()
     return result
 

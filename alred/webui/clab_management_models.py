@@ -13,13 +13,26 @@ class ProjectChoiceReply(Reply):
     name: str
 
 
+class ServerProjectChoiceReply(ProjectChoiceReply):
+    ssh_identity: str
+
+
+class CpuPolicyReply(Reply):
+    ratio: str
+    revision: int
+
+
 class ClabServerReply(Reply):
+    cpu_policy: CpuPolicyReply | None = None
     id: str
     revision: int = Field(ge=1)
     name: str
     transport: Literal['local', 'ssh']
     ssh_profile: str | None
     runtime_root: str
+    allow_create_root: bool = False
+    kind_profiles: list[dict[str, JsonValue]] = Field(default_factory=list)
+    operator_setup: dict[str, JsonValue] | None = None
     docker_endpoint: str
     allowed_projects: list[str]
     enabled: bool
@@ -38,8 +51,14 @@ class DockerImageReply(Reply):
 
 
 class ClabProbeResultReply(Reply):
+    docker_path: str | None = None
+    management_networks: dict[str, JsonValue] | None = None
     schema_version: Literal[1]
+    capacity: dict[Literal[
+        "cpu", "available_cpu", "memory_mib", "available_mib", "workspace_free_bytes", "docker_free_bytes"
+    ], int | None] | None = None
     probe_version: Literal[1] | None = None
+    preparation: Literal["docker", "containerlab", "daemon", "account", "workspace", "resources", "ready"] | None = None
     server_id: str
     revision: int = Field(ge=1)
     state: Literal['CONFIRMED', 'INCOMPLETE']
@@ -72,7 +91,31 @@ class ClabProbeReply(Reply):
     result: ClabProbeResultReply | None
 
 
+class ManagedLabReply(Reply):
+    project_id: str | None = None
+    scope: str | None = None
+    lab: str
+    instance: str
+    phase: str
+    revision: int
+    observation: dict[str, JsonValue] | None = None
+
+
+class SmokePassReply(Reply):
+    project: str
+    at: str
+
+
+class TrialPassReply(SmokePassReply):
+    pattern: str
+    stale: bool
+
+
 class ClabServerViewReply(Reply):
+    trial_passes: list[TrialPassReply] = Field(default_factory=list)
+    smoke_pass: SmokePassReply | None = None
+    labs: list[ManagedLabReply] = Field(default_factory=list)
+    usage_error: str | None = None
     server: ClabServerReply
     latest: ClabProbeReply | None
     last_success: ClabProbeReply | None
@@ -82,7 +125,7 @@ class ClabServerViewReply(Reply):
 
 class ClabServersReply(Reply):
     items: list[ClabServerViewReply]
-    projects: list[ProjectChoiceReply]
+    projects: list[ServerProjectChoiceReply]
     store_path: str
     probe_available: Literal[True]
     probe_transports: list[Literal['local', 'ssh']]
@@ -102,6 +145,7 @@ class ImageInspectionReply(Reply):
     tag: str
     reference: str
     image_config_digest: str
+    manifest_digest: str | None = None
     platform: str
     layers: int = Field(ge=0)
 
@@ -117,6 +161,7 @@ class ImageArtifactReply(Reply):
 
 
 class ClabImagesReply(Reply):
+    preferences: dict[str, JsonValue]
     items: list[ImageArtifactReply]
     root: str
     store_path: str

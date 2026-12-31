@@ -1,5 +1,5 @@
 export const resultKinds = new Set([
-  "clab-server-probe",
+  "clab-server-setup", "clab-server-probe",
   "lab-project-plan",
   "lab-endpoint-generation",
   "route-diff",
@@ -49,12 +49,26 @@ export function restoredDataLabel(job: any): string | undefined {
   )[job.restored_data_state];
 }
 
+export const trialTitles: Record<string, string> = {
+  linux: "基本試験",
+  image: "Image 転送試験",
+  boot: "N9Kv 起動試験",
+  link: "N9Kv 接続試験",
+  l2: "L2 通信試験",
+};
 export function jobTitle(job: any): string {
+  if (job.kind === "clab-server-setup" && (job.trial_pattern || job.result?.setup_stage === "smoke")) {
+    const pattern = job.trial_pattern || job.result?.pattern || "linux";
+    const verdict = job.trial_passed ?? job.result?.passed;
+    return (trialTitles[pattern] || "Containerlab 動作試験") +
+      (verdict === true ? "（合格）" : verdict === false ? "（合格未確認）" : "");
+  }
   if (job.kind === "health-snapshot")
     return `${job.input_source === "device" ? "機器収集・正常性確認" : "外部ログ正常性確認"}（${job.purpose || "inspection"}）`;
   return (
     (
       {
+        "clab-server-setup": "実行サーバーの初回診断・設定",
         "clab-server-probe": "Containerlab 実行サーバーの環境確認",
         "lab-project-plan": "Lab Project の生成計画",
         "lab-endpoint-generation": "Lab サーバー・クラスタの世代生成",

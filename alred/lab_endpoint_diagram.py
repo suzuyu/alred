@@ -37,15 +37,45 @@ def diagram(project, lab_id, generation_id, *, hosts=None, neighbors=False):
     if len(nodes) > 500 or len(links) > 1000:
         result['message'] = '詳細図の目安 500 nodes／1,000 links を超えています。描画ホストを絞り込むか、ポート一覧・CSV から操作してください。'
         return result
-    roles = load_text((root / 'inputs/evidence' / fixed['source']['package_id'] / 'policy/roles.resolved.yaml').read_text())
-    roles = dict(roles or {})
-    roles.setdefault('server', dict(priority=100))
-    inventory = {host: dict(device_type='nxos' if host in fixed['hosts'] else 'linux') for host in nodes}
+    policy = root / 'inputs/evidence' / fixed['source']['package_id'] / 'policy'
     addresses = {host: attrs['ansible_host'] for host, attrs in fixed['hosts'].items()}
-    role_map = {host: detect_node_role(host, roles) if host in fixed['hosts'] else 'server' for host in nodes}
-    layout = build_topology_layout(links, roles, inventory, addresses,
-        detect_node_role, get_role_priority, is_network_device_type, 'TD', True, False,
-        'Lab 生成構成（稼働未確認）', extra_node_names=sorted(nodes), node_role_map=role_map)
-    result['model'] = interactive_view(layout)
+    _, result['model'] = lab_layout(policy, nodes, links, addresses)
     read_generation(project, lab_id, generation_id)
     return result
+
+
+def lab_layout(policy, nodes, links, addresses=None):
+    from .topology import detect_node_site
+    from .parsing import normalize_hostname
+    import yaml
+    def definition(axis):
+        return yaml.safe_load((policy / (axis + '.resolved.yaml')).read_text()) or {}
+    from .lab_groups import lab_role_rules, read_groups
+    roles = lab_role_rules(definition('roles'))
+    sites = definition('sites').get('site_detection') or {}
+    mappings = definition('mappings') if (policy / 'mappings.resolved.yaml').is_file() else {}
+    groups = read_groups(policy.parent)
+    for entry in groups.values():
+        if entry['role']:
+            roles.setdefault(entry['role'], {})['priority'] = entry['role_priority']
+        if entry['site']:
+            sites.setdefault(entry['site'], {})['priority'] = entry['site_priority']
+    roles.setdefault('server', dict(priority=100))
+    inventory = {}
+    for host in sorted(nodes):
+        network = addresses is None or host in addresses
+        entry = groups.get(host, {}) if network else {}
+        eos = isinstance(nodes, dict) and isinstance(nodes[host], dict) and nodes[host].get('kind') == 'arista_ceos'
+        inventory[host] = dict(hostname=host, fabric_ids=entry.get('fabric_ids', []), device_type=('eos' if eos else 'nxos') if network else 'linux',
+            site=entry.get("site") or detect_node_site(normalize_hostname(host, mappings), sites),
+            role=entry.get("role") or detect_node_role(host, roles) if network else 'server')
+    rows = [{k: row[k] for k in ('hostname', 'role', 'site', 'fabric_ids')} for row in inventory.values()]
+    if len(nodes) > 500 or len(links) > 1000:
+        return rows, None
+    site_map = {r['hostname']:r['site'] for r in rows if r['site']}
+    layout = build_topology_layout(links, roles, inventory, addresses or {},
+        detect_node_role, get_role_priority, is_network_device_type, 'TD', True, False,
+        '取込済み資料' if addresses is None else 'Lab 生成構成（稼働未確認）',
+        extra_node_names=sorted(nodes), node_role_map={r['hostname']:r['role'] for r in rows},
+        sites=sites, group_by_site=bool(site_map), node_site_map=site_map)
+    return rows, interactive_view(layout)
