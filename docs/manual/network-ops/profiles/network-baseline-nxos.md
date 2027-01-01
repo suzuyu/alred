@@ -2,7 +2,7 @@
 
 
 Checklist に出力する check ID は、組み込み
-[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.12` では
+[network-baseline-nxos.yaml](../../../../alred/health/profiles/network-baseline-nxos.yaml) version `1.13` では
 次の 22 項目です。以下は現行の [evaluator](../../../../alred/health/evaluator.py) と組み込み profile を
 照合した利用者向けの要約です。第 3 節に判定上の制約をまとめます。
 
@@ -11,6 +11,12 @@ Checklist に出力する check ID は、組み込み
 [resolved profile](../03_PROFILE_GUIDE.md#7-resolved-profileの確認) と `health-result.json` の実効値を確認してください。
 収集・解析不足は原則 `UNKNOWN`、機能未設定などの対象外は `NOT_APPLICABLE` です。
 `severity: fail` はすべての異常を一律 `FAIL` にする指定ではなく、各 evaluator の条件が適用されます。
+
+1.13 では [IP アドレス管理](../RESOURCE_ALLOCATION.md)で参照する
+`show mac address-table`、`show ip arp vrf all`、`show ipv6 neighbor vrf all` を任意で収集します。
+近隣表は `nxos-overlay` と共有します。これらの観測で check ID は増えません。
+MAC 表は 8 MiB・10 万行を上限とし、超過や解析不能の場合、表の一部から接続先を推定しません。
+経路リークの転送確認で必要な近隣表に対しては、プロファイル上の任意指定にかかわらず原本照合が必要です。
 
 ## 1. 出力項目・目的・判定内容
 

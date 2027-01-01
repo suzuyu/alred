@@ -15629,6 +15629,12 @@ def cmd_health_check_snapshot(args: argparse.Namespace) -> int:
 
                 route_bundle = None
                 effective_profile = resolved_profiles["spec"]["resolved"]["effective"]
+                if hasattr(args, "_ipam_route_commands"):
+                    from .health.route_leak_sources import pin_adjacency_scope
+                    pin_adjacency_scope(
+                        snapshot, effective_profile.get("ipam_observations", []),
+                        args._ipam_route_commands, getattr(args, "extra_show_command", None),
+                    )
                 if route_diff_enabled(effective_profile):
                     config = route_config(effective_profile["spec"].get("route_diff", {}))
                     route_bundle = build_health_routes(manifest, config, phase=args.phase)
@@ -16418,6 +16424,7 @@ def _direct_health_collect(
             (json.dumps(args._before_forwarding_request, sort_keys=True, indent=2) + "\n").encode())
     from .lab_acceptance_policy import extend_collection
     extend_collection(collect_args, workspace, resolved_profiles, phase)
+    args._ipam_route_commands = collect_args._fixed_route_commands
     if collect_args._fixed_route_commands:
         atomic_write_bytes(workspace.operation_root, phase_root / "route-leak-forwarding-commands.json",
             (json.dumps(collect_args._fixed_route_commands, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode())

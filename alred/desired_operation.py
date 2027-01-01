@@ -161,6 +161,7 @@ def _build_plan(
         before,
         load_resolved_roles(roles) if roles.exists() else None,
         load_resolved_profiles(profiles) if profiles.exists() else None,
+        route_snapshot_path=before_path if has_leaks else None,
     )
     if incomplete:
         fail(

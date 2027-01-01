@@ -147,7 +147,7 @@ def _bandwidth_profile(requested):
     if (
         len(refs) == 1
         and refs[0]["type"] == "builtin"
-        and refs[0]["version"] in ("1.11", "1.12")
+        and refs[0]["version"] in ("1.11", "1.12", "1.13")
     ):
         return refs[0]
     return None

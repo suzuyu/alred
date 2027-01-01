@@ -177,6 +177,20 @@ def changes(before, after):
     }
 
 
+def protected_assignments(project, db):
+    """Read the same published, pending and base-matched Lab claims for IPAM and allocation."""
+    current, pending = db.execute(
+        "SELECT current,pending FROM state WHERE id=1"
+    ).fetchone()
+    plans = {current, pending} - {None}
+    for row in db.execute("SELECT value FROM metadata WHERE key LIKE 'lab.claims.%'"):
+        claim = json.loads(row[0])
+        if claim["base"] == current:
+            plans.add(claim["id"])
+    for ident in plans:
+        yield project._plan(db, ident).get("lab_assignments", {})
+
+
 def protect(project, db, settings):
     """Called inside an existing Project writer lock before expanding a managed pool."""
     if project.meta(db).get("backend") != "containerlab":
@@ -184,19 +198,11 @@ def protect(project, db, settings):
     from .resource_allocation import fail
     from .project import ProjectError
 
-    current, pending = db.execute(
-        "SELECT current,pending FROM state WHERE id=1"
-    ).fetchone()
     ranges = networks({"settings": settings})
-    plans = {current, pending} - {None}
-    for row in db.execute("SELECT value FROM metadata WHERE key LIKE 'lab.claims.%'"):
-        claim = json.loads(row[0])
-        if claim["base"] == current:
-            plans.add(claim["id"])
-    for ident in plans:
-        try:
-            conflict(project._plan(db, ident).get("lab_assignments", {}), ranges)
-        except ProjectError:
-            fail(
-                "Lab の固定割当または生成候補と重複しています。", "ALLOCATION_CONFLICT"
-            )
+    try:
+        for assignments in protected_assignments(project, db):
+            conflict(assignments, ranges)
+    except ProjectError:
+        fail(
+            "Lab の固定割当または生成候補と重複しています。", "ALLOCATION_CONFLICT"
+        )

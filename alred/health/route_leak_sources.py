@@ -23,6 +23,10 @@ def _read_source(source, snapshot_path, host, scope_for, *, collection_id=None, 
         or source.get("confidence") != "high"
     ):
         raise SnapshotBuildError("incomplete source provenance")
+    return _read_envelope(source, snapshot_path, host, scope_for, scope, "OK", collection_id, pinned_command_dir)
+
+
+def _read_envelope(source, snapshot_path, host, scope_for, scope, status, collection_id=None, pinned_command_dir=None):
     path = Path(source["file"])
     if not path.is_absolute():
         if ".." in path.parts:
@@ -55,7 +59,7 @@ def _read_source(source, snapshot_path, host, scope_for, *, collection_id=None, 
         or section.prompt + 1 != source.get("output_start_line")
         or section.end != source.get("end_line")
         or source.get("source") != "alred_collect"
-        or section.metadata.get("STATUS") != "OK"
+        or section.metadata.get("STATUS") != status
         or section.metadata.get("COLLECTED_AT") != source.get("collected_at")
     ):
         raise SnapshotBuildError("command envelope does not match pinned source")
@@ -90,6 +94,114 @@ def load_config(snapshot, snapshot_path, host):
     return body, dict(source, file=str(path))
 
 
+def _adjacency_identity(snapshot, host):
+    return dict(version=1, host=host, phase=snapshot["phase"],
+                collection_id=snapshot["collection_id"], profile_sha256=snapshot["profile_sha256"])
+
+
+IPAM_COMMANDS = {**adjacency_parser.COMMANDS, "mac_address_table": "show mac address-table"}
+
+
+def pin_adjacency_scope(snapshot, observations, fixed_commands, extra_commands=None):
+    """Pin the plan before evaluating any results. Legacy/imported data stays strict."""
+    if not observations:
+        return
+    # A role-qualified manual probe also takes precedence. In case of
+    # uncertainty retain strict checks on every host.
+    explicit = {normalize_command(c.split("] ", 1)[-1]) for c in extra_commands or []}
+    for host, data in snapshot["hosts"].items():
+        if data.get("platform") != "nxos":
+            continue
+        plan = {normalize_command(c) for c in fixed_commands.get(host, ())}
+        optional = {k for k in observations if IPAM_COMMANDS[k] not in explicit | plan}
+        required = {key for key, cmd in adjacency_parser.COMMANDS.items() if cmd in plan}
+        route = data["profiles"].setdefault("route-leak", {})
+        route["adjacency_scope"] = dict(
+            _adjacency_identity(snapshot, host),
+            required=sorted(required),
+            observation=sorted(optional),
+        )
+
+
+def _observation_ids(snapshot, host, data, route, failures):
+    if "adjacency_scope" not in route:
+        return frozenset()
+    scope = route["adjacency_scope"]
+    identity = _adjacency_identity(snapshot, host)
+    valid = isinstance(scope, dict) and all(scope.get(k) == v for k, v in identity.items())
+    for key in ("required", "observation"):
+        if not valid:
+            break
+        ids = scope.get(key)
+        commands = adjacency_parser.COMMANDS if key == "required" else IPAM_COMMANDS
+        valid = (isinstance(ids, list)
+                 and all(isinstance(i, str) and i in commands for i in ids)
+                 and ids == sorted(set(ids)))
+    if valid:
+        required = set(scope["required"])
+        if required.isdisjoint(scope["observation"]) and required <= data.get("sources", {}).keys():
+            return frozenset(scope["observation"])
+    failures.append(dict(plane="ADJACENCY", reason="固定した隣接情報の用途または必須原本が不正です。"))
+    return frozenset()
+
+
+def _verified_observation_failure(source, identifier, route, path, host):
+    """An optional collection error is still a pinned, auditable record."""
+    if source.get("parse_status") != "unknown":
+        return False
+    if identifier in route.get("adjacency", {}):
+        return False
+    literal = IPAM_COMMANDS[identifier]
+
+    def match(command):
+        return normalize_command(command) == literal
+
+    if not match(source.get("command", "")):
+        return False
+    if source.get("status") == "failed":
+        _read_envelope(source, path, host, match, True, "ERROR")
+        return True
+    output, _ = _read_source(source, path, host, match)
+    if identifier == "mac_address_table":
+        try:
+            parse_nxos_command(identifier, output)
+        except ParserError:
+            return True
+    else:
+        version = source.get("parser_version")
+        if version not in adjacency_parser.VERSIONS:
+            return False
+        try:
+            adjacency_parser.parse(output, "ipv4" if identifier == "arp_all_vrfs" else "ipv6",
+                                   version=version)
+        except adjacency_parser.AdjacencyParseError:
+            return True
+    return False
+
+
+def verified_ipam_exclusions(snapshot, host, resolved, path):
+    """Only an explicit, intact route plan may exempt its own IPAM probes."""
+    data = snapshot["hosts"][host]
+    route = data.get("profiles", {}).get("route-leak", {})
+    failures = []
+    optional = _observation_ids(snapshot, host, data, route, failures)
+    effective = resolved.get("effective", {})
+    if (failures or not optional or not path or snapshot.get("phase") != "before"
+            or snapshot.get("profile_sha256") != resolved.get("effective_sha256")
+            or not optional.issubset(effective.get("ipam_observations", []))):
+        return {}
+    sources = data["sources"]
+    result = {}
+    for key in optional:
+        source = sources.get(key, {})
+        try:
+            if _verified_observation_failure(source, key, route, path, host):
+                result[key] = "IPAM observation only; not used in the pinned forwarding plan."
+        except (SnapshotBuildError, OSError, KeyError, ValueError):
+            return {}
+    return result
+
+
 def load(snapshot, snapshot_path, host):
     documents, failures, evidence = [], [], []
     forwarding, forwarding_sources = [], []
@@ -110,6 +222,7 @@ def load(snapshot, snapshot_path, host):
         rib = None
     data = snapshot["hosts"].get(host, {})
     expected = data.get("profiles", {}).get("route-leak", {})
+    observations = _observation_ids(snapshot, host, data, expected, failures)
     for identifier, source in sorted(data.get("sources", {}).items()):
         is_fib = identifier in FIB_COMMANDS
         is_evpn = evpn_parser.supported(identifier)
@@ -154,6 +267,10 @@ def load(snapshot, snapshot_path, host):
         exempt = optional_unicast_absence(data, identifier)
         try:
             scope = scope_for(source.get("command", ""))
+            if identifier in observations and _verified_observation_failure(
+                source, identifier, expected, snapshot_path, host
+            ):
+                continue
             if (
                 not scope
                 or scope["identifier"] != identifier
@@ -227,6 +344,9 @@ def load(snapshot, snapshot_path, host):
                     reason=f"固定 {plane} の収集状態・原本・scope・解析結果を検証できません。",
                 )
             )
+            continue
+        if identifier in observations:
+            # Revalidated above, retained in the Snapshot for IPAM only.
             continue
         (adjacency if is_adjacency else forwarding if is_fib else evpn if is_evpn else documents).append(document)
         (

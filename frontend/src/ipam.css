@@ -1,0 +1,737 @@
+.ipam-view {
+  --ink: var(--pf-t--global--text--color--regular);
+  --sub: var(--pf-t--global--text--color--subtle);
+  --line: var(--pf-t--global--border--color--default);
+  --control: var(--pf-t--global--border--color--control--default);
+  --blue: var(--pf-t--global--text--color--link--default);
+  --brand: var(--pf-t--global--color--brand--default);
+  --selected: var(--pf-t--global--color--brand--subtle--default);
+  --paper: var(--pf-t--global--background--color--primary--default);
+  --mist: var(--pf-t--global--background--color--secondary--default);
+  --positive: var(--pf-t--global--color--status--success--default);
+  --warning: var(--pf-t--global--color--status--warning--default);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  background: var(--paper);
+  color: var(--ink);
+  padding: 16px 0;
+  container-type: inline-size;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.ipam-view * {
+  box-sizing: border-box;
+  min-width: 0;
+}
+.ipam-view :is(h2, h3, h4, b, strong) {
+  font-weight: 600;
+  line-height: 1.45;
+}
+.ipam-view h2 {
+  font-size: 18px;
+}
+.ipam-view h3 {
+  font-size: 17px;
+}
+.ipam-view h4 {
+  margin-block: 14px 6px;
+  font-size: 15px;
+}
+.ipam-view small {
+  color: var(--sub);
+  font-size: 12px;
+}
+.ipam-view :where(button, select, input:not([type="checkbox"])) {
+  border: 1px solid var(--control);
+  background: var(--paper);
+  color: var(--ink);
+  border-radius: 4px;
+  padding: 7px 11px;
+  font: inherit;
+  line-height: 1.35;
+  min-height: 36px;
+  max-width: 100%;
+}
+.ipam-view button {
+  cursor: pointer;
+  font-weight: 550;
+}
+.ipam-view
+  :is(button:hover:not(:disabled), button[aria-pressed="true"]):not(
+    :where(.ip-grid button)
+  ) {
+  color: var(--blue);
+  background: var(--selected);
+  border-color: var(--blue);
+}
+.ipam-view button.primary {
+  color: var(--pf-t--global--text--color--on-brand--default);
+  background: var(--brand);
+  border-color: var(--brand);
+}
+.ipam-view button.ip-link {
+  color: var(--blue);
+  background: transparent;
+  border-color: transparent;
+  text-align: left;
+  padding: 4px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ipam-view button:disabled {
+  color: var(--sub);
+  cursor: default;
+  background: var(--mist);
+}
+.ipam-view :focus-visible {
+  outline: 3px solid var(--brand);
+  outline-offset: 1px;
+}
+.ipam-view input[type="number"] {
+  width: 6em;
+}
+.ipam-view input[type="checkbox"] {
+  accent-color: var(--brand);
+}
+.ipam-view summary {
+  color: var(--ink);
+  cursor: pointer;
+  padding: 5px;
+}
+.ip-row,
+.ip-switch,
+.ip-stats,
+.ip-dialog header,
+.ipam-dialog header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+}
+.ip-fill {
+  flex: 1 1 150px;
+}
+.ipam-view > header {
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+  column-gap: 16px;
+}
+.ip-tabs,
+.ip-switch {
+  display: flex;
+  gap: 0;
+}
+.ip-tabs {
+  flex-wrap: wrap;
+  align-self: stretch;
+  margin-bottom: -9px;
+}
+.ip-tabs button {
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  color: var(--sub);
+  background: transparent;
+  padding: 8px 12px 12px;
+}
+.ipam-view .ip-tabs button[aria-pressed="true"] {
+  color: var(--ink);
+  border-bottom-color: var(--brand);
+  background: var(--paper);
+}
+.ip-switch button {
+  padding: 5px 12px;
+  font-size: 14px;
+  border-radius: 0;
+  min-height: 32px;
+}
+.ip-switch button + button {
+  margin-left: -1px;
+}
+.ip-switch button:first-child {
+  border-radius: 4px 0 0 4px;
+}
+.ip-switch button:last-child {
+  border-radius: 0 4px 4px 0;
+}
+.ip-switch button[aria-pressed="true"] {
+  z-index: 1;
+}
+.ipam-view header > button,
+.ipam-view button.primary {
+  border-radius: 24px;
+  padding-inline: 18px;
+}
+.ipam-view header > button:not(.primary) {
+  color: var(--blue);
+  border-color: var(--blue);
+}
+.ip-note {
+  color: var(--sub);
+}
+.ip-note p,
+.ip-warning p {
+  margin: 4px 8px;
+}
+.ip-panel,
+.ip-band,
+.ip-summary,
+.ip-cards article,
+.ipam-dialog article {
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--paper);
+  padding: 14px;
+}
+.ip-panel {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+.ip-band {
+  padding: 10px 12px;
+  background: var(--mist);
+  border: 0;
+}
+.ip-summary {
+  display: grid;
+  grid-template-columns: 1.3fr repeat(3, 1fr);
+  padding: 0;
+  overflow: hidden;
+}
+.ip-summary > div {
+  font-weight: 500;
+  padding: 16px 20px;
+  font-size: 13px;
+  border-inline-end: 1px solid var(--line);
+}
+.ip-summary b {
+  display: block;
+  font-size: 26px;
+  font-variant-numeric: tabular-nums;
+}
+.ip-scroll {
+  overflow: auto;
+  max-height: min(68vh, 760px);
+  border-radius: 6px;
+  max-width: 100%;
+}
+.ipam-view table {
+  font-size: 13px;
+  color: var(--ink);
+  width: 100%;
+  border-spacing: 0;
+  border-collapse: separate;
+  line-height: 1.6;
+}
+.ipam-view :is(th, td) {
+  padding: 10px 12px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+  min-width: 96px;
+  max-width: 360px;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+.ipam-view th {
+  background: var(--mist);
+  color: var(--sub);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  font-weight: 600;
+}
+.ipam-view tbody tr:hover td {
+  background: var(--mist);
+}
+.ipam-view td button {
+  font-size: 13px;
+}
+.ipam-view td:first-child {
+  min-width: 142px;
+}
+.ipam-view .ip-pin :is(td, th):first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  border-right: 1px solid var(--line);
+}
+.ipam-view .ip-pin th:first-child {
+  z-index: 3;
+}
+.ip-layout {
+  display: grid;
+  grid-template-columns: minmax(216px, 21%) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.ip-tree {
+  max-height: 82vh;
+  overflow: auto;
+}
+.ip-tree details {
+  border-left: 1px solid var(--line);
+  padding-left: 7px;
+}
+.ip-tree button {
+  display: block;
+}
+.ip-tree .ip-link small {
+  margin-inline-start: 0.35rem;
+}
+.ip-tree summary:has(button) {
+  padding: 0;
+}
+.ip-tree summary button.ip-link {
+  display: inline-block;
+  max-width: calc(100% - 18px);
+  vertical-align: middle;
+  font-weight: 500;
+}
+.ip-levels {
+  margin-block: 10px;
+}
+.ip-mac,
+.ip-location {
+  display: block;
+  padding-left: 4px;
+}
+.ip-mac {
+  font-variant-numeric: tabular-nums;
+}
+.ip-segment {
+  display: grid;
+  grid-template-columns: minmax(144px, 1fr) 3fr;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line);
+}
+.ip-segment small {
+  display: block;
+}
+.ip-bar {
+  display: flex;
+  background: var(--line);
+  border-radius: 5px;
+  height: 10px;
+  margin: 9px 0;
+  overflow: hidden;
+}
+.ip-bar i {
+  background: var(--positive);
+}
+.ip-bar b {
+  background: var(--warning);
+}
+.ip-stats {
+  justify-content: space-between;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin: 5px 0;
+}
+.ipam-view [role="alert"],
+.ip-warning,
+.ipam-view button.ip-warning {
+  color: var(--ink);
+  border-left: 3px solid var(--warning);
+  background: color-mix(in srgb, var(--warning) 13%, var(--paper));
+  padding: 8px;
+  border-radius: 6px;
+}
+.ip-tag,
+.ipam-view td [data-kind] {
+  background: var(--mist);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+.ipam-view .ip-tree button[aria-current] {
+  border-inline-start: 3px solid var(--brand);
+  background: var(--selected);
+  color: var(--ink);
+  width: 100%;
+}
+.ipam-view tr[data-boundary] td {
+  background: var(--mist);
+}
+.ip-hosts tr[data-boundary] small {
+  display: block;
+  margin-top: 3px;
+}
+.ipam-view .ip-hosts td:last-child {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ip-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ip-legend span {
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 13px;
+  border: 1px solid var(--line);
+}
+.ipam-view :is(.ip-legend, td, .ip-grid) [data-kind="used"] {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--positive) 25%, var(--paper));
+  border-color: var(--positive);
+}
+.ipam-view :is(.ip-legend, td, .ip-grid) [data-kind="reference"] {
+  background: color-mix(in srgb, var(--warning) 35%, var(--paper));
+  color: var(--ink);
+  border-color: var(--warning);
+}
+.ipam-view :is(.ip-legend, td, .ip-grid) [data-kind="edge"] {
+  background: var(--line);
+  color: var(--ink);
+}
+.ipam-view :is(.ip-legend, .ip-grid) [data-kind="allocated"] {
+  background: var(--brand);
+  color: var(--pf-t--global--text--color--on-brand--default);
+  border-color: var(--brand);
+}
+.ipam-view .ip-grid button:hover:enabled {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+}
+.ip-grid {
+  display: grid;
+  grid-template-columns: repeat(16, minmax(0, 1fr));
+  gap: 4px;
+}
+@container (max-width: 1180px) {
+  .ip-grid:not([data-level="16"], [data-level="32"]) {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+@container (max-width: 1020px) {
+  .ip-grid {
+    grid-template-columns: repeat(8, minmax(0, 1fr));
+  }
+}
+@container (max-width: 610px) {
+  .ipam-view .ip-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@container (max-width: 325px) {
+  .ipam-view .ip-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+.ip-grid button {
+  font-size: 13px;
+  padding: 5px 2px;
+  font-variant-numeric: tabular-nums;
+}
+.ip-grid small {
+  display: block;
+  color: inherit;
+  font-size: 11px;
+}
+.ip-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr));
+  gap: 10px;
+}
+.ipam-dialog {
+  position: fixed;
+  margin: auto;
+  inset: 0;
+  max-height: 88dvh;
+  overflow: auto;
+  width: min(680px, 94vw);
+  border: 0;
+  color: var(--ink);
+  background: var(--paper);
+  border-radius: 13px;
+  box-shadow: 0 16px 56px #122f4940;
+  padding: 20px;
+}
+.ipam-dialog[open],
+.ipam-dialog fieldset {
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.ipam-dialog::backdrop {
+  background: #08223b70;
+}
+.ipam-dialog header {
+  justify-content: space-between;
+}
+.ipam-dialog label:not(:has(input[type="checkbox"])) {
+  display: grid;
+  gap: 4px;
+}
+.ipam-dialog .allocation-page {
+  max-width: 100%;
+}
+@container (max-width:850px) {
+  .ip-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ip-tree {
+    max-height: 200px;
+  }
+  .ip-summary {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .ip-summary > div {
+    padding: 11px;
+  }
+  .ipam-view .ip-pin :is(td, th):first-child {
+    max-width: 46cqw;
+    min-width: min(42cqw, 172px) !important;
+  }
+}
+@container (max-width:580px) {
+  .ip-panel,
+  .ip-band {
+    padding: 9px;
+  }
+  .ip-segment {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ip-summary > div {
+    font-size: 12px;
+    padding: 9px;
+  }
+  .ip-summary b {
+    font-size: 22px;
+  }
+  .ipam-view .ip-row {
+    gap: 7px;
+  }
+  .ip-search input {
+    flex-basis: 100%;
+  }
+  .ip-tabs {
+    margin-bottom: 0;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ip-tabs button,
+  .ip-switch button {
+    font-size: 12px;
+    padding-inline: 7px;
+  }
+  .ipam-view :is(th, td) {
+    padding: 6px;
+  }
+  .ipam-view header .ip-fill {
+    display: none;
+  }
+}
+@media (max-width: 720px) {
+  .ipam-view {
+    padding: 6px;
+    gap: 10px;
+  }
+}
+
+.ipam-view > span[role="status"]:empty {
+  display: none;
+}
+.ipam-view .ip-panel p {
+  margin: 4px 0;
+}
+.ipam-view .ip-band label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ipam-view .ip-band select {
+  max-width: min(500px, 80cqw);
+}
+.ipam-view .ip-pin th:first-child {
+  z-index: 4;
+}
+.ipam-view .ip-scroll {
+  isolation: isolate;
+}
+@container (max-width:700px) {
+  .ipam-view .ip-vrfs {
+    max-height: none;
+  }
+  .ipam-view :is(.ip-vrfs, .ip-hosts) :is(table, tbody) {
+    display: block;
+  }
+  .ipam-view :is(.ip-vrfs, .ip-hosts) thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .ipam-view :is(.ip-vrfs, .ip-hosts) tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 5px;
+    padding: 9px 2px;
+    border-bottom: 1px solid var(--line);
+  }
+  .ipam-view :is(.ip-vrfs, .ip-hosts) td,
+  .ipam-view .ip-hosts .ip-pin td:first-child {
+    display: block;
+    position: static;
+    padding: 0;
+    max-width: 100%;
+    min-width: 0 !important;
+    border: 0;
+    overflow-wrap: anywhere;
+  }
+  .ipam-view :is(.ip-vrfs, .ip-hosts) td:nth-child(n + 3) {
+    grid-column: 1/-1;
+  }
+  .ipam-view .ip-hosts tr[data-boundary] {
+    grid-template-columns: minmax(0, 1fr);
+    background: var(--mist);
+    padding-inline: 6px;
+  }
+  .ipam-view
+    .ip-hosts
+    tr[data-boundary]
+    td:nth-child(n + 3):not([data-evidence]) {
+    display: none;
+  }
+  .ipam-view .ip-vrfs td:nth-child(4)::before {
+    content: "実セグメント　";
+    color: var(--sub);
+  }
+  .ipam-view .ip-vrfs td:nth-child(5)::before {
+    content: "集約単位　";
+    color: var(--sub);
+  }
+  .ipam-view .ip-vrfs td br {
+    display: none;
+  }
+  .ipam-view .ip-vrfs td small {
+    margin-inline-start: 6px;
+  }
+  .ipam-view .ip-hosts td:nth-child(4) {
+    font-size: 12px;
+    color: var(--sub);
+    white-space: normal;
+  }
+  .ipam-view .ip-hosts td:nth-child(4)::before {
+    content: "最終取得 JST　";
+  }
+}
+.ip-group-usage {
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.ip-panel > .ip-group-usage {
+  margin-block: 0.75rem 1rem;
+}
+.ip-group-usage summary {
+  font-size: 0.8125rem;
+  color: var(--sub);
+}
+.ip-group-usage .ip-bar i {
+  background: var(--brand);
+}
+.ip-learning {
+  border-inline-start: 3px solid var(--brand);
+  padding-inline-start: 0.75rem;
+  margin-block: 0.75rem;
+}
+.ip-learning > div {
+  padding-block: 0.5rem;
+}
+.ip-learning small {
+  display: block;
+  color: var(--sub);
+}
+
+.ip-groups :is(th, td):last-child {
+  width: 64%;
+  max-width: none;
+}
+.ip-groups .ip-stats {
+  gap: 3px 8px;
+}
+.ip-groups .ip-stats span {
+  white-space: normal;
+}
+.ip-groups .ip-link {
+  padding-inline: 0;
+}
+@container (max-width: 660px) {
+  .ip-groups tbody {
+    display: grid;
+  }
+  .ip-groups thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .ip-groups tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+    border-bottom: 1px solid var(--line);
+  }
+  .ipam-view .ip-groups tr td {
+    min-width: 0;
+    max-width: none;
+    width: auto;
+    border: 0;
+    padding: 6px 3px;
+  }
+  .ip-groups tr td:last-child {
+    grid-column: 1 / -1;
+  }
+}
+.ipam-dialog .ip-connections {
+  width: 100%;
+  table-layout: fixed;
+  margin-block: 8px;
+  border-collapse: collapse;
+}
+.ipam-dialog .ip-connections th {
+  width: 31%;
+  white-space: normal;
+  background: var(--mist);
+}
+.ipam-dialog .ip-connections :is(td, th) {
+  padding: 8px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+.ipam-dialog article {
+  margin-top: 8px;
+  display: flow-root;
+}
+.ipam-dialog .ip-log-button {
+  float: right;
+  margin-left: 6px;
+}
+.ipam-dialog .ip-output {
+  max-height: 56dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--mist);
+  padding: 12px;
+  font-size: 13px;
+}
+.ipam-dialog mark {
+  background: #ffecab;
+  color: #151515;
+}

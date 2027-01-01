@@ -51,7 +51,7 @@ CLI で実施する作業に合わせて選んでください。
 | [05 Troubleshooting](./05_TROUBLESHOOTING.md) | 異常を切り分ける人 | UNKNOWN、入力不足、profile不一致、再解析 |
 | [06 NX-OS Overlay Health Check](./06_NXOS_OVERLAY_HEALTH_CHECK.md) | EVPN/VXLAN作業者 | nxos-overlay、VNI map、作業前後の確認 |
 | [09 VNI Map Guide](./09_VNI_MAP_GUIDE.md) | VNI 一覧を作成・確認する人 | Health Check／running config からの VNI 一覧、legacy CSV |
-| [IP・VNI・VLAN 割当管理](./RESOURCE_ALLOCATION.md) | プール管理者・セグメント追加の実施者 | VRF アドレスマップ、複数範囲、CLI／Web 共通の予約・取消・解除 |
+| [IPAM と IP・VNI・VLAN 割当管理](./RESOURCE_ALLOCATION.md) | ネットワーク運用者・プール管理者 | [IP の利用状況・接続先・履歴](./RESOURCE_ALLOCATION.md#ip-アドレスを一覧とブロック図で確認する)、CLI／Web 共通の予約・取消・解除 |
 | [10 push-config-dir Guide](./10_PUSH_CONFIG_DIR.md) | host 別 config を直接投入する人 | NX-OS 接続保護 filter、投入前表示、`--force`、投入後確認 |
 
 ## 最短の利用経路

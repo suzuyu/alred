@@ -1,6 +1,6 @@
 [project]
 name = "alred"
-version = "0.5.0a1"
+version = "0.5.0a2"
 description = "Collect device configurations and operational data, check network health, compare routes, visualize topology, and manage Cisco NX-OS overlay changes via CLI or web UI."
 readme = "README.md"
 requires-python = ">=3.11"

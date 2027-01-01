@@ -61,6 +61,7 @@ COMMAND_IDS = {
     "show ipv6 route vrf all": "route_ipv6_all_vrfs",
     "show forwarding route vrf all": "forwarding_ipv4_all_vrfs",
     "show forwarding ipv6 route vrf all": "forwarding_ipv6_all_vrfs",
+    "show mac address-table": "mac_address_table",
     "show ip arp vrf all": "arp_all_vrfs",
     "show ipv6 neighbor vrf all": "ipv6_neighbor_all_vrfs",
     "show ip ospf neighbors": "ospf_neighbors",
