@@ -206,6 +206,9 @@ alred/inventory.py
 alred/inventory_export.py
 alred/investigation.py
 alred/investigation_tools.py
+alred/ipam.py
+alred/ipam_export.py
+alred/ipam_health.py
 alred/j2/nxos_overlay_desired_delta.j2
 alred/j2/nxos_overlay_forward_config.j2
 alred/j2/nxos_overlay_rollback_config.j2
@@ -663,6 +666,10 @@ alred/webui/image_defaults.py
 alred/webui/input_lifecycle_models.py
 alred/webui/inspection_maintenance.py
 alred/webui/inspection_peer_review.py
+alred/webui/ipam.py
+alred/webui/ipam_download.py
+alred/webui/ipam_evidence.py
+alred/webui/ipam_history.py
 alred/webui/job_retention.py
 alred/webui/job_schema.py
 alred/webui/job_stream.py
@@ -773,6 +780,8 @@ docs/manual/common/examples/webui/ai-provider.json
 docs/manual/common/examples/webui/before.txt
 docs/manual/common/examples/webui/hosts.txt
 docs/manual/common/images/webui-ai-chat-ospf.png
+docs/manual/common/images/webui-ipam-detail.png
+docs/manual/common/images/webui-ipam-log.png
 docs/manual/common/images/webui-single-site-full.png
 docs/manual/common/images/webui-spine-leaf.png
 docs/manual/common/images/webui-vni-map.png
@@ -881,6 +890,7 @@ docs/manual/topology/examples/single-site-fabric/offline/topology_underlay.md
 docs/releases/0.3.0a1.md
 docs/releases/0.4.0a1.md
 docs/releases/0.5.0a1.md
+docs/releases/0.5.0a2.md
 docs/releases/README.md
 frontend/build.mjs
 frontend/licenses/PatternFly-Chatbot-MIT.txt
@@ -974,6 +984,11 @@ frontend/src/ImagePreferences.tsx
 frontend/src/InspectionMaintenance.tsx
 frontend/src/InspectionVerdicts.tsx
 frontend/src/InventoryExport.tsx
+frontend/src/IpamBlocks.tsx
+frontend/src/IpamControls.tsx
+frontend/src/IpamEvidence.tsx
+frontend/src/IpamHosts.tsx
+frontend/src/IpamView.tsx
 frontend/src/JobArtifacts.tsx
 frontend/src/JobConsole.tsx
 frontend/src/JobProgress.tsx
@@ -1083,6 +1098,8 @@ frontend/src/check-exception.css
 frontend/src/clab-onboarding.css
 frontend/src/configDiffRows.ts
 frontend/src/download.ts
+frontend/src/ipam.css
+frontend/src/ipamModel.ts
 frontend/src/jobKinds.ts
 frontend/src/lab-composition.css
 frontend/src/logicalGraph.ts

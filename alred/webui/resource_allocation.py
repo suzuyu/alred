@@ -1,6 +1,6 @@
 """IAM-scoped adapter for the Project allocation ledger (no device access)."""
 from copy import deepcopy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import secrets
 
 from ..allocation_observation import observe
@@ -73,15 +73,19 @@ class Allocations:
                     sources=[dict(r, fabric_ids=[f for f in r["fabric_ids"] if f in allowed])
                              for r in observed["sources"] if set(r["fabric_ids"]) & set(allowed)])
 
-    def read(self, token, project, scope=None):
-        with self.store.transaction() as db:
-            actor, registered, allowed, state = self.context(db, token, project, scope)
+    def read(self, token, project, scope=None, *, db=None, context=None):
+        with self.store.transaction() if db is None else nullcontext(db) as db:
+            actor, registered, allowed, state = context or self.context(db, token, project, scope)
             snapshot = ResourceAllocation(registered.root, actor_name=actor["username"]).snapshot()
             observed = self.observed(registered.root)
             pools = []
             for fabric, perm in allowed.items():
                 from ..resource_allocation import pool_settings
                 policy = pool_settings(effective_settings(snapshot, fabric))
+                if context is not None:
+                    policy["observed_vrfs"] = observed["vrf_l3vnis"].get(fabric, {})
+                    policy["conflict"] = any(fabric in i["fabric_ids"] and "異なる L3VNI" in i["message"]
+                                             for i in observed["issues"])
                 for vrf in policy.get("vrfs", []):
                     vrf["l3vni"] = observed["vrf_l3vnis"].get(fabric, {}).get(vrf["name"])
                     if vrf.get("address_space_id"):
@@ -376,6 +380,8 @@ def register_routes(app, inventory, jobs, token, session, peer, management_reply
         AllocationAddressSpaceBody, ProtectionReconcile, ProtectionTransfer,
     )
     service = Allocations(inventory, jobs)
+    from .ipam import register_ipam
+    register_ipam(app, service, token, session, peer, management_reply)
 
     @app.exception_handler(AllocationError)
     async def allocation_error(request, exc):

@@ -1,4 +1,6 @@
 import { cidrBound } from "./LabNetworkInput";
+import type { View as IpamSnapshot } from "./ipamModel";
+import { IpamView } from "./IpamView";
 import { AllocationYaml } from "./AllocationYaml";
 import { VlanPolicyPanel, VlanSelection, VlanStatistics } from "./VlanPolicy";
 import { CliCode } from "./OfflineAnalysis";
@@ -52,6 +54,7 @@ type Pool = Policy & {
   roles?: string[];
 };
 type Snapshot = {
+  ipam?: IpamSnapshot;
   revision: number;
   project_directory?: string | null;
   source_data?: string;
@@ -204,6 +207,7 @@ function useSnapshot(
   scope: string,
   request: Request,
   tick = 0,
+  withAddresses = false,
 ) {
   const [data, setData] = useState<Snapshot | null>(null),
     [error, setError] = useState(""),
@@ -214,11 +218,16 @@ function useSnapshot(
     setError("");
     if (!project || !scope) return;
     setBusy(true);
+    const resource = withAddresses ? "/ipam?include_allocation=true&compact=true&" : "?";
     request(
-      `projects/${project}/allocations?scope_id=${encodeURIComponent(scope)}`,
+      `projects/${project}/allocations${resource}scope_id=${encodeURIComponent(scope)}`,
     )
       .then((v) => {
-        if (live) setData(normalizeSnapshot(v));
+        if (!live) return;
+        if (withAddresses) {
+          const { allocation, ...ipam } = v;
+          setData({ ...normalizeSnapshot(allocation), ipam });
+        } else setData(normalizeSnapshot(v));
       })
       .catch((e) => {
         if (live) setError(e.message);
@@ -229,7 +238,7 @@ function useSnapshot(
     return () => {
       live = false;
     };
-  }, [project, scope, tick]);
+  }, [project, scope, tick, withAddresses]);
   return { data, error, busy };
 }
 function Coverage({ value }: { value: Snapshot["coverage"] }) {
@@ -1581,19 +1590,23 @@ function Addresses({ data }: { data: Snapshot }) {
 }
 
 function SharedAddressSpaces({
+  initial,
   data,
   project,
   scope,
   request,
   reload,
 }: {
+  initial?: AddressSpace["members"];
   data: Snapshot;
   project: string;
   scope: string;
   request: Request;
   reload: () => void;
 }) {
-  const [editing, setEditing] = useState<AddressSpace | null>(null),
+  const [editing, setEditing] = useState<AddressSpace | null>(
+      initial ? { ...newVRF(), members: initial } : null,
+    ),
     [existing, setExisting] = useState(false),
     [reason, setReason] = useState(""),
     [password, setPassword] = useState(""),
@@ -2034,7 +2047,13 @@ export function ResourceAllocation({
     [editing, setEditing] = useState<Pool | null>(null),
     [tab, setTab] = useState<string | number>("pools"),
     [notice, setNotice] = useState("");
-  const { data, error, busy } = useSnapshot(project, scope, request, tick);
+  const { data, error, busy } = useSnapshot(
+    project,
+    scope,
+    request,
+    tick,
+    mode === "addresses",
+  );
   const reload = () => setTick((v) => v + 1);
   useEffect(() => {
     setEditing(null);
@@ -2070,7 +2089,37 @@ export function ResourceAllocation({
       )}
       {data &&
         (mode === "addresses" ? (
-          <Addresses data={data} />
+          <>
+            {data.ipam && (
+              <IpamView
+                view={data.ipam}
+                project={project}
+                scope={scope}
+                request={request}
+                reload={reload}
+                sharing={(members) => (
+                  <SharedAddressSpaces
+                    data={data}
+                    project={project}
+                    scope={scope}
+                    request={request}
+                    reload={reload}
+                    initial={members.map((m) => ({
+                      fabric_id: m.fabric,
+                      vrf_id: m.vrf_id!,
+                      fabric_name: m.name,
+                      vrf_name: m.vrf,
+                      l3vni: m.vni,
+                    }))}
+                  />
+                )}
+              />
+            )}
+            <details>
+              <summary>従来のプール・予約別アドレス一覧</summary>
+              <Addresses data={data} />
+            </details>
+          </>
         ) : mode === "reservations" ? (
           <>
             {" "}

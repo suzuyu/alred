@@ -2,7 +2,7 @@ api_version: alred/v1
 kind: HealthCheckProfile
 metadata:
   name: nxos-overlay
-  version: "1.0"
+  version: "1.1"
   description: Initial NX-OS EVPN and VXLAN observation profile
 spec:
   platforms:
@@ -36,6 +36,12 @@ spec:
           required: false
         - id: route_ipv6_all_vrfs
           command: show ipv6 route vrf all
+          required: false
+        - id: arp_all_vrfs
+          command: show ip arp vrf all
+          required: false
+        - id: ipv6_neighbor_all_vrfs
+          command: show ipv6 neighbor vrf all
           required: false
         - id: vlan_brief
           command: show vlan brief

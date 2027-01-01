@@ -23,6 +23,7 @@
 | 収集済みの設定から検証環境を作る | [Containerlab の生成・台帳公開から稼働先の確認まで](containerlab/10_WEBUI_AND_CLI_WORKFLOW.md#webui-の操作手順) |
 | 機器の正常性を確認する、以前の結果と比較する | [読み取り収集](common/WEBUI_GUIDE.md#読み取り収集で正常性を確認する) ／ [保存済みの結果の比較](common/WEBUI_GUIDE.md#保存済みの結果を開いて比較する) |
 | 収集済みの Config を取得する | [機器ごとのダウンロードと複数台の ZIP](common/WEBUI_GUIDE.md#config-と収集ログをダウンロードする) |
+| IP の利用状況、MAC、学習ポートを調べる | [IPAM の操作ガイド](common/WEBUI_GUIDE.md#ipam-で利用状況と接続先を確認する) ／ [集計・観測履歴・資料の取得](network-ops/RESOURCE_ALLOCATION.md#ip-アドレスを一覧とブロック図で確認する) |
 | 接続図や VLAN・VNI の配置を見る | [接続図と Overlay の配置](common/WEBUI_GUIDE.md#接続図と-overlay-の配置を見る) |
 | Overlay の変更を申請・承認し、投入や切り戻しを行う | [Overlay の変更作業](common/WEBUI_GUIDE.md#overlay-の変更を申請して実施する) |
 | 更新前に管理データを保全する | [バックアップと復元](common/WEBUI_BACKUP.md) |

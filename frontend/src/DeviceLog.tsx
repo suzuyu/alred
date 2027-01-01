@@ -13,12 +13,14 @@ export function DeviceLog({
   project,
   scope,
   hostname,
+  initialRecord = "",
   generation,
   get,
 }: {
   project: string;
   scope: string;
   hostname: string;
+  initialRecord?: string;
   generation: string | null;
   get: (path: string) => Promise<any>;
 }) {
@@ -26,7 +28,7 @@ export function DeviceLog({
   const [value, setValue] = useState<any>(null);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
-  const [record, setRecord] = useState("");
+  const [record, setRecord] = useState(initialRecord);
   const [commandId, setCommandId] = useState("");
   const [before, setBefore] = useState("");
   const [after, setAfter] = useState("");
@@ -40,11 +42,11 @@ export function DeviceLog({
   const path = `projects/${encodeURIComponent(project)}/devices/${encodeURIComponent(hostname)}/log?scope_id=${encodeURIComponent(scope)}&presentation=${presentation}`;
   useEffect(() => {
     setCommandId("");
-    setRecord("");
+    setRecord(initialRecord);
     setBefore("");
     setAfter("");
     setComparison(null);
-  }, [project, scope, hostname, generation]);
+  }, [project, scope, hostname, generation, initialRecord]);
   useEffect(() => {
     let active = true;
     setValue(null);
@@ -123,7 +125,7 @@ export function DeviceLog({
           <Alert isInline variant="danger" title={error} />
           <Button
             onClick={() => {
-              setRecord("");
+              setRecord(initialRecord);
               setBefore("");
               setAfter("");
               setCommandId("");
@@ -131,7 +133,7 @@ export function DeviceLog({
               setRefresh((n) => n + 1);
             }}
           >
-            最新成功ログに戻る
+            {initialRecord ? "指定の収集ログを再確認" : "最新成功ログに戻る"}
           </Button>
         </>
       ) : !value ? (

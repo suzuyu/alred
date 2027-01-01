@@ -112,6 +112,10 @@ def resolve_profiles(
     thresholds: dict[str, Any] = {}
     overrides: list[dict[str, Any]] = []
     effective_optional: dict[str, Any] = {}
+    from .commands import normalize_command
+    from .route_leak_adjacency import COMMANDS as adjacency
+    observation_commands = {**adjacency, "mac_address_table": "show mac address-table"}
+    explicit_commands = set()
 
     for order, (profile, profile_type, source, digest) in enumerate(
         loaded,
@@ -139,6 +143,11 @@ def resolve_profiles(
             platform_commands = commands.setdefault(platform, {})
             for command in collector["commands"]:
                 identifier = command["id"]
+                if platform == "nxos" and (
+                    source not in {"builtin://network-baseline-nxos", "builtin://nxos-overlay"}
+                    or command["required"]
+                ):
+                    explicit_commands.add(normalize_command(command["command"]))
                 existing = platform_commands.get(identifier)
                 if existing is not None:
                     if existing["command"] != command["command"]:
@@ -234,9 +243,19 @@ def resolve_profiles(
     }
     # ``profile`` is resolution provenance, not part of input Profile schema.
     validation_effective = deepcopy(effective)
+    validation_effective.pop("ipam_observations", None)
     for check in validation_effective["spec"]["checks"]:
         check.pop("profile")
     validate_document(validation_effective, kind="HealthCheckProfile")
+    if "nxos-route-leak" in refs:
+        # Resolution provenance is included in the pinned effective hash.
+        observations = sorted(
+            key for key, literal in observation_commands.items()
+            if literal not in explicit_commands
+            and commands.get("nxos", {}).get(key, {}).get("command") == literal
+        )
+        if observations:
+            effective["ipam_observations"] = observations
     effective_sha256 = canonical_sha256(effective)
     document = {
         "api_version": API_VERSION,
@@ -285,6 +304,7 @@ def apply_logging_time_range_override(
     logging["time_range"] = deepcopy(dict(time_range))
 
     validation_effective = deepcopy(effective)
+    validation_effective.pop("ipam_observations", None)
     for check in validation_effective["spec"]["checks"]:
         check.pop("profile", None)
     validate_document(validation_effective, kind="HealthCheckProfile")

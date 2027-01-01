@@ -4,7 +4,7 @@ from .health.bgp_applicability import optional_unicast_absence
 from .health.ospf_applicability import optional_ospf_absence
 
 
-def incomplete_observations(snapshot, roles=None, profiles=None):
+def incomplete_observations(snapshot, roles=None, profiles=None, *, route_snapshot_path=None):
     """Distinguish optional unconfigured functions from missing required evidence.
 
     Policy documents must be the verified definitions pinned to this before.
@@ -43,6 +43,12 @@ def incomplete_observations(snapshot, roles=None, profiles=None):
             else None
         )
         non_applicable = {}
+        if route_snapshot_path and record.get("collection_status") == "partial":
+            from .health.route_leak_sources import verified_ipam_exclusions
+            resolved = (profiles or {}).get("spec", {}).get("resolved", {})
+            for key, reason in verified_ipam_exclusions(snapshot, host, resolved, route_snapshot_path).items():
+                if policy.get(key, {}).get("required") is False:
+                    non_applicable[key] = reason
         if vpc_not_applicable:
             non_applicable["vpc_brief"] = "Optional vPC is not configured in the pinned Config and is not required by the pinned role policy."
         if ospf_reason:

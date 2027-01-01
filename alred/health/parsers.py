@@ -116,6 +116,10 @@ def _parse_lldp_neighbors_detail(
         raise ParserError("LLDP detail output has no complete neighbor stanza")
     return {
         "lldp": {
+            **({"neighbors": [
+                dict(port=row["src_if"], host=row["dst_node"], remote_port=row["dst_if"])
+                for row in records
+            ]} if device_type == "nxos" and records else {}),
             "neighbor_count": len(records),
             "empty_observation": not records,
         }
@@ -154,7 +158,9 @@ def parser_provenance(
     if device_type == "nxos" and identifier == "interface_status":
         return {"parser": "nxos.interface_status", "parser_version": "1.28"}
     if device_type == "nxos" and identifier == "bgp_l2vpn_evpn":
-        return {"parser": "nxos.bgp_l2vpn_evpn", "parser_version": "1.28"}
+        return {"parser": "nxos.bgp_l2vpn_evpn", "parser_version": "1.29"}
+    if device_type == "nxos" and identifier in {"mac_address_table", "vpc_brief", "lldp_neighbors_detail"}:
+        return {"parser": f"nxos.{identifier}", "parser_version": "1.30"}
     if device_type == "nxos" and identifier == "modules":
         from .route_leak_modules import VERSION
         return {"parser": "nxos.modules", "parser_version": VERSION}
@@ -1355,6 +1361,77 @@ def _field(text: str, label: str) -> str | None:
     return match.group(1).strip() if match else None
 
 
+def _parse_mac_table(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Reject partial or unfamiliar tables instead of returning the usable prefix."""
+    if len(output.encode("utf-8")) > 8 * 1024**2:
+        raise ParserError("MAC table exceeds 8 MiB")
+    _require_output(output)
+    lines = output.splitlines()
+    headers = [i for i, line in enumerate(lines)
+               if line.lower().split() == "vlan mac address type age secure ntfy ports".split()]
+    if len(headers) != 1 or headers[0] + 1 >= len(lines) or not re.fullmatch(
+        r"[-+ ]{10,}", lines[headers[0] + 1]
+    ):
+        raise ParserError("MAC table header missing or ambiguous")
+    start = headers[0] + 2
+    row = re.compile(
+        r"([*+GCRO~#-]*)\s*(\d{1,4}|-)\s+([0-9a-f]{4}(?:\.[0-9a-f]{4}){2})\s+"
+        r"(dynamic|static)\s+(?:\d+|-|~)\s+[FT-]\s+[FT-]\s+(\S+)", re.I
+    )
+    entries, total, count = [], None, 0
+    for number, line in enumerate(lines[start:], start + 1):
+        line = line.strip()
+        if not line:
+            continue
+        if total is not None:
+            raise ParserError("unexpected data after MAC count")
+        footer = re.fullmatch(r"Total (?:MAC Addresses|entries)(?: for this criterion)?\s*:\s*([0-9]{1,8})", line, re.I)
+        if footer:
+            total = int(footer[1])
+            continue
+        count += 1
+        if count > 100_000:
+            raise ParserError("MAC table exceeds 100000 rows")
+        match = row.fullmatch(line)
+        if not match:
+            raise ParserError(f"unsupported MAC table row {number}")
+        flags, vlan, raw, kind, port = match.groups()
+        if vlan != "-" and not 1 <= int(vlan) <= 4094:
+            raise ParserError("invalid MAC VLAN")
+        local = re.fullmatch(r"(?:Eth(?:ernet)?(\d+/\d+(?:/\d+)?)|Po(?:rt-channel)?(\d+))", port, re.I)
+        if not local:
+            if re.fullmatch(r"(?:nve\d+(?:\([0-9a-f:.]+\))?|sup-eth\d+(?:\(R\))?|CPU|Router|vPC[+-]?Peer-Link|drop|vlan\d+)", port, re.I):
+                continue
+            raise ParserError(f"unrecognized MAC destination {number}")
+        if vlan == "-" or flags not in {"", "*"}:
+            continue
+        octets = raw.replace(".", "").lower()
+        entries.append(dict(
+            mac=":".join(octets[i:i + 2] for i in range(0, 12, 2)),
+            vlan=int(vlan), type=kind.lower(), line=number,
+            port="Eth" + local[1] if local[1] else "Po" + local[2],
+        ))
+    if (not count and total is None) or (total is not None and total != count):
+        raise ParserError("MAC table missing rows or inconsistent count")
+    return {"mac_table": {"entries": entries, "total": count}}, {}
+
+
+def _vpc_members(text: str):
+    parts = re.split(r"(?im)^\s*vpc status\s*$", text)
+    if len(parts) != 2:
+        return None
+    rows = [line.strip() for line in parts[1].splitlines() if line.strip() and not re.fullmatch(r"[-\s]+", line)]
+    if not rows or rows[0].lower().split() != "id port status consistency reason active vlans".split():
+        return None
+    members = {}
+    for line in rows[1:]:
+        match = re.fullmatch(r"(\d{1,5})\s+Po(\d{1,5})\s+(up|down)\s+(\S+)\s+.+\s+[0-9,-]+", line, re.I)
+        if not match or "Po" + match[2] in members:
+            return None
+        members["Po" + match[2]] = dict(id=int(match[1]), status=match[3].lower(), consistency=match[4].lower())
+    return members
+
+
 def _vpc_peer_links(text: str) -> list[dict[str, Any]] | None:
     from ..lab_ports import vlan_set
 
@@ -1411,6 +1488,7 @@ def _parse_vpc_brief(output: str) -> tuple[dict[str, Any], dict[str, Any]]:
             "keepalive_status": keepalive,
             "consistency_status": consistency,
             "peer_links": _vpc_peer_links(text),
+            "members": _vpc_members(text),
             "healthy": (
                 peer.lower() == "peer adjacency formed ok"
                 and consistency.lower() == "success"
@@ -1570,6 +1648,7 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
     counts: dict[str, int] = {"2": 0, "3": 0, "5": 0}
     current_rd: str | None = None
     current_l3vni: int | None = None
+    current_l2vni: int | None = None
     pending: dict[str, Any] | None = None
     pending_status = ""
 
@@ -1598,6 +1677,8 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
         if rd_match:
             current_rd = rd_match.group(1)
             current_l3vni = int(rd_match.group(2)) if rd_match.group(2) else None
+            l2 = re.search(r"\(L2VNI\s+(\d{1,8})\)", line, re.IGNORECASE)
+            current_l2vni = int(l2[1]) if l2 and 0 < int(l2[1]) <= 16777215 else None
             pending = None
             pending_status = ""
             continue
@@ -1638,6 +1719,19 @@ def _parse_bgp_evpn_routes(output: str) -> tuple[dict[str, Any], dict[str, Any]]
             "local": "l" in status.lower(),
             "paths": [],
         }
+        if route_type == "2":
+            address = re.match(
+                r"\[2\]:\[\d+\]:\[\d+\]:\[48\]:\[([a-fA-F0-9]{4}(?:\.[a-fA-F0-9]{4}){2})\]"
+                r":\[(32|128)\]:\[([a-fA-F0-9.:]+)\]", normalized
+            )
+            if address:
+                try:
+                    ip = ipaddress.ip_address(address[3])
+                except ValueError:
+                    ip = None
+                if ip and ip.max_prefixlen == int(address[2]):
+                    mac = bytes.fromhex(address[1].replace(".", "")).hex(":")
+                    entry.update(ip=str(ip), mac=mac, l2vni=current_l2vni)
         if route_type == "5":
             prefix_match = re.search(
                 r"\[5\]:\[\d+\]:\[\d+\]:\[(\d+)\]:\[([^\]]+)\]",
@@ -1805,6 +1899,7 @@ PARSERS = {
     "bgp_ipv4_summary": _parse_bgp_ipv4_summary,
     "bgp_ipv6_summary": _parse_bgp_ipv6_summary,
     "vpc_brief": _parse_vpc_brief,
+    "mac_address_table": _parse_mac_table,
     "nve_interface": _parse_nve_interface,
     "nve_peers": _parse_nve_peers,
     "nve_vni": _parse_nve_vni,

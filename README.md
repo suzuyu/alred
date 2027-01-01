@@ -10,6 +10,7 @@ alred は、ネットワーク機器の設定収集、日常の正常性確認�
 - **日常の正常性確認** — 定期点検や障害調査では、新しく収集したデータや保存済みログを使い、インターフェースや BGP ピアの状態と判定根拠を確認できます。
 - **経路差分の確認** — 2 時点の経路表を比較し、追加・削除された経路や next-hop の変化を確認できます。
 - **接続関係の可視化** — 収集した隣接情報から、どの機器のどのポート同士がつながっているかを構成図で確認できます。
+- **IP アドレス管理** — VRF ごとの利用状況を俯瞰し、ホスト IP から MAC、学習ポートの候補、収集ログを確認できます。[0.5.0a2 の変更点と制限](./docs/releases/0.5.0a2.md)
 - **Fabric Overlay の変更管理** — Cisco NX-OS の L2VNI・L3VNI・VRF・ルートリークについて、計画と承認、設定投入、作業前後の検証、切り戻しを行えます。
 - **検証環境の作成** — 収集結果や外部の Config・show ログから[仮想ラボを作成](./docs/manual/containerlab/10_WEBUI_AND_CLI_WORKFLOW.md)し、変換結果を確認してから転送・起動に進めます。[0.5.0a1 の対象と制限](./docs/releases/0.5.0a1.md)を確認してください。
 - **AI Chat と MCP** (**現状アルファ版**) — 保存済みの点検結果から異常の原因候補を調べ、判定や参照資料と照合できます。外部クライアントには読み取り専用の MCP を提供します。[初期設定と調査手順](./docs/manual/common/AI_CHAT.md)
@@ -44,7 +45,7 @@ curl -fLO "$base/$asset" &&
 | 最初の 1 台から読み取り収集する | [CLI で収集する](./docs/manual/common/TARGET_HOSTS.md#最初の-1-台を読み取り収集する) ／ [WebUI で機器を登録して収集する](./docs/manual/common/WEBUI_GUIDE.md#project-と機器を登録する) |
 | WebUI・CLI の操作を用途から探す | [alred 利用者ガイド](./docs/manual/README.md) |
 | WebUI で機器を登録し、収集結果や変更計画を確認する | [WebUI 利用ガイド](./docs/manual/common/WEBUI_GUIDE.md) |
-| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) ／ [0.4.0a1 から 0.5.0a1 への更新](./docs/manual/common/WEBUI_BACKUP.md#040a1-から-050a1-への更新) |
+| 既存環境を更新する | [更新前の確認とバックアップ](./docs/manual/common/WEBUI_BACKUP.md#更新前の確認) ／ [0.5.0a1 から 0.5.0a2 への更新](./docs/manual/common/WEBUI_BACKUP.md#050a1-から-050a2-への更新) ／ [0.4.0a1 から 0.5.0a1 への更新](./docs/manual/common/WEBUI_BACKUP.md#040a1-から-050a1-への更新) |
 | 利用する版の検証範囲と制限を確認する | [リリースノート一覧](./docs/releases/README.md) |
 
 ## 収集したデータでできること
@@ -78,6 +79,8 @@ WebUI で結線を選ぶと、図の下に両端のポートが表示されま�
 「トポロジー」→「VNI-MAP・構成資料」では、L2VNI ごとに所属 VRF、IPv4／IPv6 サブネット、機器ごとの VLAN 配置を一覧できます。下の例は、合成 Config を取り込んだ Fabric で、管理対象の 3 セグメントと観測結果を照合した画面です。
 
 ![VNI-MAP の L2 セグメント一覧。demo-app の WEB、APP、DB のサブネットと VLAN 配置を表示](./docs/manual/common/images/webui-vni-map.png)
+
+同じ画面の「IP アドレス管理」では、VRF や Fabric ごとの利用状況を一覧とブロック図で確認できます。ホスト IP から MAC、学習ポートの候補、同じ収集回のログをたどる手順は [IPAM の操作ガイド](./docs/manual/common/WEBUI_GUIDE.md#ipam-で利用状況と接続先を確認する)を参照してください。
 
 ## AI Chat でネットワーク障害を調査する
 
